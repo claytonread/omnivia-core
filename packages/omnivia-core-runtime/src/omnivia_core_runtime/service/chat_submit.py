@@ -126,11 +126,15 @@ from omnivia_core_runtime.service.chat_part_registry import (
     AGENT_PLAN_PART_TYPE,
     CORE_REPORT_PART_TYPE,
     GENERATIVE_UI_PART_TYPE,
+    IMAGE_ASSET_PART_TYPE,
+    IMAGE_GENERATION_PART_TYPE,
     JOB_PROGRESS_PART_TYPE,
+    LINK_PREVIEW_PART_TYPE,
     PLAN_REQUEST_PART_TYPE,
     RESPONSE_FORMAT_PART_TYPE,
     SERVER_PANEL_PART_TYPE,
     TODO_LIST_PART_TYPE,
+    WEB_PREVIEW_PART_TYPE,
     PartPayloadInvalid,
     validate_registered_payload,
 )
@@ -255,6 +259,18 @@ _TARGET_KINDS: Final = frozenset({"app", "workflow", "agent"})
 _DERIVED_IDENTIFIER_MAX: Final = 122
 #: 0029's own bound on `omnivia_chat_message_parts.payload_json`.
 _MAX_PART_PAYLOAD_BYTES: Final = 262_144
+_CORE_ONLY_PART_TYPES: Final = frozenset(
+    {
+        GENERATIVE_UI_PART_TYPE,
+        AGENT_PLAN_PART_TYPE,
+        TODO_LIST_PART_TYPE,
+        JOB_PROGRESS_PART_TYPE,
+        LINK_PREVIEW_PART_TYPE,
+        WEB_PREVIEW_PART_TYPE,
+        IMAGE_GENERATION_PART_TYPE,
+        IMAGE_ASSET_PART_TYPE,
+    }
+)
 _MAX_REFERENCE_COUNT: Final = 64
 _MAX_PARTS: Final = 4096
 #: `commands.schema.json#/$defs/CreateConversationRequest.title`. 0029 bounds the
@@ -816,9 +832,10 @@ def _part(item: object, index: int) -> tuple[_Part, str]:
         raise _invalid(f"{field}.visibility", "must be internal for a Core report directive")
     if part_type == PLAN_REQUEST_PART_TYPE and visibility != "internal":
         raise _invalid(f"{field}.visibility", "must be internal for a plan request")
-    if part_type in {GENERATIVE_UI_PART_TYPE, AGENT_PLAN_PART_TYPE, TODO_LIST_PART_TYPE, JOB_PROGRESS_PART_TYPE}:
-        # Only Core produces these (Core reports; the provider's own reported plan);
-        # a client that could submit one could present anything as either.
+    if part_type in _CORE_ONLY_PART_TYPES:
+        # Only Core produces these (Core reports; the provider's own reported plan;
+        # previews of committed sources; App Shell-stored provider images): a client
+        # that could submit one could present anything as any of them.
         raise _invalid(f"{field}.type", "is produced only by Core")
     if "payload" not in item:
         raise _invalid(f"{field}.payload", "is required")
