@@ -664,6 +664,9 @@ def _validate_web_search(payload: Mapping[str, Any]) -> None:
             raise PartPayloadInvalid("sources", "must not repeat a URL")
 
 
+_PREVIEW_HOST: Final = re.compile(r"(?:[a-z0-9-]+\.)+[a-z0-9-]*[a-z][a-z0-9-]*")
+
+
 def _preview_url(url: Any) -> str:
     """`web.search`'s URL checks, plus Platform's: no port other than 443.
 
@@ -673,6 +676,10 @@ def _preview_url(url: Any) -> str:
     host = _public_https_host(url, "url")
     if urlsplit(url).port not in (None, 443):
         raise PartPayloadInvalid("url", "must use the default https port")
+    # Platform's WHATWG parser reads `127.1` as an IP and punycodes Unicode hosts;
+    # either mismatch would make it refuse the whole view, so both are refused here.
+    if _PREVIEW_HOST.fullmatch(host) is None:
+        raise PartPayloadInvalid("url", "must name an ASCII domain whose last label has a letter")
     return host
 
 

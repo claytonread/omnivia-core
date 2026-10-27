@@ -43,9 +43,9 @@ def test_previews_are_derived_from_the_committed_sources_at_the_answer_commit(se
     text = f"See [B]({B}), then [A]({A}) and [wiki]({WIKI})."
     run(seeded, Scripted(search_stream({"sources": SOURCES}, text)))
     assert status(seeded).state == "succeeded", status(seeded)
-    assert previews(seeded) == [
-        (LINK_PREVIEW_PART_TYPE, {"title": "Node.js 24.0.0", "siteName": "nodejs.org", "url": A}),
+    assert previews(seeded) == [  # citation order: B, A, wiki
         (LINK_PREVIEW_PART_TYPE, {"title": "Download Node.js", "siteName": "nodejs.org", "url": B}),
+        (LINK_PREVIEW_PART_TYPE, {"title": "Node.js 24.0.0", "siteName": "nodejs.org", "url": A}),
         (LINK_PREVIEW_PART_TYPE, {"title": "Node.js (software)", "siteName": "en.wikipedia.org", "url": WIKI}),
         (WEB_PREVIEW_PART_TYPE, {"title": "Node.js 24.0.0", "url": A}),
     ]
@@ -104,9 +104,31 @@ def test_the_caps_hold_across_searches() -> None:
     webs = [payload for kind, payload in derived if kind == WEB_PREVIEW_PART_TYPE]
     assert len(links) == LINK_PREVIEW_MAX_PER_MESSAGE == 8
     assert [link["url"][-3:] for link in links] == [f"{n:03d}" for n in range(8)]  # one per URL, source order
-    # The first opened-and-cited source: 004 and 005 were committed unopened first,
-    # so the first opened one is 006.
-    assert webs == [{"title": "T 006", "url": "https://a.example/006"}]
+    # 004 was committed unopened by the first search and opened by the second:
+    # opened in any search counts, so it is the first opened-and-cited source.
+    assert webs == [{"title": "T 004", "url": "https://a.example/004"}]
+
+
+def test_link_previews_follow_citation_order_and_the_web_preview_is_the_first_cited_opened() -> None:
+    sources = [cited(f"https://a.example/{n:03d}", opened=n in (1, 2)) for n in range(4)]
+    text = "[x](https://a.example/002) [y](https://a.example/000) <https://a.example/001>"
+    derived = source_preview_parts([search(*sources)], text)
+    assert [payload["url"][-3:] for kind, payload in derived if kind == LINK_PREVIEW_PART_TYPE] == ["002", "000", "001", "003"]
+    assert [payload["url"][-3:] for kind, payload in derived if kind == WEB_PREVIEW_PART_TYPE] == ["002"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"<!-- [hidden]({A}) -->",
+        f"![image]({A})",
+        f"\\[escaped]({A})",
+        f"`[code]({A})`",
+    ],
+)
+def test_a_link_the_reader_never_sees_cites_nothing(seeded: Any, text: str) -> None:
+    run(seeded, Scripted(search_stream({"sources": SOURCES}, f"Answer. {text}")))
+    assert previews(seeded) == []
 
 
 def test_a_source_platform_would_refuse_gives_no_preview() -> None:
@@ -142,6 +164,11 @@ def test_a_source_platform_would_refuse_gives_no_preview() -> None:
         (WEB_PREVIEW_PART_TYPE, {"title": "T", "url": "https://localhost/"}),
         (WEB_PREVIEW_PART_TYPE, {"title": "T", "url": "https://a.example/", "description": "d"}),
         (WEB_PREVIEW_PART_TYPE, {"title": "x" * 257, "url": "https://a.example/"}),
+        # Platform's WHATWG parser reads these as an IP or punycodes them.
+        (WEB_PREVIEW_PART_TYPE, {"title": "T", "url": "https://127.1/x"}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "T", "url": "https://1.2.3/x"}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "T", "url": "https://bücher.example/"}),
+        (LINK_PREVIEW_PART_TYPE, {"title": "T", "siteName": "bücher.example", "url": "https://bücher.example/"}),
     ],
 )
 def test_the_preview_validators_refuse(part_type: str, payload: dict[str, Any]) -> None:

@@ -1091,12 +1091,24 @@ _MARKDOWN_TARGET: Final = re.compile(
     r"\]\((https://(?:[^\s()<>]|\([^\s()<>]*\))+)(?:\s+\"[^\"\n]*\")?\)"
 )
 _AUTOLINK: Final = re.compile(r"<(https://[^\s<>]+)>")
+#: Link syntax a reader never sees as a link: HTML comments, image targets and
+#: backslash-escaped brackets. None of them cites a source.
+_UNSEEN_LINK: Final = re.compile(r"<!--.*?-->|(?:!|\\)\[[^\]\n]*\]\([^)\n]*\)", re.DOTALL)
+
+
+def answer_link_order(text: str) -> tuple[str, ...]:
+    """Every URL the answer visibly links, in the exact form written, first mention first."""
+    prose = _UNSEEN_LINK.sub(" ", _CODE.sub(" ", text))
+    found = sorted(
+        [(match.start(), match.group(1)) for match in _MARKDOWN_TARGET.finditer(prose)]
+        + [(match.start(), match.group(1)) for match in _AUTOLINK.finditer(prose)]
+    )
+    return tuple(dict.fromkeys(url for _, url in found))
 
 
 def answer_link_urls(text: str) -> frozenset[str]:
-    """Every URL the answer deliberately links, in the exact form written."""
-    prose = _CODE.sub(" ", text)
-    return frozenset(_MARKDOWN_TARGET.findall(prose)) | frozenset(_AUTOLINK.findall(prose))
+    """Every URL the answer visibly links, in the exact form written."""
+    return frozenset(answer_link_order(text))
 
 
 def web_search_part_payload(
@@ -1187,28 +1199,35 @@ def _valid(part_type: str, payload: dict[str, Any]) -> bool:
 
 def source_preview_parts(
     parts: list[tuple[str, dict[str, Any]]],
+    answer_text: str = "",
 ) -> list[tuple[str, dict[str, Any]]]:
     """D5: previews of this message's committed `web.search` sources, never fetched.
 
-    `link.preview`: one per cited source, in committed source order (search order,
-    then each search's own order), one per URL, at most eight. `web.preview`: the
-    first source that is both opened and cited. A source Platform would refuse
-    (a non-default port, a site name over 128 bytes) gives no preview.
+    `link.preview`: one per cited source, in citation order (first mention in the
+    answer; committed source order breaks ties), one per URL, at most eight.
+    `web.preview`: the first such source that was opened in ANY of the message's
+    searches. A source Platform would refuse (a non-default port, a site name over
+    128 bytes) gives no preview.
     """
     sources: dict[str, Mapping[str, Any]] = {}
+    opened: set[str] = set()
     for part_type, payload in parts:
         if part_type == WEB_SEARCH_PART_TYPE:
             for source in payload.get("sources", ()):
                 if source["cited"]:
                     sources.setdefault(source["url"], source)
+                    if source["opened"]:
+                        opened.add(source["url"])
+    mentions = {url: index for index, url in enumerate(answer_link_order(answer_text))}
+    ordered = sorted(sources.values(), key=lambda source: mentions.get(source["url"], len(mentions)))
     links: list[tuple[str, dict[str, Any]]] = []
     web: list[tuple[str, dict[str, Any]]] = []
-    for source in sources.values():
+    for source in ordered:
         link = {"title": source["title"], "siteName": source["domain"], "url": source["url"]}
         if len(links) < LINK_PREVIEW_MAX_PER_MESSAGE and _valid(LINK_PREVIEW_PART_TYPE, link):
             links.append((LINK_PREVIEW_PART_TYPE, link))
         page = {"title": source["title"], "url": source["url"]}
-        if not web and source["opened"] and _valid(WEB_PREVIEW_PART_TYPE, page):
+        if not web and source["url"] in opened and _valid(WEB_PREVIEW_PART_TYPE, page):
             web.append((WEB_PREVIEW_PART_TYPE, page))
     return links + web
 
@@ -1316,7 +1335,7 @@ def _message_parts(
     if guardrail_notice:
         parts.append((GUARDRAIL_NOTICE_PART_TYPE, guardrail_notice_part_payload()))
     parts.extend(_tool_call_message_part(call, tool_results or {}, text) for call in tool_calls)
-    parts.extend(source_preview_parts(parts))
+    parts.extend(source_preview_parts(parts, text))
     return tuple(parts)
 
 
