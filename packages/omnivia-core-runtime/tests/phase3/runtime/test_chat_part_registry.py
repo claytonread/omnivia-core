@@ -113,6 +113,10 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
     #   agent.plan / todo.list / job.progress  the requested view of the provider's
     #               own reported plan (`codex.plan`), materialised by the executor
     #   core.report  explicit internal submit directive naming one fixed Core report
+    #   link.preview / web.preview  derived by `_message_parts` from the same
+    #               message's committed `web.search` sources (D5)
+    #   image.generation / image.asset  the App Shell's `codex.image_generation`
+    #               stored-image fact, materialised by the executor (E8)
     #   generative.ui  `chat_submit`, on the user's turn, computed by
     #               `chat_core_reports` from Core's own chat records (charts only)
     assert REGISTERED_PART_TYPES == (
@@ -127,7 +131,10 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
         FILE_TREE_PART_TYPE,
         GENERATIVE_UI_PART_TYPE,
         GUARDRAIL_NOTICE_PART_TYPE,
+        "image.asset",
+        "image.generation",
         JOB_PROGRESS_PART_TYPE,
+        "link.preview",
         MATH_STEPS_PART_TYPE,
         METRIC_NUMBER_PART_TYPE,
         PLAN_REQUEST_PART_TYPE,
@@ -141,6 +148,7 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
         TIMELINE_PART_TYPE,
         TODO_LIST_PART_TYPE,
         TOOL_CALL_PART_TYPE,
+        "web.preview",
         WEB_SEARCH_PART_TYPE,
     )
     assert is_registered_part_type(TEXT_PART_TYPE)
