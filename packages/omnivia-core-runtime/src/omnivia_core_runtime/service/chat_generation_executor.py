@@ -1977,7 +1977,11 @@ class ChatGenerationExecutor:
                         if structured_response and not guarded
                         else bool(
                             durable_chunks
-                            or self._attempt_tool_calls(job.generation_job_id, attempt_id)
+                            # An unusable guardrail fact is no response; a valid one is `guarded`.
+                            or any(
+                                call.tool_name != PROVIDER_GUARDRAIL_TOOL_NAME
+                                for call in self._attempt_tool_calls(job.generation_job_id, attempt_id)
+                            )
                             or guarded
                         )
                     )

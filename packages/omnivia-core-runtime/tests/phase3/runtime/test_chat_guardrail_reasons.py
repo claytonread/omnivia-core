@@ -21,7 +21,13 @@ from omnivia_core_runtime.service.chat_part_registry import (
     PartPayloadInvalid,
     validate_registered_payload,
 )
-from test_chat_direction_continuation import Scripted, run, status, wire
+from test_chat_direction_continuation import (
+    Scripted,
+    assistant_messages,
+    run,
+    status,
+    wire,
+)
 from test_chat_tool_call_part import (
     owned,
     parts,
@@ -106,3 +112,18 @@ def test_the_registry_admits_each_reason_only_with_its_own_copy() -> None:
     ):
         with pytest.raises(PartPayloadInvalid):
             validate_registered_payload(GUARDRAIL_NOTICE_PART_TYPE, bad)
+
+
+def test_an_unusable_fact_with_no_answer_fails_rather_than_committing_an_empty_success(seeded: Any) -> None:
+    run(seeded, Scripted(guardrail_stream({"reason": "refusal"})))
+    assert status(seeded).state != "succeeded", status(seeded)
+    assert assistant_messages(seeded) == []
+
+
+def test_the_fixed_copy_is_pinned_literally() -> None:
+    # Platform matches these strings exactly; a copy change here must move both sides together.
+    assert dict(GUARDRAIL_NOTICE_MESSAGES) == {
+        "content-filter": "The provider filtered some or all of this response.",
+        "provider-refusal": "The provider declined to answer this request.",
+        "provider-policy": "The provider's usage policy blocked this request.",
+    }
