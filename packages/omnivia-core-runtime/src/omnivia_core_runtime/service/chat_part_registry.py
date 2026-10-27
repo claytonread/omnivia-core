@@ -101,6 +101,7 @@ import math
 import re
 from collections.abc import Mapping
 from datetime import date
+from types import MappingProxyType
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -127,6 +128,7 @@ __all__ = [
     "FILE_TREE_RESPONSE_SCHEMA_REF",
     "GENERATIVE_UI_CHART_VARIANTS",
     "GENERATIVE_UI_PART_TYPE",
+    "GUARDRAIL_NOTICE_MESSAGES",
     "GUARDRAIL_NOTICE_PART_TYPE",
     "GUARDRAIL_NOTICE_REASON",
     "GUARDRAIL_NOTICE_SAFE_MESSAGE",
@@ -201,12 +203,22 @@ REASONING_SUMMARY_PART_TYPE: Final = "reasoning.summary"
 #: URLs or snippets, so this family deliberately carries neither.
 WEB_SEARCH_PART_TYPE: Final = "web.search"
 
-#: One exact provider content-filter terminal fact. The notice carries fixed,
-#: Core-authored display copy only: no provider policy prose, rejected content,
+#: One exact provider guardrail outcome, from a closed set of three (E6): a
+#: provider content filter (an exact `content-filter` finish), a provider
+#: refusal (Claude Code's `stop_reason: refusal`) or a provider usage-policy
+#: block (Codex's `cyberPolicy` turn error). The notice carries fixed,
+#: Core-authored copy only: no provider policy prose, rejected content,
 #: category labels or hidden moderation metadata cross the transcript boundary.
 GUARDRAIL_NOTICE_PART_TYPE: Final = "guardrail.notice"
 GUARDRAIL_NOTICE_REASON: Final = "content-filter"
 GUARDRAIL_NOTICE_SAFE_MESSAGE: Final = "The provider filtered some or all of this response."
+GUARDRAIL_NOTICE_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        GUARDRAIL_NOTICE_REASON: GUARDRAIL_NOTICE_SAFE_MESSAGE,
+        "provider-refusal": "The provider declined to answer this request.",
+        "provider-policy": "The provider's usage policy blocked this request.",
+    }
+)
 
 #: One explicit composer-to-Core request for the next assistant response. The
 #: schema reference is opaque on F2a but closed here because Core can execute
@@ -769,7 +781,7 @@ def _validate_image_generation(payload: Mapping[str, Any]) -> None:
 
 
 def _validate_guardrail_notice(payload: Mapping[str, Any]) -> None:
-    """The fixed display-safe notice emitted for an exact filtered finish."""
+    """The fixed display-safe notice for one closed provider guardrail reason."""
     _require_exact_keys(
         payload,
         required=frozenset({"reasonCode", "safeMessage"}),
@@ -777,10 +789,10 @@ def _validate_guardrail_notice(payload: Mapping[str, Any]) -> None:
     )
     _require_text(payload, "reasonCode", maximum=32)
     _require_text(payload, "safeMessage", maximum=256)
-    if payload["reasonCode"] != GUARDRAIL_NOTICE_REASON:
-        raise PartPayloadInvalid("reasonCode", "must identify the content-filter finish")
-    if payload["safeMessage"] != GUARDRAIL_NOTICE_SAFE_MESSAGE:
-        raise PartPayloadInvalid("safeMessage", "must be the fixed display-safe message")
+    if payload["reasonCode"] not in GUARDRAIL_NOTICE_MESSAGES:
+        raise PartPayloadInvalid("reasonCode", "must be content-filter, provider-refusal or provider-policy")
+    if payload["safeMessage"] != GUARDRAIL_NOTICE_MESSAGES[payload["reasonCode"]]:
+        raise PartPayloadInvalid("safeMessage", "must be the reason's fixed display-safe message")
 
 
 def _validate_response_format(payload: Mapping[str, Any]) -> None:

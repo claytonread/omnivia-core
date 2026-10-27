@@ -880,7 +880,7 @@ def test_a_fully_filtered_response_commits_the_notice_without_inventing_empty_te
         "reasonCode": GUARDRAIL_NOTICE_REASON,
         "safeMessage": GUARDRAIL_NOTICE_SAFE_MESSAGE,
     }
-    guardrail_hash = _message_hash("", guardrail_notice=True)[0]
+    guardrail_hash = _message_hash("", guardrail_notice=GUARDRAIL_NOTICE_REASON)[0]
     assert guardrail_hash == assistant_messages(seeded)[0].content_hash
     assert guardrail_hash != _message_hash("")[0]
     context = provider_context_through_assistant(seeded)

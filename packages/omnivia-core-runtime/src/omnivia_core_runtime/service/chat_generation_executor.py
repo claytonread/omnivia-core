@@ -79,9 +79,9 @@ from omnivia_core_runtime.service.chat_part_registry import (
     FILE_TREE_PART_TYPE,
     FILE_TREE_RESPONSE_SCHEMA_REF,
     GENERATIVE_UI_PART_TYPE,
+    GUARDRAIL_NOTICE_MESSAGES,
     GUARDRAIL_NOTICE_PART_TYPE,
     GUARDRAIL_NOTICE_REASON,
-    GUARDRAIL_NOTICE_SAFE_MESSAGE,
     IMAGE_ASSET_ALT,
     IMAGE_ASSET_PART_TYPE,
     IMAGE_GENERATION_DETAILS,
@@ -916,6 +916,11 @@ PROVIDER_WEB_SEARCH_TOOL_NAME: Final = "codex.web_search"
 #: The provider's own reported plan for the turn (Codex `turn/plan/updated`). A fact
 #: carrier, never a tool part: Core turns it into the one plan view the user asked for.
 PROVIDER_PLAN_TOOL_NAME: Final = "codex.plan"
+#: E6: a provider refusal or usage-policy block the App Shell read from the
+#: provider's structured outcome (never from prose), as `{reason}`. A fact
+#: carrier like `codex.plan`: it becomes the guardrail notice, never a tool part.
+PROVIDER_GUARDRAIL_TOOL_NAME: Final = "provider.guardrail"
+_REPORTED_GUARDRAIL_REASONS: Final = frozenset({"provider-refusal", "provider-policy"})
 #: The fixed Core-authored instruction a `plan.request` adds to its own turn.
 PLAN_REQUEST_INSTRUCTION: Final = (
     "OmniVia request: plan this task with your planning tool before you work on it, "
@@ -1246,12 +1251,9 @@ def reasoning_summary_part_payload(
     }
 
 
-def guardrail_notice_part_payload() -> dict[str, Any]:
-    """The one fixed transcript notice for a provider content-filter finish."""
-    return {
-        "reasonCode": GUARDRAIL_NOTICE_REASON,
-        "safeMessage": GUARDRAIL_NOTICE_SAFE_MESSAGE,
-    }
+def guardrail_notice_part_payload(reason: str = GUARDRAIL_NOTICE_REASON) -> dict[str, Any]:
+    """The fixed transcript notice for one closed provider guardrail reason."""
+    return {"reasonCode": reason, "safeMessage": GUARDRAIL_NOTICE_MESSAGES[reason]}
 
 
 def structured_output_message_part(
@@ -1306,7 +1308,7 @@ def _message_parts(
     text: str,
     tool_calls: tuple[chat.ChatToolCall, ...] = (),
     reasoning_summaries: tuple[chat.GenerationReasoningSummary, ...] = (),
-    guardrail_notice: bool = False,
+    guardrail_notice: str | None = None,
     structured_outputs: tuple[chat.GenerationStructuredOutput, ...] = (),
     tool_results: Mapping[str, chat.ChatToolResult] | None = None,
     plan_part: tuple[str, dict[str, Any]] | None = None,
@@ -1324,7 +1326,7 @@ def _message_parts(
         parts.append(
             (REASONING_SUMMARY_PART_TYPE, reasoning_summary_part_payload(reasoning_summaries))
         )
-    if text or (not tool_calls and not structured_outputs and not guardrail_notice and not images):
+    if text or (not tool_calls and not structured_outputs and guardrail_notice is None and not images):
         # A text-only commit keeps its text part whatever it holds, so no pre-C9
         # message changes meaning; only typed non-text content can omit it.
         parts.append(("text", {"text": text}))
@@ -1332,8 +1334,8 @@ def _message_parts(
     if plan_part is not None:
         parts.append(plan_part)
     parts.extend(images)
-    if guardrail_notice:
-        parts.append((GUARDRAIL_NOTICE_PART_TYPE, guardrail_notice_part_payload()))
+    if guardrail_notice is not None:
+        parts.append((GUARDRAIL_NOTICE_PART_TYPE, guardrail_notice_part_payload(guardrail_notice)))
     parts.extend(_tool_call_message_part(call, tool_results or {}, text) for call in tool_calls)
     parts.extend(source_preview_parts(parts, text))
     return tuple(parts)
@@ -1343,7 +1345,7 @@ def _message_hash(
     text: str,
     tool_calls: tuple[chat.ChatToolCall, ...] = (),
     reasoning_summaries: tuple[chat.GenerationReasoningSummary, ...] = (),
-    guardrail_notice: bool = False,
+    guardrail_notice: str | None = None,
     structured_outputs: tuple[chat.GenerationStructuredOutput, ...] = (),
     tool_results: Mapping[str, chat.ChatToolResult] | None = None,
     plan_part: tuple[str, dict[str, Any]] | None = None,
@@ -1948,7 +1950,12 @@ class ChatGenerationExecutor:
                     "error",
                     "cancelled",
                 }:
-                    content_filtered = event.get("finishReason") == GUARDRAIL_NOTICE_REASON
+                    guardrail = (
+                        GUARDRAIL_NOTICE_REASON
+                        if event.get("finishReason") == GUARDRAIL_NOTICE_REASON
+                        else self._reported_guardrail(job.generation_job_id, attempt_id)
+                    )
+                    guarded = guardrail is not None
                     durable_chunks = chat.read_generation_text_chunks(
                         self.connection,
                         workspace_id=self.workspace_id,
@@ -1967,11 +1974,11 @@ class ChatGenerationExecutor:
                     # guardrail part; every other empty success remains malformed.
                     has_required_response = (
                         len(durable_outputs) == 1
-                        if structured_response and not content_filtered
+                        if structured_response and not guarded
                         else bool(
                             durable_chunks
                             or self._attempt_tool_calls(job.generation_job_id, attempt_id)
-                            or content_filtered
+                            or guarded
                         )
                     )
                     if (
@@ -1989,7 +1996,7 @@ class ChatGenerationExecutor:
                     # A filtered boundary is final for this attempt: continuing it
                     # with a Direction would ask a second request to evade the exact
                     # provider decision the committed notice reports.
-                    if not content_filtered and not structured_response:
+                    if not guarded and not structured_response:
                         continued_as = self._continue_with_direction(
                             job=job,
                             attempt_id=attempt_id,
@@ -2003,7 +2010,7 @@ class ChatGenerationExecutor:
                             attempt_id=attempt_id,
                             text="".join(hop.prior_text for hop in hops)
                             + "".join(chunk.text_content for chunk in durable_chunks),
-                            guardrail_notice=content_filtered,
+                            guardrail_notice=guardrail,
                         )
                         append_provider_generation_event(
                             self.connection,
@@ -2581,6 +2588,23 @@ class ChatGenerationExecutor:
             return finish_event
         return {key: value for key, value in finish_event.items() if key != "providerEventId"}
 
+    def _reported_guardrail(self, generation_job_id: str, attempt_id: str) -> str | None:
+        """The closed reason of this attempt's last `provider.guardrail` fact, or None."""
+        calls = [
+            call
+            for call in self._attempt_tool_calls(generation_job_id, attempt_id)
+            if call.tool_name == PROVIDER_GUARDRAIL_TOOL_NAME
+        ]
+        result = (
+            chat.read_chat_tool_result(self.connection, workspace_id=self.workspace_id, tool_call_id=calls[-1].tool_call_id)
+            if calls
+            else None
+        )
+        if result is None or result.status != "succeeded" or set(result.result_payload) != {"reason"}:
+            return None
+        reason = result.result_payload["reason"]
+        return reason if isinstance(reason, str) and reason in _REPORTED_GUARDRAIL_REASONS else None
+
     def _attempt_tool_calls(
         self, generation_job_id: str, attempt_id: str
     ) -> tuple[chat.ChatToolCall, ...]:
@@ -2744,7 +2768,7 @@ class ChatGenerationExecutor:
         job: chat.GenerationJob,
         attempt_id: str,
         text: str,
-        guardrail_notice: bool = False,
+        guardrail_notice: str | None = None,
     ) -> str:
         message_id = _stable_id("assistant", job.generation_job_id)
         # C9: read BEFORE the hash, because the hash is over the whole part
@@ -2759,7 +2783,9 @@ class ChatGenerationExecutor:
         # A reported plan is a fact carrier, not a tool part; the user's requested
         # view of the LAST reported plan is the only thing it becomes.
         tool_calls = tuple(
-            call for call in all_calls if call.tool_name not in {PROVIDER_PLAN_TOOL_NAME, PROVIDER_IMAGE_TOOL_NAME}
+            call
+            for call in all_calls
+            if call.tool_name not in {PROVIDER_PLAN_TOOL_NAME, PROVIDER_IMAGE_TOOL_NAME, PROVIDER_GUARDRAIL_TOOL_NAME}
         )
         images = image_parts(
             [
