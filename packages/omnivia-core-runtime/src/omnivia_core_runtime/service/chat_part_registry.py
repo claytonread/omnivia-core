@@ -626,7 +626,7 @@ def _validate_web_search_source(source: Any, index: int) -> str:
     field = f"sources[{index}]"
     if not isinstance(source, Mapping) or set(source) != _WEB_SEARCH_SOURCE_KEYS:
         raise PartPayloadInvalid(field, "must be exactly url, title, domain, opened and cited")
-    url = source["url"]
+    url: str = source["url"]
     if source["domain"] != _public_https_host(url, f"{field}.url"):
         raise PartPayloadInvalid(f"{field}.domain", "must be the URL's own host")
     _source_title(source["title"], f"{field}.title")
