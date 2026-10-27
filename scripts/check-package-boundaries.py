@@ -238,17 +238,25 @@ def check_wheel_package_selection() -> list[str]:
     return findings
 
 
+#: The current runtime release. Change it deliberately with each runtime release.
+RUNTIME_RELEASE_VERSION = "0.1.14"
+
+
 def check_versions_and_python_requirement() -> list[str]:
     findings: list[str] = []
     for pkg in ALL_PACKAGES:
         manifest = load_manifest(pkg.manifest_path)
         version = get_str(manifest, "project", "version")
         # The runtime's version is its signed release identity: the shared
-        # runtime selects the highest installed release_version, so each local
-        # runtime release advances it. It stays within 0.1.x.
+        # runtime selects the highest installed release_version. It is pinned
+        # EXACTLY, so a version change is never silent: each runtime release
+        # must change RUNTIME_RELEASE_VERSION on purpose, in the same commit.
         if pkg is RUNTIME:
-            if re.fullmatch(r"0\.1\.(0|[1-9][0-9]*)", version) is None:
-                findings.append(f"{pkg.manifest_path}: project.version={version!r}, expected '0.1.x'")
+            if version != RUNTIME_RELEASE_VERSION:
+                findings.append(
+                    f"{pkg.manifest_path}: project.version={version!r}, "
+                    f"expected {RUNTIME_RELEASE_VERSION!r}"
+                )
         elif version != "0.1.0":
             findings.append(f"{pkg.manifest_path}: project.version={version!r}, expected '0.1.0'")
         requires_python = get_str(manifest, "project", "requires-python")

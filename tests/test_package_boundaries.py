@@ -58,6 +58,24 @@ def test_versions_and_python_requirement() -> None:
     assert boundaries.check_versions_and_python_requirement() == []
 
 
+@pytest.mark.parametrize("version", ["0.1.13", "0.1.15", "0.2.0", "0.1.014"])
+def test_a_runtime_version_other_than_the_pinned_release_is_refused(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    real = boundaries.load_manifest
+
+    def load(path: Path) -> dict:
+        manifest = real(path)
+        if path == boundaries.RUNTIME.manifest_path:
+            manifest = {**manifest, "project": {**manifest["project"], "version": version}}
+        return manifest
+
+    monkeypatch.setattr(boundaries, "load_manifest", load)
+    assert boundaries.check_versions_and_python_requirement() == [
+        f"{boundaries.RUNTIME.manifest_path}: project.version={version!r}, expected '0.1.14'"
+    ]
+
+
 def test_build_system_is_pinned_hatchling() -> None:
     assert boundaries.check_build_system() == []
 
