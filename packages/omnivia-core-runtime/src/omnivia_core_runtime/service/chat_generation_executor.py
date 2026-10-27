@@ -84,8 +84,10 @@ from omnivia_core_runtime.service.chat_part_registry import (
     GUARDRAIL_NOTICE_SAFE_MESSAGE,
     IMAGE_ASSET_ALT,
     IMAGE_ASSET_PART_TYPE,
+    IMAGE_GENERATION_DETAILS,
     IMAGE_GENERATION_MODEL,
     IMAGE_GENERATION_PART_TYPE,
+    IMAGE_GENERATION_PROMPT_UNREPORTED,
     IMAGE_GENERATION_PROVIDER,
     IMAGE_MAX_PER_MESSAGE,
     JOB_PROGRESS_PART_TYPE,
@@ -933,39 +935,61 @@ PROVIDER_IMAGE_TOOL_NAME: Final = "codex.image_generation"
 _IMAGE_FACT_KEYS: Final = frozenset({"assetRef", "sha256", "mediaType", "byteSize", "width", "height"})
 
 
-def image_parts(results: list[chat.ChatToolResult | None]) -> tuple[tuple[str, dict[str, Any]], ...]:
-    """`image.generation` (only when a revised prompt was reported) then `image.asset`, per image.
+def _image_fact(result: chat.ChatToolResult | None) -> tuple[str | None, dict[str, Any] | None, str | None] | None:
+    """(revised prompt, asset or None, failure or None) for one valid fact, else None."""
+    if result is None or result.status != "succeeded":
+        return None
+    fact = result.result_payload
+    prompt = fact.get("revisedPrompt")
+    if "revisedPrompt" in fact and not image_generation_prompt_valid(prompt):
+        return None
+    keys = set(fact) - {"revisedPrompt"}
+    if keys == {"failure"}:
+        failure = fact["failure"]
+        return (prompt, None, failure) if isinstance(failure, str) and failure in IMAGE_GENERATION_DETAILS else None
+    if keys != _IMAGE_FACT_KEYS:
+        return None
+    asset = {**{key: fact[key] for key in _IMAGE_FACT_KEYS}, "alt": IMAGE_ASSET_ALT}
+    return (prompt, asset, None) if _valid(IMAGE_ASSET_PART_TYPE, asset) else None
 
-    Built only from committed provider results. A fact outside the exact shape
-    gives no image rather than a guessed one; at most twelve per message.
+
+def image_parts(results: list[chat.ChatToolResult | None]) -> tuple[tuple[str, dict[str, Any]], ...]:
+    """The image parts for a message, shaped so the renderer folds or galleries them.
+
+    Built only from committed provider results (saved `{assetRef, ...}` or failed
+    `{failure}` facts, each with optional `revisedPrompt`); a fact outside those
+    exact shapes gives nothing; at most twelve facts are considered.
+
+    - One valid fact: saved with a revised prompt, an `image.generation`
+      (`succeeded`) then its `image.asset`; saved without one, only the
+      `image.asset`; failed, one `image.generation` (`failed` + fixed detail)
+      whose prompt is the revised prompt, else the fixed fallback.
+    - Two or more: every saved `image.asset` first and contiguous (one gallery),
+      then one failed `image.generation` per failed fact. No summary for saved
+      ones, so their per-image revised prompts are deliberately not shown.
     """
-    out: list[tuple[str, dict[str, Any]]] = []
-    for result in results[:IMAGE_MAX_PER_MESSAGE]:
-        if result is None or result.status != "succeeded":
-            continue
-        fact = result.result_payload
-        prompt = fact.get("revisedPrompt")
-        if set(fact) - {"revisedPrompt"} != _IMAGE_FACT_KEYS or (
-            "revisedPrompt" in fact and not image_generation_prompt_valid(prompt)
-        ):
-            continue
-        asset = {**{key: fact[key] for key in _IMAGE_FACT_KEYS}, "alt": IMAGE_ASSET_ALT}
-        if not _valid(IMAGE_ASSET_PART_TYPE, asset):
-            continue
-        if prompt is not None:
-            out.append(
-                (
-                    IMAGE_GENERATION_PART_TYPE,
-                    {
-                        "prompt": prompt,
-                        "provider": IMAGE_GENERATION_PROVIDER,
-                        "model": IMAGE_GENERATION_MODEL,
-                        "state": "succeeded",
-                    },
-                )
-            )
-        out.append((IMAGE_ASSET_PART_TYPE, asset))
-    return tuple(out)
+    facts = [fact for result in results[:IMAGE_MAX_PER_MESSAGE] if (fact := _image_fact(result)) is not None]
+
+    def generation(prompt: str | None, failure: str | None) -> tuple[str, dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "prompt": prompt if prompt is not None else IMAGE_GENERATION_PROMPT_UNREPORTED,
+            "provider": IMAGE_GENERATION_PROVIDER,
+            "model": IMAGE_GENERATION_MODEL,
+            "state": "succeeded" if failure is None else "failed",
+        }
+        if failure is not None:
+            payload["detail"] = IMAGE_GENERATION_DETAILS[failure]
+        return IMAGE_GENERATION_PART_TYPE, payload
+
+    if len(facts) == 1:
+        prompt, asset, failure = facts[0]
+        out = [] if asset is not None and prompt is None else [generation(prompt, failure)]
+        if asset is not None:
+            out.append((IMAGE_ASSET_PART_TYPE, asset))
+        return tuple(out)
+    saved = [(IMAGE_ASSET_PART_TYPE, asset) for _, asset, _ in facts if asset is not None]
+    failed = [generation(prompt, failure) for prompt, asset, failure in facts if asset is None]
+    return tuple(saved + failed)
 
 
 _DERIVED_PART_TYPES: Final = frozenset(

@@ -132,8 +132,10 @@ __all__ = [
     "GUARDRAIL_NOTICE_SAFE_MESSAGE",
     "IMAGE_ASSET_ALT",
     "IMAGE_ASSET_PART_TYPE",
+    "IMAGE_GENERATION_DETAILS",
     "IMAGE_GENERATION_MODEL",
     "IMAGE_GENERATION_PART_TYPE",
+    "IMAGE_GENERATION_PROMPT_UNREPORTED",
     "IMAGE_GENERATION_PROVIDER",
     "IMAGE_MAX_PER_MESSAGE",
     "JOB_PROGRESS_PART_TYPE",
@@ -400,6 +402,11 @@ IMAGE_GENERATION_MAX_PROMPT_UTF8_BYTES: Final = 4_096
 IMAGE_GENERATION_PROVIDER: Final = "Codex"
 IMAGE_GENERATION_MODEL: Final = "image_gen"
 IMAGE_MAX_PER_MESSAGE: Final = 12
+IMAGE_GENERATION_PROMPT_UNREPORTED: Final = "Not reported by the provider"
+IMAGE_GENERATION_DETAILS: Final = {
+    "generation": "Codex did not return an image.",
+    "save": "Codex generated an image, but OmniVia could not save it.",
+}
 _IMAGE_ASSET_REF: Final = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 _PROMPT_CONTROL: Final = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -730,16 +737,26 @@ def image_generation_prompt_valid(prompt: Any) -> bool:
 
 
 def _validate_image_generation(payload: Mapping[str, Any]) -> None:
-    """The provider's completed generation: its reported (revised) prompt, fixed labels."""
+    """The provider's generation: reported (or fixed fallback) prompt, fixed labels.
+
+    `failed` must carry one of the fixed Core-authored `detail` strings;
+    `succeeded` must not carry `detail`.
+    """
     _require_exact_keys(
-        payload, required=frozenset({"prompt", "provider", "model", "state"}), optional=frozenset()
+        payload, required=frozenset({"prompt", "provider", "model", "state"}), optional=frozenset({"detail"})
     )
     if not image_generation_prompt_valid(payload["prompt"]):
         raise PartPayloadInvalid("prompt", "must be non-empty, trimmed, control-free and at most 4096 UTF-8 bytes")
     if payload["provider"] != IMAGE_GENERATION_PROVIDER or payload["model"] != IMAGE_GENERATION_MODEL:
         raise PartPayloadInvalid("provider", "must be the fixed provider and tool labels")
-    if payload["state"] != "succeeded":
-        raise PartPayloadInvalid("state", "must be succeeded")
+    if payload["state"] == "succeeded":
+        if "detail" in payload:
+            raise PartPayloadInvalid("detail", "is only allowed when state is failed")
+    elif payload["state"] == "failed":
+        if payload.get("detail") not in IMAGE_GENERATION_DETAILS.values():
+            raise PartPayloadInvalid("detail", "must be one of the fixed Core-authored failure strings")
+    else:
+        raise PartPayloadInvalid("state", "must be succeeded or failed")
 
 
 def _validate_guardrail_notice(payload: Mapping[str, Any]) -> None:

@@ -94,12 +94,70 @@ def test_a_valid_image_is_committed_as_generation_then_asset(seeded: Any) -> Non
     ]  # no tool.call part: the fact carrier is not a tool card
 
 
-def test_without_a_revised_prompt_only_the_asset_is_committed(seeded: Any) -> None:
-    fact = {key: value for key, value in FACT.items() if key != "revisedPrompt"}
-    run(seeded, Scripted(image_stream(fact, fact | {"assetRef": "genimg_fedcba9876543210"})))
-    kinds = [kind for kind, _ in committed(seeded)]
-    # Two adjacent image.asset parts: what Platform groups into the gallery.
-    assert kinds == ["text", IMAGE_ASSET_PART_TYPE, IMAGE_ASSET_PART_TYPE]
+FALLBACK = "Not reported by the provider"
+NO_PROMPT = {key: value for key, value in FACT.items() if key != "revisedPrompt"}
+SECOND = NO_PROMPT | {"assetRef": "genimg_fedcba9876543210"}
+THIRD = NO_PROMPT | {"assetRef": "genimg_aaaaaaaaaaaaaaaa"}
+DETAIL = {
+    "generation": "Codex did not return an image.",
+    "save": "Codex generated an image, but OmniVia could not save it.",
+}
+
+
+def failed_generation(reason: str, prompt: str = FALLBACK) -> tuple[str, dict[str, Any]]:
+    return (IMAGE_GENERATION_PART_TYPE, GENERATION | {"prompt": prompt, "state": "failed", "detail": DETAIL[reason]})
+
+
+def asset(fact: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    return (IMAGE_ASSET_PART_TYPE, {k: v for k, v in fact.items() if k != "revisedPrompt"} | {"alt": ASSET["alt"]})
+
+
+def test_a_single_saved_image_without_a_revised_prompt_is_only_the_asset(seeded: Any) -> None:
+    run(seeded, Scripted(image_stream(NO_PROMPT)))
+    assert committed(seeded) == [("text", {"text": "Here is the image."}), asset(NO_PROMPT)]
+
+
+@pytest.mark.parametrize("reason", ["generation", "save"])
+def test_a_single_failed_fact_commits_one_failed_generation(seeded: Any, reason: str) -> None:
+    run(seeded, Scripted(image_stream({"failure": reason})))
+    assert committed(seeded) == [("text", {"text": "Here is the image."}), failed_generation(reason)]
+
+
+def test_a_single_failed_fact_keeps_a_valid_revised_prompt(seeded: Any) -> None:
+    run(seeded, Scripted(image_stream({"failure": "save", "revisedPrompt": "A red square."})))
+    assert committed(seeded)[1] == failed_generation("save", "A red square.")
+
+
+@pytest.mark.parametrize("fact", [{"failure": "other"}, {"failure": 3}, {"failure": ["save"]}, {"failure": "save", "x": 1}])
+def test_an_invalid_failure_fact_is_ignored(seeded: Any, fact: dict[str, Any]) -> None:
+    run(seeded, Scripted(image_stream(fact)))
+    assert [kind for kind, _ in committed(seeded)] == ["text"]
+
+
+@pytest.mark.parametrize("facts", [(FACT, SECOND), (FACT, SECOND, THIRD)])
+def test_two_and_three_saved_images_are_contiguous_assets_without_a_summary(
+    seeded: Any, facts: tuple[dict[str, Any], ...]
+) -> None:
+    run(seeded, Scripted(image_stream(*facts)))
+    assert committed(seeded)[1:] == [asset(fact) for fact in facts]
+
+
+def test_mixed_facts_put_assets_first_then_failures_in_order(seeded: Any) -> None:
+    run(
+        seeded,
+        Scripted(image_stream({"failure": "save"}, FACT, {"failure": "generation", "revisedPrompt": "P."}, SECOND)),
+    )
+    assert committed(seeded)[1:] == [
+        asset(FACT),
+        asset(SECOND),
+        failed_generation("save"),
+        failed_generation("generation", "P."),
+    ]
+
+
+def test_an_invalid_fact_does_not_count_toward_the_single_fact_rule(seeded: Any) -> None:
+    run(seeded, Scripted(image_stream(FACT, {"failure": "bogus"})))
+    assert [kind for kind, _ in committed(seeded)[1:]] == [IMAGE_GENERATION_PART_TYPE, IMAGE_ASSET_PART_TYPE]
 
 
 def test_a_failed_or_malformed_fact_commits_no_image(seeded: Any) -> None:
@@ -184,9 +242,18 @@ def test_every_image_asset_bound_refuses(change: dict[str, Any]) -> None:
         {"model": "gpt-image-1"},
         {"state": "generating"},
         {"progress": 100},
-        {"detail": "d"},
+        {"detail": "d"},  # detail on a succeeded part
+        {"detail": DETAIL["save"]},  # still not allowed on succeeded
+        {"state": "failed"},  # failed without detail
+        {"state": "failed", "detail": "d"},  # unknown detail
+        {"state": "failed", "detail": 5},
     ],
 )
 def test_every_image_generation_bound_refuses(change: dict[str, Any]) -> None:
     with pytest.raises(PartPayloadInvalid):
         validate_registered_payload(IMAGE_GENERATION_PART_TYPE, GENERATION | change)
+
+
+def test_the_registry_accepts_failed_with_each_fixed_detail_and_the_fallback_prompt() -> None:
+    for reason in DETAIL:
+        validate_registered_payload(*failed_generation(reason))
