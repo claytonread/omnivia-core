@@ -146,6 +146,8 @@ __all__ = [
     "LINK_PREVIEW_PART_TYPE",
     "MATH_STEPS_PART_TYPE",
     "MATH_STEPS_RESPONSE_SCHEMA_REF",
+    "MEMORY_REFERENCE_PART_TYPE",
+    "MEMORY_REQUEST_PART_TYPE",
     "METRIC_NUMBER_PART_TYPE",
     "NUMBER_TICKER_RESPONSE_SCHEMA_REF",
     "PART_REGISTRY_VERSION",
@@ -162,6 +164,7 @@ __all__ = [
     "RESEARCH_REPORT_TITLE",
     "RESEARCH_REQUEST_PART_TYPE",
     "RESPONSE_FORMAT_PART_TYPE",
+    "RETRIEVAL_CHUNKS_PART_TYPE",
     "RICH_PROSE_PART_TYPE",
     "SCORE_BREAKDOWN_PART_TYPE",
     "SCORE_BREAKDOWN_RESPONSE_SCHEMA_REF",
@@ -188,8 +191,10 @@ __all__ = [
 #: Bumped when a registered family's shape changes in a way a consumer must
 #: notice, and -- under the D2 typed-part ADR (accepted 2026-10-27) -- with each
 #: change that registers ADR families. 2: `research.request` with
-#: `research.report` (§3.2). Families registered before the ADR did not bump it.
-PART_REGISTRY_VERSION: Final = 2
+#: `research.report` (§3.2). 3: `memory.request` with `memory.reference` and
+#: `retrieval.chunks` (§3.5, §4.2, D6 slice 1). Families registered before the ADR
+#: did not bump it.
+PART_REGISTRY_VERSION: Final = 3
 
 #: The assistant's and the composer's text. The one family that predates this
 #: registry on both sides.
@@ -312,6 +317,11 @@ RESEARCH_REQUEST_PART_TYPE: Final = "research.request"
 #: number the model stated.
 RESEARCH_REPORT_PART_TYPE: Final = "research.report"
 RESEARCH_REPORT_TITLE: Final = "Research report"
+#: D6 slice 1 (owner decisions 2026-10-27): the per-turn opt-in (internal, empty,
+#: at most one) and the two parts Core derives from the turn's context-lineage row.
+MEMORY_REQUEST_PART_TYPE: Final = "memory.request"
+MEMORY_REFERENCE_PART_TYPE: Final = "memory.reference"
+RETRIEVAL_CHUNKS_PART_TYPE: Final = "retrieval.chunks"
 RESEARCH_REPORT_MAX_SECTIONS: Final = 12
 RESEARCH_REPORT_MAX_HEADING_UTF8_BYTES: Final = 160
 RESEARCH_REPORT_MAX_PREVIEW_UTF8_BYTES: Final = 240
@@ -459,6 +469,8 @@ PRESENTATION_ONLY_PART_TYPES: Final = frozenset(
         IMAGE_GENERATION_PART_TYPE,
         IMAGE_ASSET_PART_TYPE,
         RESEARCH_REPORT_PART_TYPE,
+        MEMORY_REFERENCE_PART_TYPE,
+        RETRIEVAL_CHUNKS_PART_TYPE,
     }
 )
 
@@ -1837,6 +1849,62 @@ def _validate_research_report(payload: Mapping[str, Any]) -> None:
     _bounded_index(payload, "sourcesRead", RESEARCH_REPORT_MAX_SOURCES_READ)
 
 
+def _validate_memory_request(payload: Mapping[str, Any]) -> None:
+    """One closed internal request that Core select memory for this turn; no fields."""
+    _require_exact_keys(payload, required=frozenset(), optional=frozenset())
+
+
+def _memory_identity(item: Mapping[str, Any], field: str) -> None:
+    """A governed record id (scoped) and its opaque version string, never a path or URL."""
+    if not isinstance(item["recordId"], str) or _WORKSPACE_SCOPED_ID.fullmatch(item["recordId"]) is None:
+        raise PartPayloadInvalid(f"{field}.recordId", "must be a governed record id")
+    _report_text(item, "revision", 128)
+
+
+def _validate_memory_reference(payload: Mapping[str, Any]) -> None:
+    """D2 ADR §4.2: the governed records Core gave the provider for this turn."""
+    _require_exact_keys(payload, required=frozenset({"items"}), optional=frozenset())
+    items = payload["items"]
+    if not isinstance(items, list) or not 1 <= len(items) <= 12:
+        raise PartPayloadInvalid("items", "must hold 1 to 12 items")
+    for index, item in enumerate(items):
+        field = f"items[{index}]"
+        if not isinstance(item, Mapping):
+            raise PartPayloadInvalid(field, "must be an object")
+        _require_exact_keys(item, required=frozenset({"id", "recordId", "revision", "label"}), optional=frozenset())
+        if item["id"] != f"memory-{index + 1}":
+            raise PartPayloadInvalid(f"{field}.id", "must be the item's Core-issued ordinal id")
+        _memory_identity(item, field)
+        _report_text(item, "label", 160)
+
+
+def _validate_retrieval_chunks(payload: Mapping[str, Any]) -> None:
+    """D2 ADR §3.5 (as amended 2026-10-27): the excerpts Core injected, with matched-terms scores."""
+    _require_exact_keys(payload, required=frozenset({"query", "chunks"}), optional=frozenset())
+    _report_text(payload, "query", 512)
+    chunks = payload["chunks"]
+    if not isinstance(chunks, list) or not 1 <= len(chunks) <= 8:
+        raise PartPayloadInvalid("chunks", "must hold 1 to 8 chunks")
+    for index, chunk in enumerate(chunks):
+        field = f"chunks[{index}]"
+        if not isinstance(chunk, Mapping):
+            raise PartPayloadInvalid(field, "must be an object")
+        _require_exact_keys(
+            chunk,
+            required=frozenset({"id", "recordId", "revision", "source", "locator", "score", "text"}),
+            optional=frozenset(),
+        )
+        if chunk["id"] != f"chunk-{index + 1}":
+            raise PartPayloadInvalid(f"{field}.id", "must be the chunk's Core-issued ordinal id")
+        _memory_identity(chunk, field)
+        _report_text(chunk, "source", 160)
+        _report_text(chunk, "locator", 128)
+        _report_text(chunk, "text", 1024)
+        score = chunk["score"]
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or not 0 <= score <= 1:
+            raise PartPayloadInvalid(f"{field}.score", "must be a number from 0 to 1")
+
+
 def _validate_agent_plan(payload: Mapping[str, Any]) -> None:
     """The provider's reported plan as steps and the first step not yet done."""
     _require_exact_keys(payload, required=frozenset({"title", "steps", "activeIndex"}), optional=frozenset())
@@ -2012,6 +2080,9 @@ _VALIDATORS: Final[Mapping[str, Any]] = {
     PLAN_REQUEST_PART_TYPE: _validate_plan_request,
     RESEARCH_REQUEST_PART_TYPE: _validate_research_request,
     RESEARCH_REPORT_PART_TYPE: _validate_research_report,
+    MEMORY_REQUEST_PART_TYPE: _validate_memory_request,
+    MEMORY_REFERENCE_PART_TYPE: _validate_memory_reference,
+    RETRIEVAL_CHUNKS_PART_TYPE: _validate_retrieval_chunks,
     AGENT_PLAN_PART_TYPE: _validate_agent_plan,
     TODO_LIST_PART_TYPE: _validate_todo_list,
     JOB_PROGRESS_PART_TYPE: _validate_job_progress,

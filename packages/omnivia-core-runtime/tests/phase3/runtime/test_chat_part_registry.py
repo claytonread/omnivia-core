@@ -117,6 +117,9 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
     #               message's committed `web.search` sources (D5)
     #   image.generation / image.asset  the App Shell's `codex.image_generation`
     #               stored-image fact, materialised by the executor (E8)
+    #   memory.request  explicit internal submit directive asking Core to select memory (D6)
+    #   memory.reference / retrieval.chunks  derived by `_materialize_assistant` from the
+    #               job's context-lineage row (D6 slice 1)
     #   research.request  explicit internal submit directive asking for a report (D2 §3.2)
     #   research.report  derived by `_message_parts` from the answer's headings and
     #               the same message's committed `web.search` sources (D2 §3.2)
@@ -139,12 +142,15 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
         JOB_PROGRESS_PART_TYPE,
         "link.preview",
         MATH_STEPS_PART_TYPE,
+        "memory.reference",
+        "memory.request",
         METRIC_NUMBER_PART_TYPE,
         PLAN_REQUEST_PART_TYPE,
         REASONING_SUMMARY_PART_TYPE,
         "research.report",
         "research.request",
         RESPONSE_FORMAT_PART_TYPE,
+        "retrieval.chunks",
         RICH_PROSE_PART_TYPE,
         SCORE_BREAKDOWN_PART_TYPE,
         SERVER_PANEL_PART_TYPE,
@@ -177,7 +183,7 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
     assert is_registered_part_type(FILE_TREE_PART_TYPE)
     # The D2 typed-part ADR (accepted 2026-10-27) bumps the version with each
     # family it registers; families registered before it did not.
-    assert PART_REGISTRY_VERSION == 2
+    assert PART_REGISTRY_VERSION == 3
 
 
 def test_an_unregistered_family_is_passed_through_and_never_refused() -> None:

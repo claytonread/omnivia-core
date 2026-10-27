@@ -64,6 +64,15 @@ from omnivia_core_runtime.service.chat_generation import (
     provider_finish_id,
     stage_direction_continuation,
 )
+from omnivia_core_runtime.service.chat_memory_context import (
+    MemoryLineage,
+    memory_parts,
+    memory_prompt_text,
+    query_terms,
+    read_lineage,
+    select_memory,
+    write_lineage,
+)
 from omnivia_core_runtime.service.chat_part_registry import (
     ACTIVITY_SERIES_PART_TYPE,
     ACTIVITY_SERIES_RESPONSE_SCHEMA_REF,
@@ -96,6 +105,8 @@ from omnivia_core_runtime.service.chat_part_registry import (
     LINK_PREVIEW_PART_TYPE,
     MATH_STEPS_PART_TYPE,
     MATH_STEPS_RESPONSE_SCHEMA_REF,
+    MEMORY_REFERENCE_PART_TYPE,
+    MEMORY_REQUEST_PART_TYPE,
     METRIC_NUMBER_PART_TYPE,
     NUMBER_TICKER_RESPONSE_SCHEMA_REF,
     PLAN_REQUEST_PART_TYPE,
@@ -108,6 +119,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     RESEARCH_REPORT_TITLE,
     RESEARCH_REQUEST_PART_TYPE,
     RESPONSE_FORMAT_PART_TYPE,
+    RETRIEVAL_CHUNKS_PART_TYPE,
     RICH_PROSE_PART_TYPE,
     SCORE_BREAKDOWN_PART_TYPE,
     SCORE_BREAKDOWN_RESPONSE_SCHEMA_REF,
@@ -1023,6 +1035,8 @@ _DERIVED_PART_TYPES: Final = frozenset(
         IMAGE_GENERATION_PART_TYPE,
         IMAGE_ASSET_PART_TYPE,
         RESEARCH_REPORT_PART_TYPE,
+        MEMORY_REFERENCE_PART_TYPE,
+        RETRIEVAL_CHUNKS_PART_TYPE,
     }
 )
 
@@ -1073,6 +1087,13 @@ def plan_view_part(view: str | None, result: chat.ChatToolResult | None) -> tupl
     except PartPayloadInvalid:
         return None
     return part_type, payload
+
+
+def _trigger_requested_memory(connection: sqlite3.Connection, *, workspace_id: str, trigger_message_id: str) -> bool:
+    return any(
+        part.part_type == MEMORY_REQUEST_PART_TYPE and part.visibility == "internal"
+        for part in chat.read_message_parts(connection, workspace_id=workspace_id, message_id=trigger_message_id)
+    )
 
 
 def _trigger_requested_research(connection: sqlite3.Connection, *, workspace_id: str, trigger_message_id: str) -> bool:
@@ -1447,6 +1468,7 @@ def _message_parts(
     plan_part: tuple[str, dict[str, Any]] | None = None,
     images: tuple[tuple[str, dict[str, Any]], ...] = (),
     research: bool = False,
+    memory: tuple[tuple[str, dict[str, Any]], ...] = (),
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
     """Ordered parts: provider summary, answer text, guardrail, then tools.
 
@@ -1460,10 +1482,12 @@ def _message_parts(
         parts.append(
             (REASONING_SUMMARY_PART_TYPE, reasoning_summary_part_payload(reasoning_summaries))
         )
-    if text or (not tool_calls and not structured_outputs and guardrail_notice is None and not images):
+    if text or (not tool_calls and not structured_outputs and guardrail_notice is None and not images and not memory):
         # A text-only commit keeps its text part whatever it holds, so no pre-C9
         # message changes meaning; only typed non-text content can omit it.
         parts.append(("text", {"text": text}))
+    # D6: the memory Core gave the provider for this turn, from the lineage row.
+    parts.extend(memory)
     parts.extend(structured_output_message_part(output) for output in structured_outputs)
     if plan_part is not None:
         parts.append(plan_part)
@@ -1487,6 +1511,7 @@ def _message_hash(
     plan_part: tuple[str, dict[str, Any]] | None = None,
     images: tuple[tuple[str, dict[str, Any]], ...] = (),
     research: bool = False,
+    memory: tuple[tuple[str, dict[str, Any]], ...] = (),
 ) -> tuple[str, tuple[str, ...]]:
     """The Message `content_hash` and one part hash per part, in part order.
 
@@ -1514,6 +1539,7 @@ def _message_hash(
         plan_part,
         images,
         research,
+        memory,
     )
     documents = [_part_document(part_type, payload) for part_type, payload in parts]
     part_hashes = tuple(
@@ -1787,7 +1813,16 @@ class ChatGenerationExecutor:
             trigger_message_id=trigger_message_id,
             blobs_root=self.blobs_root,
         )
-        messages = (*request_context.messages, *_hop_messages(hops))
+        memory_text = self._memory_prompt(job=job, trigger_message_id=trigger_message_id)
+        context_messages = request_context.messages
+        if memory_text is not None:
+            # D6: Core's memory block on the asking turn only, on the plain and the
+            # compacted path alike; later turns never see it again.
+            *earlier, asking = context_messages
+            if asking.get("role") != "user":
+                raise GenerationExecutorError("the trigger turn is not the last user message")
+            context_messages = (*earlier, {**asking, "parts": [*asking["parts"], {"kind": "text", "text": memory_text}]})
+        messages = (*context_messages, *_hop_messages(hops))
         if len(messages) > _MAX_REQUEST_MESSAGES:
             raise _DirectionRefusedError("rejected", "boundary_unavailable")
         connection_id, model_id = self._effective_route(job)
@@ -2730,6 +2765,58 @@ class ChatGenerationExecutor:
             return finish_event
         return {key: value for key, value in finish_event.items() if key != "providerEventId"}
 
+    def _memory_prompt(self, *, job: chat.GenerationJob, trigger_message_id: str) -> str | None:
+        """This job's memory block, selecting and recording its lineage once if the turn asked."""
+        if not _trigger_requested_memory(
+            self.connection, workspace_id=self.workspace_id, trigger_message_id=trigger_message_id
+        ):
+            return None
+        lineage = read_lineage(self.connection, workspace_id=self.workspace_id, generation_job_id=job.generation_job_id)
+        if lineage is None:
+            trigger = chat.read_message(
+                self.connection,
+                workspace_id=self.workspace_id,
+                conversation_id=job.conversation_id,
+                message_id=trigger_message_id,
+            )
+            if trigger is None:
+                raise GenerationExecutorError("the trigger message is missing")
+            asked = " ".join(
+                str(part.payload.get("text", ""))
+                for part in chat.read_message_parts(
+                    self.connection, workspace_id=self.workspace_id, message_id=trigger_message_id
+                )
+                if part.part_type == "text"
+            )
+            terms = query_terms(asked)
+            with chat.chat_writer(
+                self.connection,
+                self.identity,
+                workspace_id=self.workspace_id,
+                fencing_generation=self.fencing_generation,
+            ):
+                lineage = MemoryLineage(
+                    query_terms=terms,
+                    selected=select_memory(
+                        self.connection,
+                        workspace_id=self.workspace_id,
+                        principal_id=trigger.author_id or "",
+                        resolution_instant_us=job.created_at_us,
+                        terms=terms,
+                    ),
+                )
+                write_lineage(
+                    self.connection,
+                    workspace_id=self.workspace_id,
+                    conversation_id=job.conversation_id,
+                    generation_job_id=job.generation_job_id,
+                    trigger_message_id=trigger_message_id,
+                    resolution_instant_us=job.created_at_us,
+                    lineage=lineage,
+                    created_at_us=_now_us(self.clock),
+                )
+        return memory_prompt_text(lineage)
+
     def _reported_guardrail(self, generation_job_id: str, attempt_id: str) -> str | None:
         """The closed reason of this attempt's last `provider.guardrail` fact, or None."""
         calls = [
@@ -2941,6 +3028,10 @@ class ChatGenerationExecutor:
         research = _trigger_requested_research(
             self.connection, workspace_id=self.workspace_id, trigger_message_id=job.trigger_message_id
         )
+        memory_lineage = read_lineage(
+            self.connection, workspace_id=self.workspace_id, generation_job_id=job.generation_job_id
+        )
+        memory = memory_parts(memory_lineage) if memory_lineage is not None else ()
         plan_calls = [call for call in all_calls if call.tool_name == PROVIDER_PLAN_TOOL_NAME]
         plan_part = plan_view_part(
             _trigger_plan_view(
@@ -2987,6 +3078,7 @@ class ChatGenerationExecutor:
             plan_part,
             images,
             research,
+            memory,
         )
         existing = self.connection.execute(
             "SELECT content_hash FROM omnivia_chat_messages "
@@ -3068,6 +3160,7 @@ class ChatGenerationExecutor:
                     plan_part,
                     images,
                     research,
+                    memory,
                 )
             ):
                 if part_type in {TOOL_CALL_PART_TYPE, WEB_SEARCH_PART_TYPE}:
