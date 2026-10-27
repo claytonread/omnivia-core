@@ -82,7 +82,11 @@ from omnivia_core_runtime.service.chat_part_registry import (
     GUARDRAIL_NOTICE_PART_TYPE,
     GUARDRAIL_NOTICE_REASON,
     GUARDRAIL_NOTICE_SAFE_MESSAGE,
+    IMAGE_ASSET_PART_TYPE,
+    IMAGE_GENERATION_PART_TYPE,
     JOB_PROGRESS_PART_TYPE,
+    LINK_PREVIEW_MAX_PER_MESSAGE,
+    LINK_PREVIEW_PART_TYPE,
     MATH_STEPS_PART_TYPE,
     MATH_STEPS_RESPONSE_SCHEMA_REF,
     METRIC_NUMBER_PART_TYPE,
@@ -101,6 +105,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     TIMELINE_RESPONSE_SCHEMA_REF,
     TODO_LIST_PART_TYPE,
     TOOL_CALL_PART_TYPE,
+    WEB_PREVIEW_PART_TYPE,
     WEB_SEARCH_PART_TYPE,
     PartPayloadInvalid,
     validate_registered_payload,
@@ -916,6 +921,9 @@ _PLAN_FAMILY: Final = {
     "job-progress": JOB_PROGRESS_PART_TYPE,
 }
 _PLAN_PART_TYPES: Final = frozenset(_PLAN_FAMILY.values())
+_DERIVED_PART_TYPES: Final = frozenset(
+    {LINK_PREVIEW_PART_TYPE, WEB_PREVIEW_PART_TYPE, IMAGE_GENERATION_PART_TYPE, IMAGE_ASSET_PART_TYPE}
+)
 
 
 def plan_view_part(view: str | None, result: chat.ChatToolResult | None) -> tuple[str, dict[str, Any]] | None:
@@ -1097,6 +1105,42 @@ def _tool_call_message_part(
     return TOOL_CALL_PART_TYPE, tool_call_part_payload(call)
 
 
+def _valid(part_type: str, payload: dict[str, Any]) -> bool:
+    try:
+        validate_registered_payload(part_type, payload)
+    except PartPayloadInvalid:
+        return False
+    return True
+
+
+def source_preview_parts(
+    parts: list[tuple[str, dict[str, Any]]],
+) -> list[tuple[str, dict[str, Any]]]:
+    """D5: previews of this message's committed `web.search` sources, never fetched.
+
+    `link.preview`: one per cited source, in committed source order (search order,
+    then each search's own order), one per URL, at most eight. `web.preview`: the
+    first source that is both opened and cited. A source Platform would refuse
+    (a non-default port, a site name over 128 bytes) gives no preview.
+    """
+    sources: dict[str, Mapping[str, Any]] = {}
+    for part_type, payload in parts:
+        if part_type == WEB_SEARCH_PART_TYPE:
+            for source in payload.get("sources", ()):
+                if source["cited"]:
+                    sources.setdefault(source["url"], source)
+    links: list[tuple[str, dict[str, Any]]] = []
+    web: list[tuple[str, dict[str, Any]]] = []
+    for source in sources.values():
+        link = {"title": source["title"], "siteName": source["domain"], "url": source["url"]}
+        if len(links) < LINK_PREVIEW_MAX_PER_MESSAGE and _valid(LINK_PREVIEW_PART_TYPE, link):
+            links.append((LINK_PREVIEW_PART_TYPE, link))
+        page = {"title": source["title"], "url": source["url"]}
+        if not web and source["opened"] and _valid(WEB_PREVIEW_PART_TYPE, page):
+            web.append((WEB_PREVIEW_PART_TYPE, page))
+    return links + web
+
+
 def _part_document(part_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     return {"payload": dict(payload), "type": part_type, "visibility": "standard"}
 
@@ -1198,6 +1242,7 @@ def _message_parts(
     if guardrail_notice:
         parts.append((GUARDRAIL_NOTICE_PART_TYPE, guardrail_notice_part_payload()))
     parts.extend(_tool_call_message_part(call, tool_results or {}, text) for call in tool_calls)
+    parts.extend(source_preview_parts(parts))
     return tuple(parts)
 
 
@@ -2762,6 +2807,10 @@ class ChatGenerationExecutor:
                 elif part_type in _PLAN_PART_TYPES:
                     validate_registered_payload(part_type, payload)
                     part_id = _stable_id("assistant-plan-part", job.generation_job_id)
+                elif part_type in _DERIVED_PART_TYPES:
+                    # Several per message, so keyed by position in the hashed list.
+                    validate_registered_payload(part_type, payload)
+                    part_id = _stable_id("assistant-derived-part", json.dumps([job.generation_job_id, index]))
                 else:
                     part_id = _stable_id("assistant-part", job.generation_job_id)
                 writer.append_message_part(
