@@ -939,7 +939,9 @@ def test_a_stored_entry_that_is_not_a_tagged_attachment_is_never_projected(svc: 
 
 # --- 8. context references stay fail-closed -------------------------------------------------
 #
-# Attachment-bearing submission itself is `test_chat_attachment_submission.py`.
+# Attachment-bearing submission itself is `test_chat_attachment_submission.py`. SubmitMessage
+# resolves pinned context references (D6 slice 2, `test_chat_memory_context.py`); an
+# unpinned one is malformed, and a queue row still cannot carry one.
 
 
 def test_context_references_and_an_unproved_blob_root_still_refuse_submission(
@@ -961,7 +963,7 @@ def test_context_references_and_an_unproved_blob_root_still_refuse_submission(
     response = _dispatcher(svc).dispatch(
         _request(submit, idempotency_key="idem-c7a-submit", request_id="req-c7a-submit")
     )
-    _refused(response, "dependency_unavailable")
+    _refused(response, "invalid_request")
 
     enqueue = gb05._enqueue_command(
         command_id="cmd-c7a-enqueue",

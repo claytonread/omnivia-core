@@ -86,6 +86,60 @@ class SelectedRecord:
         }
 
 
+class ContextReferenceRefused(Exception):
+    """A named record is absent, not current at that revision, label-denied or has no text."""
+
+
+def _authorized_values(
+    connection: sqlite3.Connection, *, workspace_id: str, principal_id: str, resolution_instant_us: int
+) -> Any:
+    grant = local_owner_label_grant(
+        principal_id=principal_id, workspace_id=workspace_id, granted_workspace=workspace_id
+    )
+    return read_authorized_memory_snapshot(
+        connection,
+        workspace_id=workspace_id,
+        resolution_instant_us=resolution_instant_us,
+        view=GOVERNED_RECORD_VIEW_CURRENT_CANONICAL,
+        label_grant=grant,
+    ).values
+
+
+def resolve_context_references(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    principal_id: str,
+    resolution_instant_us: int,
+    references: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, str], ...]:
+    """Each `{referenceId, sourceRevision}` as `{referenceId, sourceRevision, label}`, or a refusal.
+
+    Every reference must name a current canonical record the author's label grant
+    admits, at exactly that version, with plain text. One failure refuses all.
+    """
+    current = {
+        value.record.provenance.identity.record_id: value.record
+        for value in _authorized_values(
+            connection, workspace_id=workspace_id, principal_id=principal_id, resolution_instant_us=resolution_instant_us
+        )
+    }
+    resolved: list[dict[str, str]] = []
+    for reference in references:
+        record = current.get(reference["referenceId"])
+        text = None if record is None else record_text(record.content)
+        if record is None or text is None or record.provenance.identity.version != reference.get("sourceRevision"):
+            raise ContextReferenceRefused(reference["referenceId"])
+        resolved.append(
+            {
+                "referenceId": reference["referenceId"],
+                "sourceRevision": record.provenance.identity.version,
+                "label": _clip(text, MEMORY_LABEL_MAX_UTF8_BYTES),
+            }
+        )
+    return tuple(resolved)
+
+
 @dataclass(frozen=True, slots=True)
 class MemoryLineage:
     query_terms: tuple[str, ...]
@@ -145,46 +199,50 @@ def select_memory(
     principal_id: str,
     resolution_instant_us: int,
     terms: Sequence[str],
+    pinned: Sequence[tuple[str, str]] = (),
+    match: bool = True,
 ) -> tuple[SelectedRecord, ...]:
-    """The actor's best-matching current canonical records, at most eight.
+    """The records for this turn, at most eight: the pinned ones first, then the best matches.
 
-    Ranked by matched terms, then recency, then record id. A record that matches no
-    term, or has no plain text, is never selected.
+    `pinned` are the `(record id, version)` pairs the user's message named (D6 slice 2);
+    one no longer current at that version is dropped, never substituted. With `match`,
+    the rest are ranked by matched terms, then recency, then record id; a record that
+    matches no term, or has no plain text, is never matched in.
     """
-    if not terms:
+    if not pinned and not (match and terms):
         return ()
-    grant = local_owner_label_grant(
-        principal_id=principal_id, workspace_id=workspace_id, granted_workspace=workspace_id
+    values = _authorized_values(
+        connection, workspace_id=workspace_id, principal_id=principal_id, resolution_instant_us=resolution_instant_us
     )
-    snapshot = read_authorized_memory_snapshot(
-        connection,
-        workspace_id=workspace_id,
-        resolution_instant_us=resolution_instant_us,
-        view=GOVERNED_RECORD_VIEW_CURRENT_CANONICAL,
-        label_grant=grant,
-    )
+    wanted = dict(pinned)
+    first: dict[str, SelectedRecord] = {}
     ranked: list[tuple[int, int, str, SelectedRecord]] = []
-    for value in snapshot.values:
+    for value in values:
         record = value.record
         text = record_text(record.content)
         if text is None:
             continue
+        identity = record.provenance.identity
         words = set(_WORD.findall(_fold(text)))
         matched = sum(1 for term in terms if term in words)
-        if matched == 0:
+        is_pinned = wanted.get(identity.record_id) == identity.version
+        if not is_pinned and (not match or matched == 0):
             continue
-        identity = record.provenance.identity
         selected = SelectedRecord(
             record_id=identity.record_id,
             version=identity.version,
             label=_clip(text, MEMORY_LABEL_MAX_UTF8_BYTES),
             locator=_clip(f"{record.domain_scope} · {record.record_type}", MEMORY_LOCATOR_MAX_UTF8_BYTES),
-            score=round(matched / len(terms), 4),
+            score=round(matched / len(terms), 4) if terms else 0.0,
             excerpt=_clip(text, MEMORY_EXCERPT_MAX_UTF8_BYTES),
         )
-        ranked.append((-matched, -value.recorded_at_us, identity.record_id, selected))
+        if is_pinned:
+            first[identity.record_id] = selected
+        else:
+            ranked.append((-matched, -value.recorded_at_us, identity.record_id, selected))
     ranked.sort(key=lambda entry: entry[:3])
-    return tuple(entry[3] for entry in ranked[:MEMORY_MAX_RECORDS])
+    ordered = [first[record_id] for record_id, _ in pinned if record_id in first]
+    return tuple([*ordered, *(entry[3] for entry in ranked)][:MEMORY_MAX_RECORDS])
 
 
 def _canonical(value: Any) -> str:
@@ -275,7 +333,9 @@ def memory_parts(lineage: MemoryLineage) -> tuple[tuple[str, dict[str, Any]], ..
         }
         for index, record in enumerate(lineage.selected)
     ]
-    query = " ".join(lineage.query_terms)  # within 512 bytes by construction (`query_terms`)
+    # Within 512 bytes by construction (`query_terms`). A turn of named records only,
+    # with no content words, states that in Core's own fixed words.
+    query = " ".join(lineage.query_terms) or "records named in the message"
     return (
         ("memory.reference", {"items": items}),
         ("retrieval.chunks", {"query": query, "chunks": chunks}),

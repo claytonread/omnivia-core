@@ -120,6 +120,8 @@ __all__ = [
     "CODE_DIFF_RESPONSE_SCHEMA_REF",
     "COMPARISON_MATRIX_PART_TYPE",
     "COMPARISON_MATRIX_RESPONSE_SCHEMA_REF",
+    "CONTEXT_REFERENCE_MAX",
+    "CONTEXT_REFERENCE_PART_TYPE",
     "CORE_REPORTS",
     "CORE_REPORT_PART_TYPE",
     "DATA_TABLE_RESPONSE_SCHEMA_REF",
@@ -193,8 +195,8 @@ __all__ = [
 #: change that registers ADR families. 2: `research.request` with
 #: `research.report` (§3.2). 3: `memory.request` with `memory.reference` and
 #: `retrieval.chunks` (§3.5, §4.2, D6 slice 1). Families registered before the ADR
-#: did not bump it.
-PART_REGISTRY_VERSION: Final = 3
+#: did not bump it. 4: `context.reference` (§3.6 as amended, D6 slice 2).
+PART_REGISTRY_VERSION: Final = 4
 
 #: The assistant's and the composer's text. The one family that predates this
 #: registry on both sides.
@@ -322,6 +324,12 @@ RESEARCH_REPORT_TITLE: Final = "Research report"
 MEMORY_REQUEST_PART_TYPE: Final = "memory.request"
 MEMORY_REFERENCE_PART_TYPE: Final = "memory.reference"
 RETRIEVAL_CHUNKS_PART_TYPE: Final = "retrieval.chunks"
+#: D6 slice 2: the governed records a user's message names as context, resolved by
+#: Core at submit through the author's label-permission view. The client proposes
+#: only `{referenceId, sourceRevision}` (the governed contract's ContextReference);
+#: Core reads the label and writes this part. Never written by a client.
+CONTEXT_REFERENCE_PART_TYPE: Final = "context.reference"
+CONTEXT_REFERENCE_MAX: Final = 8
 RESEARCH_REPORT_MAX_SECTIONS: Final = 12
 RESEARCH_REPORT_MAX_HEADING_UTF8_BYTES: Final = 160
 RESEARCH_REPORT_MAX_PREVIEW_UTF8_BYTES: Final = 240
@@ -471,6 +479,7 @@ PRESENTATION_ONLY_PART_TYPES: Final = frozenset(
         RESEARCH_REPORT_PART_TYPE,
         MEMORY_REFERENCE_PART_TYPE,
         RETRIEVAL_CHUNKS_PART_TYPE,
+        CONTEXT_REFERENCE_PART_TYPE,
     }
 )
 
@@ -1878,6 +1887,27 @@ def _validate_memory_reference(payload: Mapping[str, Any]) -> None:
         _report_text(item, "label", 160)
 
 
+def _validate_context_reference(payload: Mapping[str, Any]) -> None:
+    """D2 ADR §3.6 as amended (2026-10-27): references Core resolved, with Core-read labels."""
+    _require_exact_keys(payload, required=frozenset({"references"}), optional=frozenset())
+    references = payload["references"]
+    if not isinstance(references, list) or not 1 <= len(references) <= CONTEXT_REFERENCE_MAX:
+        raise PartPayloadInvalid("references", f"must hold 1 to {CONTEXT_REFERENCE_MAX} references")
+    for index, reference in enumerate(references):
+        field = f"references[{index}]"
+        if not isinstance(reference, Mapping):
+            raise PartPayloadInvalid(field, "must be an object")
+        _require_exact_keys(
+            reference, required=frozenset({"id", "referenceId", "sourceRevision", "label"}), optional=frozenset()
+        )
+        if reference["id"] != f"ref-{index + 1}":
+            raise PartPayloadInvalid(f"{field}.id", "must be the reference's Core-issued ordinal id")
+        if not isinstance(reference["referenceId"], str) or _WORKSPACE_SCOPED_ID.fullmatch(reference["referenceId"]) is None:
+            raise PartPayloadInvalid(f"{field}.referenceId", "must be a governed record id")
+        _report_text(reference, "sourceRevision", 128)
+        _report_text(reference, "label", 160)
+
+
 def _validate_retrieval_chunks(payload: Mapping[str, Any]) -> None:
     """D2 ADR §3.5 (as amended 2026-10-27): the excerpts Core injected, with matched-terms scores."""
     _require_exact_keys(payload, required=frozenset({"query", "chunks"}), optional=frozenset())
@@ -2083,6 +2113,7 @@ _VALIDATORS: Final[Mapping[str, Any]] = {
     MEMORY_REQUEST_PART_TYPE: _validate_memory_request,
     MEMORY_REFERENCE_PART_TYPE: _validate_memory_reference,
     RETRIEVAL_CHUNKS_PART_TYPE: _validate_retrieval_chunks,
+    CONTEXT_REFERENCE_PART_TYPE: _validate_context_reference,
     AGENT_PLAN_PART_TYPE: _validate_agent_plan,
     TODO_LIST_PART_TYPE: _validate_todo_list,
     JOB_PROGRESS_PART_TYPE: _validate_job_progress,

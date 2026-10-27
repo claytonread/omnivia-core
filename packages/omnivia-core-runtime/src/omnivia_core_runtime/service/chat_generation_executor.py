@@ -83,6 +83,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     CODE_DIFF_RESPONSE_SCHEMA_REF,
     COMPARISON_MATRIX_PART_TYPE,
     COMPARISON_MATRIX_RESPONSE_SCHEMA_REF,
+    CONTEXT_REFERENCE_PART_TYPE,
     DATA_TABLE_RESPONSE_SCHEMA_REF,
     DIAGRAM_FLOW_PART_TYPE,
     DIAGRAM_FLOW_RESPONSE_SCHEMA_REF,
@@ -1095,11 +1096,19 @@ def plan_view_part(view: str | None, result: chat.ChatToolResult | None) -> tupl
     return part_type, payload
 
 
-def _trigger_requested_memory(connection: sqlite3.Connection, *, workspace_id: str, trigger_message_id: str) -> bool:
-    return any(
-        part.part_type == MEMORY_REQUEST_PART_TYPE and part.visibility == "internal"
-        for part in chat.read_message_parts(connection, workspace_id=workspace_id, message_id=trigger_message_id)
+def _trigger_memory(
+    connection: sqlite3.Connection, *, workspace_id: str, trigger_message_id: str
+) -> tuple[bool, tuple[tuple[str, str], ...]]:
+    """Whether the turn asked for memory, and the `(record id, version)` pairs it named."""
+    parts = chat.read_message_parts(connection, workspace_id=workspace_id, message_id=trigger_message_id)
+    requested = any(part.part_type == MEMORY_REQUEST_PART_TYPE and part.visibility == "internal" for part in parts)
+    pinned = tuple(
+        (str(reference["referenceId"]), str(reference["sourceRevision"]))
+        for part in parts
+        if part.part_type == CONTEXT_REFERENCE_PART_TYPE and part.visibility == "standard"
+        for reference in part.payload["references"]
     )
+    return requested, pinned
 
 
 def _trigger_requested_research(connection: sqlite3.Connection, *, workspace_id: str, trigger_message_id: str) -> bool:
@@ -2774,10 +2783,15 @@ class ChatGenerationExecutor:
         return {key: value for key, value in finish_event.items() if key != "providerEventId"}
 
     def _memory_prompt(self, *, job: chat.GenerationJob, trigger_message_id: str) -> str | None:
-        """This job's memory block, selecting and recording its lineage once if the turn asked."""
-        if not _trigger_requested_memory(
+        """This job's memory block, selecting and recording its lineage once.
+
+        Only a turn that asked for memory, or named records as context, has one; a
+        turn that only named records gets exactly those (D6 slice 2).
+        """
+        requested, pinned = _trigger_memory(
             self.connection, workspace_id=self.workspace_id, trigger_message_id=trigger_message_id
-        ):
+        )
+        if not requested and not pinned:
             return None
         lineage = read_lineage(self.connection, workspace_id=self.workspace_id, generation_job_id=job.generation_job_id)
         if lineage is None:
@@ -2813,6 +2827,8 @@ class ChatGenerationExecutor:
                         principal_id=author or "",
                         resolution_instant_us=job.created_at_us,
                         terms=terms,
+                        pinned=pinned if author else (),
+                        match=requested,
                     ),
                 )
                 write_lineage(

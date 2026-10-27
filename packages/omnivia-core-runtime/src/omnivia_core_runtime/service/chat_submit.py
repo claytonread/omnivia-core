@@ -122,8 +122,14 @@ from omnivia_core_runtime.service.chat_interactions import (
     ChatWaitConflict,
     read_chat_wait,
 )
+from omnivia_core_runtime.service.chat_memory_context import (
+    ContextReferenceRefused,
+    resolve_context_references,
+)
 from omnivia_core_runtime.service.chat_part_registry import (
     AGENT_PLAN_PART_TYPE,
+    CONTEXT_REFERENCE_MAX,
+    CONTEXT_REFERENCE_PART_TYPE,
     CORE_REPORT_PART_TYPE,
     GENERATIVE_UI_PART_TYPE,
     IMAGE_ASSET_PART_TYPE,
@@ -277,6 +283,7 @@ _CORE_ONLY_PART_TYPES: Final = frozenset(
         RESEARCH_REPORT_PART_TYPE,
         MEMORY_REFERENCE_PART_TYPE,
         RETRIEVAL_CHUNKS_PART_TYPE,
+        CONTEXT_REFERENCE_PART_TYPE,
     }
 )
 _MAX_REFERENCE_COUNT: Final = 64
@@ -478,7 +485,12 @@ _UPDATE_QUEUE_FIELDS: Final = frozenset(
 #: from the unknown-field check: these are contract members, and a request carrying one
 #: is unimplemented rather than malformed.
 _UNSUPPORTED_FIELDS: Final = ("targetReference",)
+#: SubmitMessage resolves `contextReferences` (D6 slice 2); a queued or drafted
+#: message still cannot carry them.
 _UNSUPPORTED_REFERENCES: Final = ("contextReferences",)
+_MESSAGE_CONTEXT_REFERENCE: Final = (
+    "a context reference does not name a current record you may read at that revision"
+)
 #: `EnqueueMessageRequest` carries the same unsupported `targetReference` member as
 #: `SubmitMessageRequest`; its non-empty references are refused by the same rule.
 _ENQUEUE_UNSUPPORTED_FIELDS: Final = ("targetReference",)
@@ -576,6 +588,7 @@ class _SubmitMessage:
     from_queued_submission_id: str | None
     attachment_references: tuple[Mapping[str, Any], ...]
     provider_route: _ProviderRoute | None = None
+    context_references: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -984,6 +997,60 @@ def _attachment_references(attachments: Sequence[Any]) -> tuple[Mapping[str, Any
     return tuple(_plain_json(item) for item in attachments)
 
 
+def _context_references(
+    contexts: Sequence[Any], from_queued_submission_id: str | None
+) -> tuple[Mapping[str, Any], ...]:
+    """SubmitMessage's `contextReferences`: distinct, pinned, at most eight.
+
+    `_decode` has already shape-checked each one. A drain restates its queue row,
+    which can never hold a context reference, so a drain naming one is malformed.
+    """
+    if not contexts:
+        return ()
+    if from_queued_submission_id is not None:
+        raise _invalid("contextReferences", "cannot be sent with a queued submission")
+    if len(contexts) > CONTEXT_REFERENCE_MAX:
+        raise _invalid("contextReferences", f"names more than {CONTEXT_REFERENCE_MAX} records")
+    for index, item in enumerate(contexts):
+        if "sourceRevision" not in item:
+            raise _invalid(f"contextReferences[{index}].sourceRevision", "is required")
+    if len({item["referenceId"] for item in contexts}) != len(contexts):
+        raise _invalid("contextReferences", "names the same reference more than once")
+    return tuple(_plain_json(item) for item in contexts)
+
+
+def _context_reference_parts(writer: ChatWriter, request: _SubmitMessage, now: int) -> tuple[_Part, ...]:
+    """The Core-authored `context.reference` part, resolved under the author's labels.
+
+    Every reference must name a current canonical record the author may read, at
+    exactly the stated revision, or the whole submission is refused.
+    """
+    if not request.context_references:
+        return ()
+    try:
+        resolved = resolve_context_references(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            principal_id=request.actor_id,
+            resolution_instant_us=now,
+            references=request.context_references,
+        )
+    except ContextReferenceRefused:
+        raise ChatAggregateConflict(_MESSAGE_CONTEXT_REFERENCE) from None
+    payload = {
+        "references": [{"id": f"ref-{index + 1}", **item} for index, item in enumerate(resolved)]
+    }
+    validate_registered_payload(CONTEXT_REFERENCE_PART_TYPE, payload)
+    return (
+        _Part(
+            part_type=CONTEXT_REFERENCE_PART_TYPE,
+            visibility="standard",
+            payload=payload,
+            content_hash=_digest(to_canonical_json(payload)),
+        ),
+    )
+
+
 def _target_reference(value: object) -> None:
     field = "targetReference"
     if not isinstance(value, Mapping):
@@ -1139,6 +1206,7 @@ def _decode(command: Mapping[str, Any]) -> _SubmitMessage:
         from_queued_submission_id=from_queued_submission_id,
         attachment_references=attachment_references,
         provider_route=_provider_route(command),
+        context_references=_context_references(contexts, from_queued_submission_id),
     )
 
 
@@ -2119,7 +2187,10 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
         # A Core report is computed here, inside the same transaction and before the
         # first write, from Core's own records; too little data refuses the whole
         # submission rather than commit an empty or invented chart.
-        report_parts = _core_report_parts(writer, request.parts, now)
+        report_parts = (
+            *_core_report_parts(writer, request.parts, now),
+            *_context_reference_parts(writer, request, now),
+        )
         message_parts = (*request.parts, *attachment_parts, *report_parts)
 
         sequence = conversation.latest_conversation_sequence + 1
@@ -2188,7 +2259,11 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
                 payload=part.payload,
                 content_hash=part.content_hash,
                 created_at_us=now,
-                provenance="system" if part.part_type == GENERATIVE_UI_PART_TYPE else "human",
+                provenance=(
+                    "system"
+                    if part.part_type in (GENERATIVE_UI_PART_TYPE, CONTEXT_REFERENCE_PART_TYPE)
+                    else "human"
+                ),
             )
         if first_send:
             # After the message and before the head event, because 0029 keys the
@@ -4928,15 +5003,17 @@ def resolve_chat_command(
             raise _invalid(
                 "workspaceId", "is not the workspace this request was authorized for"
             )
-        if submit.attachment_references and submit.actor_id != context.principal:
+        if (
+            submit.attachment_references or submit.context_references
+        ) and submit.actor_id != context.principal:
             # The staged rows an attachment resolves against are the authenticated
             # actor's own; naming another actor would read someone else's staging.
+            # A context reference resolves under the author's labels, so likewise.
             raise _invalid(
                 "actorId", "is not the principal this request was authenticated as"
             )
         if (
             any(field in request.command for field in _UNSUPPORTED_FIELDS)
-            or any(request.command.get(field) for field in _UNSUPPORTED_REFERENCES)
             or (submit.attachment_references and blobs_root is None)
         ):
             # Attachments cannot be proved without a blob root: dependency_unavailable,

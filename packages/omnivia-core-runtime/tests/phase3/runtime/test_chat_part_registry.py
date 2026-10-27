@@ -125,6 +125,8 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
     #               the same message's committed `web.search` sources (D2 §3.2)
     #   generative.ui  `chat_submit`, on the user's turn, computed by
     #               `chat_core_reports` from Core's own chat records (charts only)
+    #   context.reference  `chat_submit`, on the user's turn, the governed records
+    #               the message named, resolved under the author's labels (D6 slice 2)
     assert REGISTERED_PART_TYPES == (
         ACTIVITY_SERIES_PART_TYPE,
         AGENT_PLAN_PART_TYPE,
@@ -132,6 +134,7 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
         CHART_PART_TYPE,
         CODE_DIFF_PART_TYPE,
         COMPARISON_MATRIX_PART_TYPE,
+        "context.reference",
         CORE_REPORT_PART_TYPE,
         DIAGRAM_FLOW_PART_TYPE,
         FILE_TREE_PART_TYPE,
@@ -183,7 +186,7 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
     assert is_registered_part_type(FILE_TREE_PART_TYPE)
     # The D2 typed-part ADR (accepted 2026-10-27) bumps the version with each
     # family it registers; families registered before it did not.
-    assert PART_REGISTRY_VERSION == 3
+    assert PART_REGISTRY_VERSION == 4
 
 
 def test_an_unregistered_family_is_passed_through_and_never_refused() -> None:
