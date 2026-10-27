@@ -187,7 +187,8 @@ def _clip(text: str, maximum: int) -> str:
 def record_text(content: Mapping[str, Any]) -> str | None:
     for field in _TEXT_FIELDS:
         value = content.get(field)
-        if isinstance(value, str) and value.strip():
+        # Text that clips to nothing (only controls, BOMs or space) is no text.
+        if isinstance(value, str) and _clip(value, MEMORY_LABEL_MAX_UTF8_BYTES):
             return value
     return None
 

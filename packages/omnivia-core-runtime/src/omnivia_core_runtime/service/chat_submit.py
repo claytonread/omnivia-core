@@ -174,6 +174,7 @@ from omnivia_core_runtime.storage.chat import (
     read_generation_job_status_projection,
     read_message,
     read_message_feedback,
+    read_message_parts,
     read_messages_by_conversation_sequence,
     read_queue_order_for_conversation,
     read_queue_order_projection,
@@ -488,6 +489,9 @@ _UNSUPPORTED_FIELDS: Final = ("targetReference",)
 #: SubmitMessage resolves `contextReferences` (D6 slice 2); a queued or drafted
 #: message still cannot carry them.
 _UNSUPPORTED_REFERENCES: Final = ("contextReferences",)
+_MESSAGE_MEMORY_AUTHOR: Final = (
+    "only the author of a turn that uses memory may regenerate it"
+)
 _MESSAGE_CONTEXT_REFERENCE: Final = (
     "a context reference does not name a current record you may read at that revision"
 )
@@ -2959,6 +2963,21 @@ def _regenerate_response(request: _RegenerateResponse) -> ChatCommand:
         parent_message_id = source.parent_message_id
         if parent_message_id is None:
             raise ChatAggregateConflict(_MESSAGE_NO_PARENT)
+        # A turn that asked for memory or named records resolves them again under its
+        # author's labels; only that author may start such a resolution.
+        parent = read_message(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            conversation_id=request.conversation_id,
+            message_id=parent_message_id,
+        )
+        if parent is not None and parent.author_id != request.actor_id and any(
+            part.part_type in (MEMORY_REQUEST_PART_TYPE, CONTEXT_REFERENCE_PART_TYPE)
+            for part in read_message_parts(
+                writer.connection, workspace_id=writer.workspace_id, message_id=parent_message_id
+            )
+        ):
+            raise ChatAggregateConflict(_MESSAGE_MEMORY_AUTHOR)
         if (
             read_branch(
                 writer.connection,
@@ -5004,11 +5023,13 @@ def resolve_chat_command(
                 "workspaceId", "is not the workspace this request was authorized for"
             )
         if (
-            submit.attachment_references or submit.context_references
+            submit.attachment_references
+            or submit.context_references
+            or any(part.part_type == MEMORY_REQUEST_PART_TYPE for part in submit.parts)
         ) and submit.actor_id != context.principal:
             # The staged rows an attachment resolves against are the authenticated
             # actor's own; naming another actor would read someone else's staging.
-            # A context reference resolves under the author's labels, so likewise.
+            # Memory and context references resolve under the author's labels, so likewise.
             raise _invalid(
                 "actorId", "is not the principal this request was authenticated as"
             )

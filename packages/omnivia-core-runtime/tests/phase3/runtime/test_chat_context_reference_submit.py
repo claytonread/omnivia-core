@@ -18,6 +18,9 @@ from omnivia_core_runtime.service.chat_part_registry import (
     PartPayloadInvalid,
     validate_registered_payload,
 )
+from omnivia_core_runtime.service.chat_part_registry import (
+    MEMORY_REQUEST_PART_TYPE as MEMORY_REQUEST,
+)
 from omnivia_core_runtime.storage import chat
 from test_chat_submit_message_resolver import owned, seeded
 
@@ -170,3 +173,59 @@ def test_a_client_cannot_write_the_part_itself(chat_db: Any, ids: dict[str, Any]
         sm._dispatcher(chat_db).dispatch(sm._request(sm._submit_command(editable_parts=(forged,), actorId=sm.PRINCIPAL))),
         "invalid_request",
     )
+
+
+# --- review fixes (F1, F2, F6) ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fact", ["\ufeff", "\x01", " \ufeff\x01 "])
+def test_a_record_whose_text_clips_to_nothing_is_a_refusal_not_a_crash(chat_db: Any, fact: str) -> None:
+    identity = mc.Corpus(chat_db, "d6c").canonical(fact)
+    before = sm._counts(chat_db)
+    _refused(_send(chat_db, [_ref(identity)]), "conflict")
+    assert sm._counts(chat_db) == before
+
+
+def test_a_memory_request_for_another_actor_is_refused(chat_db: Any) -> None:
+    parts = (
+        {"type": "text", "payload": {"text": "what do I prefer?"}},
+        {"type": MEMORY_REQUEST, "visibility": "internal", "payload": {}},
+    )
+    response = sm._dispatcher(chat_db).dispatch(
+        sm._request(sm._submit_command(editable_parts=parts, actorId=sm.ACTOR_ID))
+    )
+    _refused(response, "invalid_request")
+
+
+def test_a_drain_cannot_carry_context_references(chat_db: Any, ids: dict[str, Any]) -> None:
+    _refused(_send(chat_db, [_ref(ids["roaster"])], fromQueuedSubmissionId="sub-anything"), "invalid_request")
+
+
+@pytest.mark.parametrize("part_type", [MEMORY_REQUEST, CONTEXT_REFERENCE_PART_TYPE])
+def test_only_the_author_may_regenerate_a_turn_that_uses_memory(chat_db: Any, part_type: str) -> None:
+    from test_chat_rename_conversation import _regenerate, _seed_assistant_reply
+
+    _seed_assistant_reply(chat_db)
+    payload: dict[str, Any] = (
+        {}
+        if part_type == MEMORY_REQUEST
+        else {"references": [{"id": "ref-1", "referenceId": "mem-a", "sourceRevision": "1", "label": "x"}]}
+    )
+    with chat.chat_writer(
+        chat_db.connection, chat_db.identity, workspace_id=sm.WORKSPACE_ID, fencing_generation=chat_db.generation
+    ) as writer:
+        writer.append_message_part(
+            part_id="part-gb01-root-1",
+            message_id=sm.ROOT_MESSAGE_ID,
+            conversation_id=sm.CONVERSATION_ID,
+            part_index=1,
+            part_type=part_type,
+            schema_version=1,
+            visibility="internal" if part_type == MEMORY_REQUEST else "standard",
+            payload=payload,
+            content_hash=sm._digest("c"),
+            created_at_us=sm.BASE_US + 5,
+            provenance="human",
+        )
+    # The root's author is ACTOR_ID; the regenerating principal is not.
+    _refused(_regenerate(chat_db), "conflict")
