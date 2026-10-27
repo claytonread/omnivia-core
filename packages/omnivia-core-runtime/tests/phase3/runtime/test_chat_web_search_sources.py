@@ -210,7 +210,7 @@ def test_an_exec_search_without_sources_is_exactly_the_pre_sources_part(seeded: 
     result = chat.read_chat_tool_result(seeded.connection, workspace_id=WORKSPACE_ID, tool_call_id=calls[0].tool_call_id)
     assert result is not None
     text = f"See [it]({A})."
-    assert _message_hash(text, calls, (), False, (), {calls[0].tool_call_id: result}) == _message_hash(text, calls)
+    assert _message_hash(text, calls, (), None, (), {calls[0].tool_call_id: result}) == _message_hash(text, calls)
 
 
 def test_a_crash_before_the_message_replays_to_the_same_sources_and_hash(seeded: Any) -> None:
