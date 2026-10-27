@@ -940,9 +940,10 @@ def _image_fact(result: chat.ChatToolResult | None) -> tuple[str | None, dict[st
     if result is None or result.status != "succeeded":
         return None
     fact = result.result_payload
+    # An optional prompt Core would refuse is dropped alone; the image still counts.
     prompt = fact.get("revisedPrompt")
-    if "revisedPrompt" in fact and not image_generation_prompt_valid(prompt):
-        return None
+    if not image_generation_prompt_valid(prompt):
+        prompt = None
     keys = set(fact) - {"revisedPrompt"}
     if keys == {"failure"}:
         failure = fact["failure"]

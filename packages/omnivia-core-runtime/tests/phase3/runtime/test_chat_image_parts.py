@@ -18,6 +18,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     IMAGE_ASSET_PART_TYPE,
     IMAGE_GENERATION_PART_TYPE,
     PartPayloadInvalid,
+    image_generation_prompt_valid,
     validate_registered_payload,
 )
 from omnivia_core_runtime.storage import chat
@@ -74,8 +75,10 @@ def image_stream(*facts: dict[str, Any], text: str = "Here is the image.", is_er
                 toolCallId=f"img-{index}", stepId=f"step-{index}", output=fact, **extra,
             )
             sequence += 2
-        yield wire(request, sequence, "text-delta", delta=text, partId="part-1", stepId="step-text")
-        yield wire(request, sequence + 1, "finish", finishReason="stop")
+        if text:  # the App Shell sends no text event for an image-only turn
+            yield wire(request, sequence, "text-delta", delta=text, partId="part-1", stepId="step-text")
+            sequence += 1
+        yield wire(request, sequence, "finish", finishReason="stop")
 
     return script
 
@@ -158,6 +161,22 @@ def test_mixed_facts_put_assets_first_then_failures_in_order(seeded: Any) -> Non
 def test_an_invalid_fact_does_not_count_toward_the_single_fact_rule(seeded: Any) -> None:
     run(seeded, Scripted(image_stream(FACT, {"failure": "bogus"})))
     assert [kind for kind, _ in committed(seeded)[1:]] == [IMAGE_GENERATION_PART_TYPE, IMAGE_ASSET_PART_TYPE]
+
+
+@pytest.mark.parametrize("prompt", ["A cat\u0085", " padded", "", "x" * 4097, 7])
+def test_a_refused_revised_prompt_is_dropped_alone_and_the_image_still_commits(seeded: Any, prompt: Any) -> None:
+    run(seeded, Scripted(image_stream(NO_PROMPT | {"revisedPrompt": prompt})))
+    assert committed(seeded) == [("text", {"text": "Here is the image."}), asset(NO_PROMPT)]
+
+
+def test_a_lone_surrogate_prompt_is_refused_without_raising() -> None:
+    assert image_generation_prompt_valid("A cat \ud800") is False
+
+
+def test_an_image_only_turn_commits_the_image_without_a_text_part(seeded: Any) -> None:
+    run(seeded, Scripted(image_stream(FACT, SECOND, text="")))
+    assert status(seeded).state == "succeeded", status(seeded)
+    assert committed(seeded) == [asset(FACT), asset(SECOND)]
 
 
 def test_a_failed_or_malformed_fact_commits_no_image(seeded: Any) -> None:

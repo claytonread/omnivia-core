@@ -732,6 +732,8 @@ def image_generation_prompt_valid(prompt: Any) -> bool:
         and prompt != ""
         and prompt.strip() == prompt
         and _PROMPT_CONTROL.search(prompt) is None
+        # A lone surrogate (legal in JSON) cannot be encoded; refuse it, never raise.
+        and not any("\ud800" <= char <= "\udfff" for char in prompt)
         and len(prompt.encode("utf-8")) <= IMAGE_GENERATION_MAX_PROMPT_UTF8_BYTES
     )
 
