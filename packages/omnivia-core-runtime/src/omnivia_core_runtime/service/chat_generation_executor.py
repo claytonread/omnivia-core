@@ -530,15 +530,21 @@ def _provider_context(
         for part in chat.read_message_parts(
             connection, workspace_id=workspace_id, message_id=message.message_id
         ):
-            if part.part_type in {PLAN_REQUEST_PART_TYPE, RESEARCH_REQUEST_PART_TYPE} and part.visibility == "internal":
+            if (
+                part.part_type in {PLAN_REQUEST_PART_TYPE, RESEARCH_REQUEST_PART_TYPE, MEMORY_REQUEST_PART_TYPE}
+                and part.visibility == "internal"
+            ):
                 # Only on the turn that asked: fixed Core copy, never the user's words.
+                # A memory request's block is added by `_compose_request` from the job's
+                # lineage row; here it is only referenced, so the manifest names it.
                 if message.message_id == trigger_message_id:
-                    instruction = (
-                        PLAN_REQUEST_INSTRUCTION
-                        if part.part_type == PLAN_REQUEST_PART_TYPE
-                        else RESEARCH_REQUEST_INSTRUCTION
-                    )
-                    provider_parts.append({"kind": "text", "text": instruction})
+                    if part.part_type != MEMORY_REQUEST_PART_TYPE:
+                        instruction = (
+                            PLAN_REQUEST_INSTRUCTION
+                            if part.part_type == PLAN_REQUEST_PART_TYPE
+                            else RESEARCH_REQUEST_INSTRUCTION
+                        )
+                        provider_parts.append({"kind": "text", "text": instruction})
                     part_refs.append(
                         {
                             "partId": part.part_id,
@@ -1113,7 +1119,7 @@ _MARKDOWN_LINK: Final = re.compile(r"!?\[([^\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\
 _LINK_DEFINITION: Final = re.compile(r"^ {0,3}\[[^\]\n]+\]:.*$", re.MULTILINE)
 _URL_OR_TAG: Final = re.compile(r"<[^<>\n]*>|\b(?:https?|ftp)://\S+|\bwww\.\S+")
 #: C0/C1 controls and U+FEFF, which Python's strip keeps and JavaScript's trim removes.
-_REPORT_CONTROL: Final = re.compile(r"[\u0000-\u001f\u007f-\u009f﻿]")
+_REPORT_CONTROL: Final = re.compile("[\\u0000-\\u001f\\u007f-\\u009f\\ufeff]")
 
 
 def _report_plain(text: str, maximum: int) -> str:
@@ -1482,7 +1488,9 @@ def _message_parts(
         parts.append(
             (REASONING_SUMMARY_PART_TYPE, reasoning_summary_part_payload(reasoning_summaries))
         )
-    if text or (not tool_calls and not structured_outputs and guardrail_notice is None and not images and not memory):
+    # Memory parts never stand in for the answer: a memory turn with empty text keeps
+    # its text part, so later turns still see that the assistant answered.
+    if text or (not tool_calls and not structured_outputs and guardrail_notice is None and not images):
         # A text-only commit keeps its text part whatever it holds, so no pre-C9
         # message changes meaning; only typed non-text content can omit it.
         parts.append(("text", {"text": text}))
@@ -2781,6 +2789,8 @@ class ChatGenerationExecutor:
             )
             if trigger is None:
                 raise GenerationExecutorError("the trigger message is missing")
+            # No human author, no grant: such a message selects nothing.
+            author = trigger.author_id if trigger.author_type == "human" else None
             asked = " ".join(
                 str(part.payload.get("text", ""))
                 for part in chat.read_message_parts(
@@ -2788,7 +2798,7 @@ class ChatGenerationExecutor:
                 )
                 if part.part_type == "text"
             )
-            terms = query_terms(asked)
+            terms = query_terms(asked) if author else ()
             with chat.chat_writer(
                 self.connection,
                 self.identity,
@@ -2800,7 +2810,7 @@ class ChatGenerationExecutor:
                     selected=select_memory(
                         self.connection,
                         workspace_id=self.workspace_id,
-                        principal_id=trigger.author_id or "",
+                        principal_id=author or "",
                         resolution_instant_us=job.created_at_us,
                         terms=terms,
                     ),
