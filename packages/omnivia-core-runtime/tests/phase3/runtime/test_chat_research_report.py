@@ -197,3 +197,66 @@ def test_a_preview_keeps_inline_code_words_and_clips_at_a_word_with_an_ellipsis(
     assert preview.startswith("V8 13.6 adds Float16Array and RegExp.escape. upgrade")
     assert "not this" not in preview
     assert preview.endswith("upgrade\u2026") and len(preview.encode()) <= 240
+
+
+def _sections(text: str, urls: tuple[str, ...] = (A, B)) -> list[dict[str, Any]] | None:
+    search = (WEB_SEARCH_PART_TYPE, {"query": "q", "state": "complete", "sources": [{"url": url} for url in urls]})
+    built = research_report_part(text, [search])
+    return None if built is None else built[1]["sections"]
+
+
+def test_fences_close_only_on_their_own_kind_and_indented_code_is_not_a_fence() -> None:
+    mixed = f"## One\n```\n~~~\n## Inside code\n```\n## Two\n[a]({A})\n## Three\n[b]({B})"
+    assert [(s["heading"], s["sources"]) for s in _sections(mixed) or []] == [("One", 0), ("Two", 1), ("Three", 1)]
+    indented = "## One\n    ```\n## Two\n## Three"
+    assert [s["heading"] for s in _sections(indented) or []] == ["One", "Two", "Three"]
+    assert _sections("## One\n```\n[a](" + A + ")\n```")[0]["sources"] == 0  # type: ignore[index]
+
+
+def test_a_heading_or_link_inside_an_html_comment_is_neither_a_section_nor_a_citation() -> None:
+    text = f"## Visible\nx\n<!--\n## Hidden\nsee [a]({A})\n-->"
+    assert [(s["heading"], s["sources"]) for s in _sections(text) or []] == [("Visible", 0)]
+
+
+@pytest.mark.parametrize(
+    ("line", "heading"),
+    [("## Notes on C#", "Notes on C#"), ("##\tTabbed", "Tabbed"), ("   ## Indented", "Indented"), ("## Closed ##", "Closed")],
+)
+def test_headings_follow_commonmark_atx_level_two(line: str, heading: str) -> None:
+    assert [s["heading"] for s in _sections(f"{line}\nbody") or []] == [heading]
+
+
+def test_only_newlines_end_lines_and_bom_never_reaches_the_payload() -> None:
+    assert _sections("see this ## Fake\nx") is None
+    sections = _sections("## ﻿Title\n﻿Body text")
+    assert sections is not None and sections[0]["heading"] == "Title" and sections[0]["preview"] == "Body text"
+    with pytest.raises(PartPayloadInvalid):
+        validate_registered_payload(
+            RESEARCH_REPORT_PART_TYPE,
+            {"title": "Research report", "sections": [{"id": "section-1", "heading": "a﻿b", "state": "done", "sources": 0}], "sourcesRead": 1},
+        )
+
+
+def test_a_preview_carries_no_url_html_or_reference_definition() -> None:
+    body = (
+        "See <https://evil.example/p> or https://bare.example and www.w.example "
+        '<a href="https://h.example">h</a> [ref][1] and [Foo](https://en.wikipedia.org/wiki/Foo_(bar)).\n\n'
+        "[1]: https://ref.example"
+    )
+    preview = (_sections(f"## S\n{body}") or [{}])[0]["preview"]
+    assert "http" not in preview and "www." not in preview and "<" not in preview and ")" not in preview.replace("(", "")
+    assert "ref" in preview and "Foo" in preview
+
+
+def test_a_count_past_its_bound_gives_no_report_rather_than_a_false_number() -> None:
+    urls = tuple(f"https://a.example/{n}" for n in range(21))
+    assert _sections("## Many\n" + " ".join(f"[x]({u})" for u in urls), urls) is None
+
+
+def test_clipping_a_very_long_section_is_linear() -> None:
+    import time
+
+    started = time.monotonic()
+    sections = _sections("## Long\n" + "é" * 1_000_000)
+    assert sections is not None and len(sections[0]["preview"].encode()) <= 240
+    assert time.monotonic() - started < 2.0

@@ -933,12 +933,13 @@ PROVIDER_PLAN_TOOL_NAME: Final = "codex.plan"
 #: carrier like `codex.plan`: it becomes the guardrail notice, never a tool part.
 PROVIDER_GUARDRAIL_TOOL_NAME: Final = "provider.guardrail"
 _REPORTED_GUARDRAIL_REASONS: Final = frozenset({"provider-refusal", "provider-policy"})
-#: The fixed Core-authored instruction a `plan.request` adds to its own turn.
+#: The fixed Core-authored instruction a `research.request` adds to its own turn.
 RESEARCH_REQUEST_INSTRUCTION: Final = (
     "OmniVia request: research this with web search, then answer as a report: one "
     "level-2 Markdown heading (## ) per section, and cite each source you use as an "
     "inline Markdown link inside the section that uses it."
 )
+#: The fixed Core-authored instruction a `plan.request` adds to its own turn.
 PLAN_REQUEST_INSTRUCTION: Final = (
     "OmniVia request: plan this task with your planning tool before you work on it, "
     "and keep every step's status updated as you go."
@@ -1081,27 +1082,58 @@ def _trigger_requested_research(connection: sqlite3.Connection, *, workspace_id:
     )
 
 
-_REPORT_HEADING: Final = re.compile(r"^## +(.+?)\s*#*\s*$")
-_FENCE: Final = re.compile(r"^\s*(```|~~~)")
-_FENCED_BLOCK: Final = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
-_MARKDOWN_LINK: Final = re.compile(r"!?\[([^\]\n]*)\]\([^)\n]*\)")
-_REPORT_CONTROL: Final = re.compile(r"[\u0000-\u001f\u007f-\u009f]")
+#: CommonMark ATX level-2 heading: up to three spaces, `##`, then space/tab and
+#: text (or nothing), with an optional closing `#` run that needs a space before it.
+_REPORT_HEADING: Final = re.compile(r"^ {0,3}##(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+#: A CommonMark fence opener or closer: up to three spaces, then 3+ ``` or ~~~.
+_FENCE: Final = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_HTML_COMMENT: Final = re.compile(r"<!--.*?-->", re.DOTALL)
+_MARKDOWN_LINK: Final = re.compile(r"!?\[([^\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])")
+_LINK_DEFINITION: Final = re.compile(r"^ {0,3}\[[^\]\n]+\]:.*$", re.MULTILINE)
+_URL_OR_TAG: Final = re.compile(r"<[^<>\n]*>|\b(?:https?|ftp)://\S+|\bwww\.\S+")
+#: C0/C1 controls and U+FEFF, which Python's strip keeps and JavaScript's trim removes.
+_REPORT_CONTROL: Final = re.compile(r"[\u0000-\u001f\u007f-\u009f﻿]")
 
 
 def _report_plain(text: str, maximum: int) -> str:
-    """Display text from Markdown: links to their text, no markup or controls, NFC, clipped on a character."""
-    # Fenced blocks go; inline code keeps its words (only the backticks go).
-    text = _MARKDOWN_LINK.sub(lambda match: match.group(1), _FENCED_BLOCK.sub(" ", text))
+    """Plain display text: link text only, no URL, HTML, markup or controls; NFC; clipped at a word."""
+    text = _LINK_DEFINITION.sub(" ", text)
+    text = _MARKDOWN_LINK.sub(lambda match: match.group(1), text)
+    text = _URL_OR_TAG.sub(" ", text)
     text = re.sub(r"^\s{0,3}(?:[#>]+|[-*+]|\d+[.)])\s+", "", text, flags=re.MULTILINE)
     text = unicodedata.normalize("NFC", " ".join(_REPORT_CONTROL.sub(" ", text.replace("*", "").replace("`", "")).split()))
     if len(text.encode("utf-8")) <= maximum:
         return text
-    # Clipped at a word, with an ellipsis, inside the byte bound.
-    room = maximum - len("\u2026".encode("utf-8"))
-    while len(text.encode("utf-8")) > room:
-        text = text[:-1]
-    cut = text.rsplit(" ", 1)[0] if " " in text else text
-    return cut.rstrip(" ,;:\u2014-") + "\u2026"
+    # Clipped at a word, with an ellipsis, inside the byte bound: one encode, one cut.
+    room = maximum - len("…".encode())
+    clipped = text.encode("utf-8")[:room].decode("utf-8", errors="ignore")
+    cut = clipped.rsplit(" ", 1)[0] if " " in clipped else clipped
+    return unicodedata.normalize("NFC", cut.rstrip(" ,;:") + "…")
+
+
+def _report_sections(text: str) -> list[tuple[str, list[str]]]:
+    """Level-2 ATX headings outside fenced code and HTML comments, each with its prose lines.
+
+    Lines split on newlines only (Markdown's own line ends), and fenced lines are
+    no section's prose, so neither a heading nor a citation can come from code.
+    """
+    found: list[tuple[str, list[str]]] = []
+    fence: tuple[str, int] | None = None
+    for line in _HTML_COMMENT.sub("", text).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        opener = _FENCE.match(line)
+        if fence is not None:
+            if opener is not None and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= fence[1] and not opener.group(2).strip():
+                fence = None
+            continue
+        if opener is not None and not (opener.group(1)[0] == "`" and "`" in opener.group(2)):
+            fence = (opener.group(1)[0], len(opener.group(1)))
+            continue
+        match = _REPORT_HEADING.match(line)
+        if match is not None:
+            found.append((match.group(1) or "", []))
+        elif found:
+            found[-1][1].append(line)
+    return found
 
 
 def research_report_part(
@@ -1111,10 +1143,13 @@ def research_report_part(
 
     Only for a turn whose user message carried `research.request` and that
     committed at least one `web.search` source. Sections are the answer's
-    level-2 headings outside code, in order, at most twelve; each counts the
-    distinct committed sources it visibly cites (the `cited` rule) and keeps a
-    plain-text preview. `sourcesRead` counts the message's distinct committed
-    sources. Every number is Core's count of committed facts.
+    level-2 ATX headings outside code and comments, in order, at most twelve;
+    each counts the distinct committed sources it visibly cites (the `cited`
+    rule) and keeps a plain-text preview. `sourcesRead` counts the message's
+    distinct committed sources. Every number is Core's exact count of committed
+    facts: a count past its registry bound fails validation, so there is no
+    report rather than a clamped number.
+    Setext headings (`Heading` over `---`) are not sections in this version.
     """
     source_urls = list(
         dict.fromkeys(
@@ -1126,18 +1161,8 @@ def research_report_part(
     )
     if not source_urls:
         return None
-    found: list[tuple[str, list[str]]] = []
-    fenced = False
-    for line in text.splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
-        match = None if fenced else _REPORT_HEADING.match(line)
-        if match is not None:
-            found.append((match.group(1), []))
-        elif found:
-            found[-1][1].append(line)
     sections: list[dict[str, Any]] = []
-    for heading_text, body_lines in found:
+    for heading_text, body_lines in _report_sections(text):
         heading = _report_plain(heading_text, RESEARCH_REPORT_MAX_HEADING_UTF8_BYTES)
         if not heading or len(sections) == RESEARCH_REPORT_MAX_SECTIONS:
             continue
@@ -1149,13 +1174,13 @@ def research_report_part(
                 "id": f"section-{len(sections) + 1}",
                 "heading": heading,
                 "state": "done",
-                "sources": min(len(cited), 20),
+                "sources": len(cited),
                 **({"preview": preview} if preview else {}),
             }
         )
     if not sections:
         return None
-    report = {"title": RESEARCH_REPORT_TITLE, "sections": sections, "sourcesRead": min(len(source_urls), 200)}
+    report = {"title": RESEARCH_REPORT_TITLE, "sections": sections, "sourcesRead": len(source_urls)}
     return (RESEARCH_REPORT_PART_TYPE, report) if _valid(RESEARCH_REPORT_PART_TYPE, report) else None
 
 

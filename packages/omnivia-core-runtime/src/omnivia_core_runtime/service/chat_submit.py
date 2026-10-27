@@ -890,6 +890,11 @@ def _validate_response_format_directives(parts: Sequence[_Part]) -> None:
         raise _invalid("editableParts", "contains more than one plan request")
     if sum(part.part_type == RESEARCH_REQUEST_PART_TYPE for part in parts) > 1:
         raise _invalid("editableParts", "contains more than one research request")
+    if any(part.part_type == RESEARCH_REQUEST_PART_TYPE for part in parts) and any(
+        part.part_type == RESPONSE_FORMAT_PART_TYPE for part in parts
+    ):
+        # A research answer is ordinary sectioned prose; a structured card is not.
+        raise _invalid("editableParts", "cannot ask for a research report and a structured response together")
 
 
 def _digest(document: str) -> str:

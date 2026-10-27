@@ -186,9 +186,9 @@ __all__ = [
 #: The registry's own version, independent of `MessagePart.schemaVersion`.
 #:
 #: Bumped when a registered family's shape changes in a way a consumer must
-#: notice. Adding a NEW family does not bump it: a consumer that has never seen
-#: the family decodes it to the contract's inert fallback, which is the defined
-#: behaviour for an unrecognised type and needs no version negotiation.
+#: notice, and -- under the D2 typed-part ADR (accepted 2026-10-27) -- with each
+#: change that registers ADR families. 2: `research.request` with
+#: `research.report` (§3.2). Families registered before the ADR did not bump it.
 PART_REGISTRY_VERSION: Final = 2
 
 #: The assistant's and the composer's text. The one family that predates this
@@ -1793,7 +1793,7 @@ def _validate_research_request(payload: Mapping[str, Any]) -> None:
     _require_exact_keys(payload, required=frozenset(), optional=frozenset())
 
 
-_REPORT_CONTROL: Final = re.compile(r"[\u0000-\u001f\u007f-\u009f]")
+_REPORT_CONTROL: Final = re.compile(r"[\u0000-\u001f\u007f-\u009f\ufeff]")
 
 
 def _report_text(section: Mapping[str, Any], field: str, maximum: int) -> None:

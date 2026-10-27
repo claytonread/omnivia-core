@@ -91,3 +91,23 @@ def test_a_client_written_core_only_part_is_refused(
     assert isinstance(response, ErrorResponseEnvelope), response
     assert response.error.code == "invalid_request"
     assert _counts(seeded) == before
+
+
+def test_a_research_request_cannot_ride_with_a_structured_response(seeded: Any) -> None:
+    before = _counts(seeded)
+    response = _dispatcher(seeded).dispatch(
+        _request(
+            _submit_command(
+                editable_parts=(
+                    {"type": "text", "payload": {"text": "x"}},
+                    {"type": "research.request", "visibility": "internal", "payload": {}},
+                    {"type": "response.format", "visibility": "internal", "payload": {"schemaRef": "omnivia.chat.data-table.v1"}},
+                )
+            ),
+            idempotency_key="idem-research-format",
+            request_id="req-research-format",
+        )
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "invalid_request"
+    assert _counts(seeded) == before
