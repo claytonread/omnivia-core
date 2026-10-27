@@ -135,7 +135,7 @@ def test_headings_and_previews_are_plain_bounded_text() -> None:
     long_heading = "Ä" * 200
     _, payload = research_report_part(f"## **Bold** `code` heading ##\n{'word ' * 200}\n## {long_heading}\n", [search]) or (None, {})
     first, second = payload["sections"]
-    assert first["heading"] == "Bold heading"
+    assert first["heading"] == "Bold code heading"
     assert len(first["preview"].encode()) <= 240 and "word" in first["preview"]
     assert len(second["heading"].encode()) <= 160
     validate_registered_payload(RESEARCH_REPORT_PART_TYPE, payload)
@@ -186,3 +186,14 @@ def test_the_registry_refuses_anything_core_would_not_produce(change: dict[str, 
     validate_registered_payload(RESEARCH_REQUEST_PART_TYPE, {})
     with pytest.raises(PartPayloadInvalid):
         validate_registered_payload(RESEARCH_REQUEST_PART_TYPE, {"title": "x"})
+
+
+def test_a_preview_keeps_inline_code_words_and_clips_at_a_word_with_an_ellipsis() -> None:
+    search = (WEB_SEARCH_PART_TYPE, {"query": "q", "state": "complete", "sources": [{"url": A}]})
+    body = "V8 13.6 adds `Float16Array` and `RegExp.escape`.\n```\nnot this\n```\n" + "upgrade " * 60
+    built = research_report_part(f"## Changes\n{body}", [search])
+    assert built is not None
+    preview = built[1]["sections"][0]["preview"]
+    assert preview.startswith("V8 13.6 adds Float16Array and RegExp.escape. upgrade")
+    assert "not this" not in preview
+    assert preview.endswith("upgrade\u2026") and len(preview.encode()) <= 240

@@ -1083,18 +1083,25 @@ def _trigger_requested_research(connection: sqlite3.Connection, *, workspace_id:
 
 _REPORT_HEADING: Final = re.compile(r"^## +(.+?)\s*#*\s*$")
 _FENCE: Final = re.compile(r"^\s*(```|~~~)")
+_FENCED_BLOCK: Final = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 _MARKDOWN_LINK: Final = re.compile(r"!?\[([^\]\n]*)\]\([^)\n]*\)")
 _REPORT_CONTROL: Final = re.compile(r"[\u0000-\u001f\u007f-\u009f]")
 
 
 def _report_plain(text: str, maximum: int) -> str:
     """Display text from Markdown: links to their text, no markup or controls, NFC, clipped on a character."""
-    text = _MARKDOWN_LINK.sub(lambda match: match.group(1), _CODE.sub(" ", text))
+    # Fenced blocks go; inline code keeps its words (only the backticks go).
+    text = _MARKDOWN_LINK.sub(lambda match: match.group(1), _FENCED_BLOCK.sub(" ", text))
     text = re.sub(r"^\s{0,3}(?:[#>]+|[-*+]|\d+[.)])\s+", "", text, flags=re.MULTILINE)
     text = unicodedata.normalize("NFC", " ".join(_REPORT_CONTROL.sub(" ", text.replace("*", "").replace("`", "")).split()))
-    while len(text.encode("utf-8")) > maximum:
+    if len(text.encode("utf-8")) <= maximum:
+        return text
+    # Clipped at a word, with an ellipsis, inside the byte bound.
+    room = maximum - len("\u2026".encode("utf-8"))
+    while len(text.encode("utf-8")) > room:
         text = text[:-1]
-    return text.strip()
+    cut = text.rsplit(" ", 1)[0] if " " in text else text
+    return cut.rstrip(" ,;:\u2014-") + "\u2026"
 
 
 def research_report_part(
