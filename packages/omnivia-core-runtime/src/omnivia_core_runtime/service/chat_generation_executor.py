@@ -82,8 +82,12 @@ from omnivia_core_runtime.service.chat_part_registry import (
     GUARDRAIL_NOTICE_PART_TYPE,
     GUARDRAIL_NOTICE_REASON,
     GUARDRAIL_NOTICE_SAFE_MESSAGE,
+    IMAGE_ASSET_ALT,
     IMAGE_ASSET_PART_TYPE,
+    IMAGE_GENERATION_MODEL,
     IMAGE_GENERATION_PART_TYPE,
+    IMAGE_GENERATION_PROVIDER,
+    IMAGE_MAX_PER_MESSAGE,
     JOB_PROGRESS_PART_TYPE,
     LINK_PREVIEW_MAX_PER_MESSAGE,
     LINK_PREVIEW_PART_TYPE,
@@ -108,6 +112,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     WEB_PREVIEW_PART_TYPE,
     WEB_SEARCH_PART_TYPE,
     PartPayloadInvalid,
+    image_generation_prompt_valid,
     validate_registered_payload,
 )
 from omnivia_core_runtime.service.chat_tool_lifecycle import (
@@ -921,6 +926,48 @@ _PLAN_FAMILY: Final = {
     "job-progress": JOB_PROGRESS_PART_TYPE,
 }
 _PLAN_PART_TYPES: Final = frozenset(_PLAN_FAMILY.values())
+#: E8: one provider-generated image the App Shell already decoded from the
+#: provider's own bytes (never Codex's `savedPath`), validated and stored in an
+#: OmniVia-owned folder. A fact carrier like `codex.plan`, never a tool part.
+PROVIDER_IMAGE_TOOL_NAME: Final = "codex.image_generation"
+_IMAGE_FACT_KEYS: Final = frozenset({"assetRef", "sha256", "mediaType", "byteSize", "width", "height"})
+
+
+def image_parts(results: list[chat.ChatToolResult | None]) -> tuple[tuple[str, dict[str, Any]], ...]:
+    """`image.generation` (only when a revised prompt was reported) then `image.asset`, per image.
+
+    Built only from committed provider results. A fact outside the exact shape
+    gives no image rather than a guessed one; at most twelve per message.
+    """
+    out: list[tuple[str, dict[str, Any]]] = []
+    for result in results[:IMAGE_MAX_PER_MESSAGE]:
+        if result is None or result.status != "succeeded":
+            continue
+        fact = result.result_payload
+        prompt = fact.get("revisedPrompt")
+        if set(fact) - {"revisedPrompt"} != _IMAGE_FACT_KEYS or (
+            "revisedPrompt" in fact and not image_generation_prompt_valid(prompt)
+        ):
+            continue
+        asset = {**{key: fact[key] for key in _IMAGE_FACT_KEYS}, "alt": IMAGE_ASSET_ALT}
+        if not _valid(IMAGE_ASSET_PART_TYPE, asset):
+            continue
+        if prompt is not None:
+            out.append(
+                (
+                    IMAGE_GENERATION_PART_TYPE,
+                    {
+                        "prompt": prompt,
+                        "provider": IMAGE_GENERATION_PROVIDER,
+                        "model": IMAGE_GENERATION_MODEL,
+                        "state": "succeeded",
+                    },
+                )
+            )
+        out.append((IMAGE_ASSET_PART_TYPE, asset))
+    return tuple(out)
+
+
 _DERIVED_PART_TYPES: Final = frozenset(
     {LINK_PREVIEW_PART_TYPE, WEB_PREVIEW_PART_TYPE, IMAGE_GENERATION_PART_TYPE, IMAGE_ASSET_PART_TYPE}
 )
@@ -1219,6 +1266,7 @@ def _message_parts(
     structured_outputs: tuple[chat.GenerationStructuredOutput, ...] = (),
     tool_results: Mapping[str, chat.ChatToolResult] | None = None,
     plan_part: tuple[str, dict[str, Any]] | None = None,
+    images: tuple[tuple[str, dict[str, Any]], ...] = (),
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
     """Ordered parts: provider summary, answer text, guardrail, then tools.
 
@@ -1232,13 +1280,14 @@ def _message_parts(
         parts.append(
             (REASONING_SUMMARY_PART_TYPE, reasoning_summary_part_payload(reasoning_summaries))
         )
-    if text or (not tool_calls and not structured_outputs and not guardrail_notice):
+    if text or (not tool_calls and not structured_outputs and not guardrail_notice and not images):
         # A text-only commit keeps its text part whatever it holds, so no pre-C9
         # message changes meaning; only typed non-text content can omit it.
         parts.append(("text", {"text": text}))
     parts.extend(structured_output_message_part(output) for output in structured_outputs)
     if plan_part is not None:
         parts.append(plan_part)
+    parts.extend(images)
     if guardrail_notice:
         parts.append((GUARDRAIL_NOTICE_PART_TYPE, guardrail_notice_part_payload()))
     parts.extend(_tool_call_message_part(call, tool_results or {}, text) for call in tool_calls)
@@ -1254,6 +1303,7 @@ def _message_hash(
     structured_outputs: tuple[chat.GenerationStructuredOutput, ...] = (),
     tool_results: Mapping[str, chat.ChatToolResult] | None = None,
     plan_part: tuple[str, dict[str, Any]] | None = None,
+    images: tuple[tuple[str, dict[str, Any]], ...] = (),
 ) -> tuple[str, tuple[str, ...]]:
     """The Message `content_hash` and one part hash per part, in part order.
 
@@ -1279,6 +1329,7 @@ def _message_hash(
         structured_outputs,
         tool_results,
         plan_part,
+        images,
     )
     documents = [_part_document(part_type, payload) for part_type, payload in parts]
     part_hashes = tuple(
@@ -2663,7 +2714,18 @@ class ChatGenerationExecutor:
         )
         # A reported plan is a fact carrier, not a tool part; the user's requested
         # view of the LAST reported plan is the only thing it becomes.
-        tool_calls = tuple(call for call in all_calls if call.tool_name != PROVIDER_PLAN_TOOL_NAME)
+        tool_calls = tuple(
+            call for call in all_calls if call.tool_name not in {PROVIDER_PLAN_TOOL_NAME, PROVIDER_IMAGE_TOOL_NAME}
+        )
+        images = image_parts(
+            [
+                chat.read_chat_tool_result(
+                    self.connection, workspace_id=self.workspace_id, tool_call_id=call.tool_call_id
+                )
+                for call in all_calls
+                if call.tool_name == PROVIDER_IMAGE_TOOL_NAME
+            ]
+        )
         plan_calls = [call for call in all_calls if call.tool_name == PROVIDER_PLAN_TOOL_NAME]
         plan_part = plan_view_part(
             _trigger_plan_view(
@@ -2708,6 +2770,7 @@ class ChatGenerationExecutor:
             structured_outputs,
             tool_results,
             plan_part,
+            images,
         )
         existing = self.connection.execute(
             "SELECT content_hash FROM omnivia_chat_messages "
@@ -2787,6 +2850,7 @@ class ChatGenerationExecutor:
                     structured_outputs,
                     tool_results,
                     plan_part,
+                    images,
                 )
             ):
                 if part_type in {TOOL_CALL_PART_TYPE, WEB_SEARCH_PART_TYPE}:
