@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -100,6 +101,12 @@ from omnivia_core_runtime.service.chat_part_registry import (
     PLAN_REQUEST_PART_TYPE,
     PRESENTATION_ONLY_PART_TYPES,
     REASONING_SUMMARY_PART_TYPE,
+    RESEARCH_REPORT_MAX_HEADING_UTF8_BYTES,
+    RESEARCH_REPORT_MAX_PREVIEW_UTF8_BYTES,
+    RESEARCH_REPORT_MAX_SECTIONS,
+    RESEARCH_REPORT_PART_TYPE,
+    RESEARCH_REPORT_TITLE,
+    RESEARCH_REQUEST_PART_TYPE,
     RESPONSE_FORMAT_PART_TYPE,
     RICH_PROSE_PART_TYPE,
     SCORE_BREAKDOWN_PART_TYPE,
@@ -511,10 +518,15 @@ def _provider_context(
         for part in chat.read_message_parts(
             connection, workspace_id=workspace_id, message_id=message.message_id
         ):
-            if part.part_type == PLAN_REQUEST_PART_TYPE and part.visibility == "internal":
+            if part.part_type in {PLAN_REQUEST_PART_TYPE, RESEARCH_REQUEST_PART_TYPE} and part.visibility == "internal":
                 # Only on the turn that asked: fixed Core copy, never the user's words.
                 if message.message_id == trigger_message_id:
-                    provider_parts.append({"kind": "text", "text": PLAN_REQUEST_INSTRUCTION})
+                    instruction = (
+                        PLAN_REQUEST_INSTRUCTION
+                        if part.part_type == PLAN_REQUEST_PART_TYPE
+                        else RESEARCH_REQUEST_INSTRUCTION
+                    )
+                    provider_parts.append({"kind": "text", "text": instruction})
                     part_refs.append(
                         {
                             "partId": part.part_id,
@@ -922,6 +934,11 @@ PROVIDER_PLAN_TOOL_NAME: Final = "codex.plan"
 PROVIDER_GUARDRAIL_TOOL_NAME: Final = "provider.guardrail"
 _REPORTED_GUARDRAIL_REASONS: Final = frozenset({"provider-refusal", "provider-policy"})
 #: The fixed Core-authored instruction a `plan.request` adds to its own turn.
+RESEARCH_REQUEST_INSTRUCTION: Final = (
+    "OmniVia request: research this with web search, then answer as a report: one "
+    "level-2 Markdown heading (## ) per section, and cite each source you use as an "
+    "inline Markdown link inside the section that uses it."
+)
 PLAN_REQUEST_INSTRUCTION: Final = (
     "OmniVia request: plan this task with your planning tool before you work on it, "
     "and keep every step's status updated as you go."
@@ -999,7 +1016,13 @@ def image_parts(results: list[chat.ChatToolResult | None]) -> tuple[tuple[str, d
 
 
 _DERIVED_PART_TYPES: Final = frozenset(
-    {LINK_PREVIEW_PART_TYPE, WEB_PREVIEW_PART_TYPE, IMAGE_GENERATION_PART_TYPE, IMAGE_ASSET_PART_TYPE}
+    {
+        LINK_PREVIEW_PART_TYPE,
+        WEB_PREVIEW_PART_TYPE,
+        IMAGE_GENERATION_PART_TYPE,
+        IMAGE_ASSET_PART_TYPE,
+        RESEARCH_REPORT_PART_TYPE,
+    }
 )
 
 
@@ -1049,6 +1072,84 @@ def plan_view_part(view: str | None, result: chat.ChatToolResult | None) -> tupl
     except PartPayloadInvalid:
         return None
     return part_type, payload
+
+
+def _trigger_requested_research(connection: sqlite3.Connection, *, workspace_id: str, trigger_message_id: str) -> bool:
+    return any(
+        part.part_type == RESEARCH_REQUEST_PART_TYPE and part.visibility == "internal"
+        for part in chat.read_message_parts(connection, workspace_id=workspace_id, message_id=trigger_message_id)
+    )
+
+
+_REPORT_HEADING: Final = re.compile(r"^## +(.+?)\s*#*\s*$")
+_FENCE: Final = re.compile(r"^\s*(```|~~~)")
+_MARKDOWN_LINK: Final = re.compile(r"!?\[([^\]\n]*)\]\([^)\n]*\)")
+_REPORT_CONTROL: Final = re.compile(r"[\u0000-\u001f\u007f-\u009f]")
+
+
+def _report_plain(text: str, maximum: int) -> str:
+    """Display text from Markdown: links to their text, no markup or controls, NFC, clipped on a character."""
+    text = _MARKDOWN_LINK.sub(lambda match: match.group(1), _CODE.sub(" ", text))
+    text = re.sub(r"^\s{0,3}(?:[#>]+|[-*+]|\d+[.)])\s+", "", text, flags=re.MULTILINE)
+    text = unicodedata.normalize("NFC", " ".join(_REPORT_CONTROL.sub(" ", text.replace("*", "").replace("`", "")).split()))
+    while len(text.encode("utf-8")) > maximum:
+        text = text[:-1]
+    return text.strip()
+
+
+def research_report_part(
+    text: str, parts: list[tuple[str, dict[str, Any]]]
+) -> tuple[str, dict[str, Any]] | None:
+    """D2 ADR §3.2: the report of a researched answer, or None.
+
+    Only for a turn whose user message carried `research.request` and that
+    committed at least one `web.search` source. Sections are the answer's
+    level-2 headings outside code, in order, at most twelve; each counts the
+    distinct committed sources it visibly cites (the `cited` rule) and keeps a
+    plain-text preview. `sourcesRead` counts the message's distinct committed
+    sources. Every number is Core's count of committed facts.
+    """
+    source_urls = list(
+        dict.fromkeys(
+            source["url"]
+            for part_type, payload in parts
+            if part_type == WEB_SEARCH_PART_TYPE
+            for source in payload.get("sources", ())
+        )
+    )
+    if not source_urls:
+        return None
+    found: list[tuple[str, list[str]]] = []
+    fenced = False
+    for line in text.splitlines():
+        if _FENCE.match(line):
+            fenced = not fenced
+        match = None if fenced else _REPORT_HEADING.match(line)
+        if match is not None:
+            found.append((match.group(1), []))
+        elif found:
+            found[-1][1].append(line)
+    sections: list[dict[str, Any]] = []
+    for heading_text, body_lines in found:
+        heading = _report_plain(heading_text, RESEARCH_REPORT_MAX_HEADING_UTF8_BYTES)
+        if not heading or len(sections) == RESEARCH_REPORT_MAX_SECTIONS:
+            continue
+        body = "\n".join(body_lines)
+        cited = answer_link_urls(body) & set(source_urls)
+        preview = _report_plain(body, RESEARCH_REPORT_MAX_PREVIEW_UTF8_BYTES)
+        sections.append(
+            {
+                "id": f"section-{len(sections) + 1}",
+                "heading": heading,
+                "state": "done",
+                "sources": min(len(cited), 20),
+                **({"preview": preview} if preview else {}),
+            }
+        )
+    if not sections:
+        return None
+    report = {"title": RESEARCH_REPORT_TITLE, "sections": sections, "sourcesRead": min(len(source_urls), 200)}
+    return (RESEARCH_REPORT_PART_TYPE, report) if _valid(RESEARCH_REPORT_PART_TYPE, report) else None
 
 
 def _trigger_plan_view(connection: sqlite3.Connection, *, workspace_id: str, trigger_message_id: str) -> str | None:
@@ -1313,6 +1414,7 @@ def _message_parts(
     tool_results: Mapping[str, chat.ChatToolResult] | None = None,
     plan_part: tuple[str, dict[str, Any]] | None = None,
     images: tuple[tuple[str, dict[str, Any]], ...] = (),
+    research: bool = False,
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
     """Ordered parts: provider summary, answer text, guardrail, then tools.
 
@@ -1337,6 +1439,8 @@ def _message_parts(
     if guardrail_notice is not None:
         parts.append((GUARDRAIL_NOTICE_PART_TYPE, guardrail_notice_part_payload(guardrail_notice)))
     parts.extend(_tool_call_message_part(call, tool_results or {}, text) for call in tool_calls)
+    if research and (report := research_report_part(text, parts)) is not None:
+        parts.append(report)
     parts.extend(source_preview_parts(parts, text))
     return tuple(parts)
 
@@ -1350,6 +1454,7 @@ def _message_hash(
     tool_results: Mapping[str, chat.ChatToolResult] | None = None,
     plan_part: tuple[str, dict[str, Any]] | None = None,
     images: tuple[tuple[str, dict[str, Any]], ...] = (),
+    research: bool = False,
 ) -> tuple[str, tuple[str, ...]]:
     """The Message `content_hash` and one part hash per part, in part order.
 
@@ -1376,6 +1481,7 @@ def _message_hash(
         tool_results,
         plan_part,
         images,
+        research,
     )
     documents = [_part_document(part_type, payload) for part_type, payload in parts]
     part_hashes = tuple(
@@ -2800,6 +2906,9 @@ class ChatGenerationExecutor:
                 if call.tool_name == PROVIDER_IMAGE_TOOL_NAME
             ]
         )
+        research = _trigger_requested_research(
+            self.connection, workspace_id=self.workspace_id, trigger_message_id=job.trigger_message_id
+        )
         plan_calls = [call for call in all_calls if call.tool_name == PROVIDER_PLAN_TOOL_NAME]
         plan_part = plan_view_part(
             _trigger_plan_view(
@@ -2845,6 +2954,7 @@ class ChatGenerationExecutor:
             tool_results,
             plan_part,
             images,
+            research,
         )
         existing = self.connection.execute(
             "SELECT content_hash FROM omnivia_chat_messages "
@@ -2925,6 +3035,7 @@ class ChatGenerationExecutor:
                     tool_results,
                     plan_part,
                     images,
+                    research,
                 )
             ):
                 if part_type in {TOOL_CALL_PART_TYPE, WEB_SEARCH_PART_TYPE}:

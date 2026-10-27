@@ -99,6 +99,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
+import unicodedata
 from collections.abc import Mapping
 from datetime import date
 from types import MappingProxyType
@@ -154,6 +155,12 @@ __all__ = [
     "PRESENTATION_ONLY_PART_TYPES",
     "REASONING_SUMMARY_PART_TYPE",
     "REGISTERED_PART_TYPES",
+    "RESEARCH_REPORT_MAX_HEADING_UTF8_BYTES",
+    "RESEARCH_REPORT_MAX_PREVIEW_UTF8_BYTES",
+    "RESEARCH_REPORT_MAX_SECTIONS",
+    "RESEARCH_REPORT_PART_TYPE",
+    "RESEARCH_REPORT_TITLE",
+    "RESEARCH_REQUEST_PART_TYPE",
     "RESPONSE_FORMAT_PART_TYPE",
     "RICH_PROSE_PART_TYPE",
     "SCORE_BREAKDOWN_PART_TYPE",
@@ -182,7 +189,7 @@ __all__ = [
 #: notice. Adding a NEW family does not bump it: a consumer that has never seen
 #: the family decodes it to the contract's inert fallback, which is the defined
 #: behaviour for an unrecognised type and needs no version negotiation.
-PART_REGISTRY_VERSION: Final = 1
+PART_REGISTRY_VERSION: Final = 2
 
 #: The assistant's and the composer's text. The one family that predates this
 #: registry on both sides.
@@ -296,6 +303,20 @@ CORE_REPORTS: Final = frozenset({"chat-activity", "response-time", "answers-by-k
 #: The internal directive asking the provider to plan this turn, and naming the
 #: one view Core commits from the provider's own reported plan.
 PLAN_REQUEST_PART_TYPE: Final = "plan.request"
+#: D2 ADR §3.2: the closed internal directive a submission may carry (at most
+#: one, empty payload) asking for a research report on this turn. The report is
+#: never inferred from the prompt.
+RESEARCH_REQUEST_PART_TYPE: Final = "research.request"
+#: D2 ADR §3.2: Core's report of a researched answer, counted by Core from the
+#: committed answer and its committed `web.search` sources; nothing in it is a
+#: number the model stated.
+RESEARCH_REPORT_PART_TYPE: Final = "research.report"
+RESEARCH_REPORT_TITLE: Final = "Research report"
+RESEARCH_REPORT_MAX_SECTIONS: Final = 12
+RESEARCH_REPORT_MAX_HEADING_UTF8_BYTES: Final = 160
+RESEARCH_REPORT_MAX_PREVIEW_UTF8_BYTES: Final = 240
+RESEARCH_REPORT_MAX_SECTION_SOURCES: Final = 20
+RESEARCH_REPORT_MAX_SOURCES_READ: Final = 200
 PLAN_VIEWS: Final = frozenset({"agent-plan", "todo-list", "job-progress"})
 #: The three views of a provider-reported plan. Core produces only the shapes below.
 AGENT_PLAN_PART_TYPE: Final = "agent.plan"
@@ -437,6 +458,7 @@ PRESENTATION_ONLY_PART_TYPES: Final = frozenset(
         WEB_PREVIEW_PART_TYPE,
         IMAGE_GENERATION_PART_TYPE,
         IMAGE_ASSET_PART_TYPE,
+        RESEARCH_REPORT_PART_TYPE,
     }
 )
 
@@ -1766,6 +1788,55 @@ def _validate_plan_request(payload: Mapping[str, Any]) -> None:
         raise PartPayloadInvalid("view", "must name one plan view")
 
 
+def _validate_research_request(payload: Mapping[str, Any]) -> None:
+    """One closed internal request for a research report on this turn; no fields."""
+    _require_exact_keys(payload, required=frozenset(), optional=frozenset())
+
+
+_REPORT_CONTROL: Final = re.compile(r"[\u0000-\u001f\u007f-\u009f]")
+
+
+def _report_text(section: Mapping[str, Any], field: str, maximum: int) -> None:
+    """ADR rule 2: non-empty, trimmed, NFC, no C0/C1 controls, bounded in UTF-8 bytes."""
+    value = section[field]
+    _require_text(section, field, maximum=maximum)
+    if (
+        value == ""
+        or value != value.strip()
+        or _REPORT_CONTROL.search(value) is not None
+        or unicodedata.normalize("NFC", value) != value
+    ):
+        raise PartPayloadInvalid(field, "must be non-empty, trimmed, NFC text without controls")
+
+
+def _validate_research_report(payload: Mapping[str, Any]) -> None:
+    """D2 ADR §3.2: Core-counted sections of a researched answer."""
+    _require_exact_keys(payload, required=frozenset({"title", "sections", "sourcesRead"}), optional=frozenset())
+    if payload["title"] != RESEARCH_REPORT_TITLE:
+        raise PartPayloadInvalid("title", "must be Core's fixed report title")
+    sections = payload["sections"]
+    if not isinstance(sections, list) or not 1 <= len(sections) <= RESEARCH_REPORT_MAX_SECTIONS:
+        raise PartPayloadInvalid("sections", f"must hold 1 to {RESEARCH_REPORT_MAX_SECTIONS} sections")
+    ids: set[str] = set()
+    for index, section in enumerate(sections):
+        field = f"sections[{index}]"
+        if not isinstance(section, Mapping):
+            raise PartPayloadInvalid(field, "must be an object")
+        _require_exact_keys(
+            section, required=frozenset({"id", "heading", "state", "sources"}), optional=frozenset({"preview"})
+        )
+        if section["id"] != f"section-{index + 1}" or section["id"] in ids:
+            raise PartPayloadInvalid(f"{field}.id", "must be the section's Core-issued ordinal id")
+        ids.add(section["id"])
+        _report_text(section, "heading", RESEARCH_REPORT_MAX_HEADING_UTF8_BYTES)
+        if section["state"] != "done":
+            raise PartPayloadInvalid(f"{field}.state", "must be done")
+        _bounded_index(section, "sources", RESEARCH_REPORT_MAX_SECTION_SOURCES)
+        if "preview" in section:
+            _report_text(section, "preview", RESEARCH_REPORT_MAX_PREVIEW_UTF8_BYTES)
+    _bounded_index(payload, "sourcesRead", RESEARCH_REPORT_MAX_SOURCES_READ)
+
+
 def _validate_agent_plan(payload: Mapping[str, Any]) -> None:
     """The provider's reported plan as steps and the first step not yet done."""
     _require_exact_keys(payload, required=frozenset({"title", "steps", "activeIndex"}), optional=frozenset())
@@ -1939,6 +2010,8 @@ _VALIDATORS: Final[Mapping[str, Any]] = {
     GENERATIVE_UI_PART_TYPE: _validate_generative_ui,
     CORE_REPORT_PART_TYPE: _validate_core_report,
     PLAN_REQUEST_PART_TYPE: _validate_plan_request,
+    RESEARCH_REQUEST_PART_TYPE: _validate_research_request,
+    RESEARCH_REPORT_PART_TYPE: _validate_research_report,
     AGENT_PLAN_PART_TYPE: _validate_agent_plan,
     TODO_LIST_PART_TYPE: _validate_todo_list,
     JOB_PROGRESS_PART_TYPE: _validate_job_progress,

@@ -131,6 +131,8 @@ from omnivia_core_runtime.service.chat_part_registry import (
     JOB_PROGRESS_PART_TYPE,
     LINK_PREVIEW_PART_TYPE,
     PLAN_REQUEST_PART_TYPE,
+    RESEARCH_REPORT_PART_TYPE,
+    RESEARCH_REQUEST_PART_TYPE,
     RESPONSE_FORMAT_PART_TYPE,
     SERVER_PANEL_PART_TYPE,
     TODO_LIST_PART_TYPE,
@@ -269,6 +271,7 @@ _CORE_ONLY_PART_TYPES: Final = frozenset(
         WEB_PREVIEW_PART_TYPE,
         IMAGE_GENERATION_PART_TYPE,
         IMAGE_ASSET_PART_TYPE,
+        RESEARCH_REPORT_PART_TYPE,
     }
 )
 _MAX_REFERENCE_COUNT: Final = 64
@@ -832,6 +835,8 @@ def _part(item: object, index: int) -> tuple[_Part, str]:
         raise _invalid(f"{field}.visibility", "must be internal for a Core report directive")
     if part_type == PLAN_REQUEST_PART_TYPE and visibility != "internal":
         raise _invalid(f"{field}.visibility", "must be internal for a plan request")
+    if part_type == RESEARCH_REQUEST_PART_TYPE and visibility != "internal":
+        raise _invalid(f"{field}.visibility", "must be internal for a research request")
     if part_type in _CORE_ONLY_PART_TYPES:
         # Only Core produces these (Core reports; the provider's own reported plan;
         # previews of committed sources; App Shell-stored provider images): a client
@@ -883,6 +888,8 @@ def _validate_response_format_directives(parts: Sequence[_Part]) -> None:
         raise _invalid("editableParts", "contains more than one Core report directive")
     if sum(part.part_type == PLAN_REQUEST_PART_TYPE for part in parts) > 1:
         raise _invalid("editableParts", "contains more than one plan request")
+    if sum(part.part_type == RESEARCH_REQUEST_PART_TYPE for part in parts) > 1:
+        raise _invalid("editableParts", "contains more than one research request")
 
 
 def _digest(document: str) -> str:

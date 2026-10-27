@@ -117,6 +117,9 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
     #               message's committed `web.search` sources (D5)
     #   image.generation / image.asset  the App Shell's `codex.image_generation`
     #               stored-image fact, materialised by the executor (E8)
+    #   research.request  explicit internal submit directive asking for a report (D2 §3.2)
+    #   research.report  derived by `_message_parts` from the answer's headings and
+    #               the same message's committed `web.search` sources (D2 §3.2)
     #   generative.ui  `chat_submit`, on the user's turn, computed by
     #               `chat_core_reports` from Core's own chat records (charts only)
     assert REGISTERED_PART_TYPES == (
@@ -139,6 +142,8 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
         METRIC_NUMBER_PART_TYPE,
         PLAN_REQUEST_PART_TYPE,
         REASONING_SUMMARY_PART_TYPE,
+        "research.report",
+        "research.request",
         RESPONSE_FORMAT_PART_TYPE,
         RICH_PROSE_PART_TYPE,
         SCORE_BREAKDOWN_PART_TYPE,
@@ -170,10 +175,9 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
     assert is_registered_part_type(SCORE_BREAKDOWN_PART_TYPE)
     assert is_registered_part_type(CODE_DIFF_PART_TYPE)
     assert is_registered_part_type(FILE_TREE_PART_TYPE)
-    # Adding a family does NOT bump the version: a consumer that has never seen
-    # it decodes it to the contract's inert fallback, which is the defined
-    # behaviour for an unrecognised type and needs no negotiation.
-    assert PART_REGISTRY_VERSION == 1
+    # The D2 typed-part ADR (accepted 2026-10-27) bumps the version with each
+    # family it registers; families registered before it did not.
+    assert PART_REGISTRY_VERSION == 2
 
 
 def test_an_unregistered_family_is_passed_through_and_never_refused() -> None:
