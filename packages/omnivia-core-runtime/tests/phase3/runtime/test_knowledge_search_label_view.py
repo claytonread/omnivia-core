@@ -1,0 +1,155 @@
+"""`memory.search` and `knowledge.search` answer from the session principal's label view.
+
+The same evidence-label view `memory.get`, `memory.list` and Chat's context references
+answer from: the configured local owner holds every label in its workspace, any other
+principal holds none, and a record whose supporting evidence carries no label is
+admitted for everyone. Records are written through the real memory and governance
+dispatchers, and read back through the production application path.
+"""
+
+from __future__ import annotations
+
+import types
+
+import pytest
+import test_governed_truth_and_relations_migration as m3
+import test_knowledge_search_vertical as kv
+import test_v06_5_s2_memory_family as s2
+import test_v06_5_s4_governance_family as s4
+from omnivia_core_runtime.service.application import (
+    KNOWLEDGE_SEARCH_OPERATION,
+    MEMORY_SEARCH_OPERATION,
+    ApplicationDispatcher,
+)
+from omnivia_core_runtime.service.handlers import knowledge as knowledge_handlers
+from omnivia_core_runtime.service.main import LOCAL_PRINCIPAL
+
+from omnivia_core.contracts.v1 import SuccessResponseEnvelope
+
+#: A workspace migrated through the memory and governance families.
+owned = s4.owned
+
+#: The dispatchers' fake clocks write in 2030; the handler's one clock read has to be later.
+_RESOLVED_AT_NS = 2_000_000_000 * 1_000_000_000
+
+#: Any session principal other than the configured local owner, e.g. an MCP client's.
+_NOT_THE_OWNER = "mcp-not-the-owner"
+
+BOTH_OPERATIONS = pytest.mark.parametrize(
+    "operation", [MEMORY_SEARCH_OPERATION, KNOWLEDGE_SEARCH_OPERATION]
+)
+
+
+@pytest.fixture(autouse=True)
+def _after_the_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        knowledge_handlers,
+        "time",
+        types.SimpleNamespace(time_ns=lambda: _RESOLVED_AT_NS),
+    )
+
+
+def _found(
+    holder: m3.m2.Owned, principal: str, operation: str, payload: dict[str, object]
+) -> list[tuple[str, str]]:
+    response = kv.answered(
+        kv.production_path(holder, principal=principal).dispatch(
+            kv.request_for(operation, payload)
+        )
+    )
+    return sorted(
+        (
+            record["provenance"]["identity"]["record_id"],
+            record["provenance"]["identity"]["version"],
+        )
+        for record in response.result["records"]
+    )
+
+
+def _approved(
+    memory: ApplicationDispatcher,
+    governance: ApplicationDispatcher,
+    *,
+    tag: str,
+    source: dict[str, object],
+) -> tuple[str, str]:
+    """A memory.fact on `source`, taken through propose and approve."""
+    created = memory.dispatch(
+        s2._request(
+            "memory.create",
+            s2._available_memory_input(f"labelled view {tag}", source),
+            request_id=f"req-label-view-{tag}",
+            idempotency_key=f"idem-label-view-{tag}",
+        )
+    )
+    assert isinstance(created, SuccessResponseEnvelope), created
+    identity = created.result["record"]["provenance"]["identity"]
+    proposed = s4._transition(
+        governance,
+        operation="knowledge.propose",
+        record_id=identity["record_id"],
+        version=identity["version"],
+        tag=f"label-view-{tag}-propose",
+    )
+    approved = s4._transition(
+        governance,
+        operation="candidate.approve",
+        record_id=identity["record_id"],
+        version=s4._identity(proposed, "updated")["version"],
+        tag=f"label-view-{tag}-approve",
+    )
+    current = s4._identity(approved, "updated")
+    return current["record_id"], current["version"]
+
+
+@BOTH_OPERATIONS
+def test_only_the_local_owner_finds_a_record_on_labelled_evidence(
+    owned: m3.m2.Owned, operation: str
+) -> None:
+    """`doc-1` carries M2's `group.engineering` label; `doc-2` carries none.
+
+    Falsifier: read the governed view without the label grant and the non-owner
+    principal finds the labelled record too.
+    """
+    m3.m2.seed_chain(owned)
+    m3.m2.write(owned, m3.m2.EVIDENCE, **m3.m2.UNIQUE_IDS[m3.m2.EVIDENCE])
+    memory, governance = s4._dispatchers(owned, tag="label-view")
+    labelled = _approved(
+        memory, governance, tag="labelled", source=s2._seeded_source()
+    )
+    unlabelled = _approved(
+        memory,
+        governance,
+        tag="unlabelled",
+        source={**s2._seeded_source(), "source_id": "doc-2"},
+    )
+    payload = {"query": "labelled view"}
+
+    assert _found(owned, LOCAL_PRINCIPAL, operation, payload) == sorted(
+        [labelled, unlabelled]
+    )
+    assert _found(owned, _NOT_THE_OWNER, operation, payload) == [unlabelled]
+
+
+@BOTH_OPERATIONS
+def test_the_candidates_view_leaves_out_governance_source_versions(
+    owned: m3.m2.Owned, operation: str
+) -> None:
+    """A record taken through propose and approve leaves two transitioned candidate
+    versions behind; only a still-pending candidate is on the `candidates` page.
+
+    Falsifier: the unlabelled governed read returns those transitioned versions, and the
+    contract's candidates rule refuses the page instead of answering it.
+    """
+    memory, governance = s4._dispatchers(owned, tag="candidates")
+    s4._eligible_source(memory, governance, operation="record.supersede", tag="approved")
+    pending = s4._create_source(memory, tag="pending").result["record"]["provenance"][
+        "identity"
+    ]
+
+    assert _found(
+        owned,
+        LOCAL_PRINCIPAL,
+        operation,
+        {"query": "governance source", "view": "candidates"},
+    ) == [(pending["record_id"], pending["version"])]

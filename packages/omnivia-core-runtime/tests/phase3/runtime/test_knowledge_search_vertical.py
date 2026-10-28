@@ -23,9 +23,10 @@ this ranker is handed a value and can reach nothing else, and the isolation test
 what make "can reach nothing else" checkable rather than asserted.
 
 **Part B is the vertical**, and nothing on it is stubbed: a real workspace database migrated
-through 0009, rows seeded through the accepted fenced writer, a real production session, a
-real `ServiceBinding`, real `RequestEnvelope`s, all twelve checks of
-`authorize_application_request`, the registered handlers, and conformant
+through 0009, rows seeded through the accepted fenced writer and then upgraded through every
+later migration, a real production session, a real `ServiceBinding`, real
+`RequestEnvelope`s, all twelve checks of `authorize_application_request`, the registered
+handlers, and conformant
 `KnowledgeSearchResult`/`MemorySearchResult` documents on the way out. Two devices make its
 claims observable rather than inferred, because a page alone cannot show either:
 
@@ -37,12 +38,10 @@ claims observable rather than inferred, because a page alone cannot show either:
   is a measurement.
 
 The whole of Part B runs with **no active compatible FTS projection installed**, and B1
-proves that from the schema rather than assuming it: no FTS table, no 0011 activation
-ledger for a projection to be registered in, an empty projection ledger, and no
-session-attached projection -- while both governed handlers answer over that same
-connection. `evidence.search` is not exercised there, because the 0009-stopped schema
-lacks the later lifecycle tables its handler reads; its absence of a projection is read
-off the database instead.
+proves that from the database rather than assuming it: no 0011 activation, no 0012 search
+document, an empty projection ledger, and no session-attached projection -- while both
+governed handlers answer over that same connection. `evidence.search` is not exercised
+there; its absence of a projection is read off the database instead.
 """
 
 from __future__ import annotations
@@ -87,6 +86,7 @@ from omnivia_core_runtime.service.operations import (
     server_capability_snapshot,
 )
 from omnivia_core_runtime.storage import retrieval as retrieval_module
+from omnivia_core_runtime.storage.governed import read_governed_record_values
 from omnivia_core_runtime.storage.projections.fts import session_search_projection
 from omnivia_core_runtime.storage.retrieval import (
     GOVERNED_FRONTIER_FILTERS,
@@ -823,7 +823,7 @@ def test_the_page_returns_the_frontiers_own_record_objects(order: str | None) ->
 
 # ==============================================================================
 # Part B: `knowledge.search` and `memory.search` end to end, over authoritative
-# 0009 storage, with no compatible FTS projection installed.
+# 0009-seeded storage, with no compatible FTS projection installed.
 # ==============================================================================
 
 #: The M3 suite's own workspace fixture: a Phase 0 baseline migrated through 0009, owned
@@ -832,6 +832,28 @@ def test_the_page_returns_the_frontiers_own_record_objects(order: str | None) ->
 #: would refuse -- every governed row in Part B goes through `fenced_transaction` and M3's
 #: own row builders.
 owned = m3.owned
+
+
+def upgraded(holder: m2.Owned) -> m2.Owned:
+    """`holder`'s workspace migrated through every migration, and owned again.
+
+    The searches read through the evidence-label view, which needs the application tables
+    0014 adds; the rows here are seeded through 0009's own builders, which later schemas
+    refuse. So they are written first and the workspace upgraded after -- the path a real
+    workspace takes.
+    """
+    holder.connection.close()
+    m2.bootstrap_and_migrate(holder.path)
+    return m2.take_ownership(holder.path)
+
+
+@pytest.fixture
+def unstocked(owned: m2.Owned) -> Iterator[m2.Owned]:
+    """`owned` with no governed rows, upgraded the way `stocked` is."""
+    holder = upgraded(owned)
+    yield holder
+    holder.connection.close()
+
 
 STORAGE_WORKSPACE_ID = m3.WORKSPACE_ID
 STORAGE_BASE_US = m3.BASE_US
@@ -1113,7 +1135,26 @@ def stocked(owned: m2.Owned) -> Iterator[m2.Owned]:
         seal_governed=False,
     )
     m3.seed_corrected_version(owned)
-    yield owned
+
+    def every_view(holder: m2.Owned) -> list[object]:
+        return [
+            [
+                value.record.to_wire()
+                for value in read_governed_record_values(
+                    holder.connection,
+                    workspace_id=STORAGE_WORKSPACE_ID,
+                    resolution_instant_us=NOT_YET_US,
+                    view=view,
+                )
+            ]
+            for view in (None, GOVERNED_RECORD_VIEW_CANDIDATES, GOVERNED_RECORD_VIEW_HISTORY)
+        ]
+
+    seeded = every_view(owned)
+    holder = upgraded(owned)
+    assert every_view(holder) == seeded  # the upgrade moved no seeded record
+    yield holder
+    holder.connection.close()
 
 
 #: Every record whose *current canonical* version matches `QUERY` once the fixture is
@@ -1159,13 +1200,18 @@ def request_for(operation: str, payload: Any, **overrides: Any) -> RequestEnvelo
     )
 
 
-def production_path(service: object) -> ApplicationDispatcher:
-    """The production dispatcher, wired as `service.main.serve` wires it."""
+def production_path(
+    service: object, *, principal: str = LOCAL_PRINCIPAL
+) -> ApplicationDispatcher:
+    """The production dispatcher, wired as `service.main.serve` wires it.
+
+    `principal` is the one this instance acts as; only the label-view tests name another.
+    """
     registry = build_application_registry()
     return ApplicationDispatcher(
         registry=registry,
         session=local_owner_session(
-            principal_id=LOCAL_PRINCIPAL,
+            principal_id=principal,
             installation_id=INSTALLATION_ID,
             workspace_id=STORAGE_WORKSPACE_ID,
             operations=PRODUCTION_OPERATIONS,
@@ -1177,7 +1223,7 @@ def production_path(service: object) -> ApplicationDispatcher:
         transport=LOCAL_TRANSPORT_ADAPTER,
         probe=Dispatcher.for_service_operations(
             Grant(
-                principal=LOCAL_PRINCIPAL,
+                principal=principal,
                 workspaces=frozenset({STORAGE_WORKSPACE_ID}),
                 operations=frozenset(SERVICE_OPERATIONS),
             ),
@@ -1269,32 +1315,25 @@ def test_lc_b1_both_operations_answer_authoritatively_with_no_fts_projection(
 ) -> None:
     """Amendment 007's fifth item, with the absence of the projection proven, not assumed.
 
-    This workspace is migrated through 0009 and stops there. It has no *active* projection,
-    no session-attached one, and no projection machinery at all: the schema carries neither
-    an FTS table nor the 0011 activation ledger a projection would have to be registered
-    in, and its projection ledger is empty. The two governed searches answer anyway, over
-    that same connection, in the same test.
+    This workspace was seeded through 0009 and then upgraded, so the projection machinery
+    exists but holds nothing: no *active* projection, no session-attached one, no 0011
+    activation, no 0012 search document and an empty projection ledger. The two governed
+    searches answer anyway, over that same connection, in the same test.
 
     Falsifier: give either handler a projection dependency -- a readiness gate, a
-    `session_search_projection` lookup, a fallback that builds one -- and it refuses or
-    raises on a workspace where none of that exists, instead of returning these five
-    records.
+    `session_search_projection` lookup, a fallback that reads one -- and it refuses or
+    raises on a workspace where none is built, instead of returning these five records.
     """
     assert session_search_projection(stocked.connection) is None
-    tables = {
-        str(row[0])
-        for row in stocked.connection.execute(
-            "SELECT name FROM sqlite_master WHERE type IN ('table','view')"
-        ).fetchall()
-    }
-    assert not {name for name in tables if "fts" in name}, tables
-    assert "omnivia_projection_activations" not in tables
-    assert (
-        stocked.connection.execute(
-            "SELECT count(*) FROM omnivia_projection_ledger"
-        ).fetchone()[0]
-        == 0
-    )
+    for table in (
+        "omnivia_projection_activations",
+        "omnivia_evidence_search_documents",
+        "omnivia_projection_ledger",
+    ):
+        assert (
+            stocked.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            == 0
+        ), table
 
     for operation in (KNOWLEDGE_SEARCH_OPERATION, MEMORY_SEARCH_OPERATION):
         result = search(stocked, {"query": QUERY}, operation=operation)
@@ -1749,7 +1788,7 @@ def test_v06_5_c1_governed_search_primary_and_page_2_reach_every_real_adapter(
 
 
 def test_lc_b9_an_empty_canonical_workspace_is_a_successful_empty_page(
-    owned: m2.Owned,
+    unstocked: m2.Owned,
 ) -> None:
     """No governed rows at all: `records=()`, `PageMetadata()`, and a success envelope.
 
@@ -1758,7 +1797,7 @@ def test_lc_b9_an_empty_canonical_workspace_is_a_successful_empty_page(
     """
     for operation in (KNOWLEDGE_SEARCH_OPERATION, MEMORY_SEARCH_OPERATION):
         response = answered(
-            production_path(owned).dispatch(request_for(operation, {"query": QUERY}))
+            production_path(unstocked).dispatch(request_for(operation, {"query": QUERY}))
         )
         result = (
             KnowledgeSearchResult.from_wire(response.result)

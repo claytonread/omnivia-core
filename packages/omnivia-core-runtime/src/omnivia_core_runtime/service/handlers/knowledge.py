@@ -23,7 +23,8 @@ The order below is the security property, and it is the governed twin of the one
 2. require the authoritative connection;
 3. fix **one** resolution instant, in microseconds, from one clock read;
 4. resolve and hydrate the governed view at that instant -- which is where the workspace,
-   view, governance and temporal filters run, in `storage/governed.py`, under one snapshot;
+   view, evidence-label, governance and temporal filters run, in `storage/memory.py`'s
+   authorized read, under one snapshot;
 5. apply the request's own selectors: `record_type`, and `domain_scope` for the operation
    that has one;
 6. **freeze the governed frontier**, naming every filter that ran;
@@ -100,11 +101,12 @@ from omnivia_core_runtime.service.pagination import (
     PROCESS_CONTINUATION_TOKENS,
     token_digest,
 )
-from omnivia_core_runtime.storage.governed import read_governed_record_values
+from omnivia_core_runtime.storage.memory import read_authorized_memory_snapshot
 from omnivia_core_runtime.storage.retrieval import (
     GOVERNED_FRONTIER_FILTERS,
     GovernedCandidate,
     GovernedFrontier,
+    local_owner_label_grant,
     rank_governed,
 )
 
@@ -247,12 +249,22 @@ def _search(
     # transaction. They are the resolver's rather than this handler's on purpose: they are
     # decided by the same instant that selects the versions, and re-applying any of them
     # here would be a second opinion about a snapshot this module cannot re-read.
-    values = read_governed_record_values(
+    #
+    # Evidence labels are folded in the same read, under the session principal's grant --
+    # the view memory.get, memory.list and Chat's context references already answer from.
+    # `configured_principal` stays at the constant in `storage/retrieval.py`: passing
+    # `context.principal` for both sides would compare it with itself and admit everyone.
+    values = read_authorized_memory_snapshot(
         connection,
         workspace_id=context.workspace_id,
         resolution_instant_us=resolved_at_us,
         view=request_input.view,
-    )
+        label_grant=local_owner_label_grant(
+            principal_id=context.principal,
+            workspace_id=context.workspace_id,
+            granted_workspace=context.workspace_id,
+        ),
+    ).values
 
     # The freeze, and the request's own two selectors immediately before it. Everything
     # below this statement sees a frozen value and nothing else.

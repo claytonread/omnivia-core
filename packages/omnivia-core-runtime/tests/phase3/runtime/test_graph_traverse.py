@@ -1700,7 +1700,19 @@ def test_neither_scope_grant_reaches_the_others_operation(graph: m2.Owned) -> No
 
     full = production_path(graph)
     answered(full.dispatch(request_for(start("rec-a"))))
-    answered(full.dispatch(request_for({"query": "omnivia"}, operation=MEMORY_SEARCH_OPERATION)))
+    # `memory.search` reads the evidence-label view, which needs the application tables
+    # 0014 adds; this workspace stops at 0009, so its control runs on it upgraded.
+    graph.connection.close()
+    m2.bootstrap_and_migrate(graph.path)
+    upgraded = m2.take_ownership(graph.path)
+    try:
+        answered(
+            production_path(upgraded).dispatch(
+                request_for({"query": "omnivia"}, operation=MEMORY_SEARCH_OPERATION)
+            )
+        )
+    finally:
+        upgraded.connection.close()
 
 
 def message_from_authorization(name: str) -> str:
