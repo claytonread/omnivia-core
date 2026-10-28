@@ -1019,6 +1019,30 @@ def _context_references(contexts: Sequence[Any]) -> tuple[Mapping[str, Any], ...
     return tuple(_plain_json(item) for item in contexts)
 
 
+def _resolve_context_references(
+    writer: ChatWriter,
+    *,
+    principal_id: str,
+    now: int,
+    references: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, str], ...]:
+    """`resolve_context_references`, refused as the chat conflict with nothing chained."""
+    resolved: tuple[dict[str, str], ...] | None = None
+    try:
+        resolved = resolve_context_references(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            principal_id=principal_id,
+            resolution_instant_us=now,
+            references=references,
+        )
+    except ContextReferenceRefused:
+        pass
+    if resolved is None:
+        raise ChatAggregateConflict(_MESSAGE_CONTEXT_REFERENCE)
+    return resolved
+
+
 def _context_reference_parts(writer: ChatWriter, request: _SubmitMessage, now: int) -> tuple[_Part, ...]:
     """The Core-authored `context.reference` part, resolved under the author's labels.
 
@@ -1027,16 +1051,12 @@ def _context_reference_parts(writer: ChatWriter, request: _SubmitMessage, now: i
     """
     if not request.context_references:
         return ()
-    try:
-        resolved = resolve_context_references(
-            writer.connection,
-            workspace_id=writer.workspace_id,
-            principal_id=request.actor_id,
-            resolution_instant_us=now,
-            references=request.context_references,
-        )
-    except ContextReferenceRefused:
-        raise ChatAggregateConflict(_MESSAGE_CONTEXT_REFERENCE) from None
+    resolved = _resolve_context_references(
+        writer,
+        principal_id=request.actor_id,
+        now=now,
+        references=request.context_references,
+    )
     payload = {
         "references": [{"id": f"ref-{index + 1}", **item} for index, item in enumerate(resolved)]
     }
@@ -2990,16 +3010,9 @@ def _regenerate_response(request: _RegenerateResponse) -> ChatCommand:
             for item in part.payload["references"]
         )
         if named:
-            try:
-                resolve_context_references(
-                    writer.connection,
-                    workspace_id=writer.workspace_id,
-                    principal_id=request.actor_id,
-                    resolution_instant_us=now,
-                    references=named,
-                )
-            except ContextReferenceRefused:
-                raise ChatAggregateConflict(_MESSAGE_CONTEXT_REFERENCE) from None
+            _resolve_context_references(
+                writer, principal_id=request.actor_id, now=now, references=named
+            )
         if (
             read_branch(
                 writer.connection,
@@ -3356,16 +3369,12 @@ def _enqueue_message(
         # Resolved at the enqueue instant so a dead reference fails fast; only the pin
         # is stored, and the drain resolves it again at its own instant.
         if request.context_references:
-            try:
-                resolve_context_references(
-                    writer.connection,
-                    workspace_id=writer.workspace_id,
-                    principal_id=request.actor_id,
-                    resolution_instant_us=now,
-                    references=request.context_references,
-                )
-            except ContextReferenceRefused:
-                raise ChatAggregateConflict(_MESSAGE_CONTEXT_REFERENCE) from None
+            _resolve_context_references(
+                writer,
+                principal_id=request.actor_id,
+                now=now,
+                references=request.context_references,
+            )
 
         queued_submission_id = f"{request.command_id}.sub"
         queue_sequence = _next_queue_sequence(
