@@ -447,6 +447,7 @@ def governed_version(
     supersession_recorded_at_us: int | None = None,
     endpoint: tuple[str, str, str, str, str] | None = None,
     connection: sqlite3.Connection | None = None,
+    labelled: bool = True,
 ) -> None:
     """One sealed version of one record, written exactly as the accepted writer writes it.
 
@@ -470,6 +471,8 @@ def governed_version(
     snapshot falsifier does, and it passes a second connection to the same file under the
     same lease: authority lives in rows, not in a handle, so the fenced writer validates it
     the same way it validates the first.
+
+    `labelled=False` links the unlabelled evidence chain, exactly as `seal`'s does.
     """
     target = holder.connection if connection is None else connection
     assembly_id = f"asm-{version_id}"
@@ -534,7 +537,8 @@ def governed_version(
                     predecessor_version_id=predecessor,
                 ),
             )
-            m3.insert(target, m3.LINKS, m3.link_row(event_id, assembly_id))
+            link = m3.link_row(event_id, assembly_id)
+            m3.insert(target, m3.LINKS, link if labelled else {**link, **UNLABELLED_LINK})
         if endpoint is not None:
             relation_type, source_id, source_version, target_id, target_version = endpoint
             m3.insert(
@@ -593,6 +597,7 @@ def chain(
     scope: str = "product.core",
     endpoint: tuple[str, str, str, str, str] | None = None,
     last_supersession_us: int | None = None,
+    labelled: bool = True,
 ) -> None:
     """One record corrected `length - 1` times: `ver-{record_id}-1` .. `-{length}`.
 
@@ -625,6 +630,7 @@ def chain(
         scope=scope,
         candidate=True,
         endpoint=endpoint,
+        labelled=labelled,
     )
     for step in range(1, length + 1):
         governed_version(
@@ -643,6 +649,7 @@ def chain(
             supersession_recorded_at_us=(
                 last_supersession_us if step == length else None
             ),
+            labelled=labelled,
         )
 
 
@@ -2304,8 +2311,9 @@ def test_a_supersession_committed_mid_read_is_wholly_absent_from_that_snapshot(
 # --- 11. the evidence-label view ----------------------------------------------
 
 #: The newest fact a principal without labels may see in `labelled_graph`: `rel-hidden-c`,
-#: an unlabelled relation whose own endpoint is the hidden record.
-OPEN_NEWEST_US = BASE_US + 13
+#: an unlabelled relation whose own endpoint is the hidden record. After `rec-open-h`'s
+#: chain, before `rec-hidden-late`.
+OPEN_NEWEST_US = HISTORY_US + 10
 
 #: Ids `labelled_graph` keeps from a principal that holds no labels: the labelled records,
 #: the relations into or out of one, and the records reachable only through them.
@@ -2333,6 +2341,8 @@ def labelled_graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
     * `rec-open-a -> rec-open-d` over the *labelled* relation `rel-hidden-ad`, so two
       unlabelled records are joined only by a restricted edge.
     * `rec-hidden-late`, alone and newest, so a watermark that saw it would move.
+    * `rec-open-h`, unlabelled and corrected once, so the `candidates` and `history` views
+      both hold something a principal without labels could read if no gate stopped it.
     """
     seed_unlabelled_evidence(m3_owned)
     with fenced_transaction(
@@ -2341,7 +2351,7 @@ def labelled_graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
         workspace_id=WORKSPACE_ID,
         fencing_generation=m3_owned.generation,
     ):
-        for number in range(9, 21):
+        for number in range(9, 22):
             m3.insert(
                 m3_owned.connection,
                 "omnivia_application_audit_events",
@@ -2359,7 +2369,7 @@ def labelled_graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
             ("rel-open-ab", 10, False, ("rec-open-a", "rec-open-b")),
             ("rel-open-be", 11, False, ("rec-open-b", "rec-open-e")),
             ("rel-open-a-hidden", 12, False, ("rec-open-a", "rec-hidden")),
-            ("rel-hidden-c", 13, False, ("rec-hidden", "rec-open-c")),
+            ("rel-hidden-c", OPEN_NEWEST_US - BASE_US, False, ("rec-hidden", "rec-open-c")),
             ("rel-hidden-ad", 9, True, ("rec-open-a", "rec-open-d")),
         ),
         start=9,
@@ -2374,6 +2384,14 @@ def labelled_graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
             labelled=labelled,
         )
     seal(m3_owned, record_id="rec-hidden-late", audit_ref="audit-20", recorded_at_us=LATE_US)
+    chain(
+        m3_owned,
+        record_id="rec-open-h",
+        audit_ref="audit-21",
+        length=2,
+        first_us=HISTORY_US + 1,
+        labelled=False,
+    )
     holder = upgraded(m3_owned)
     yield holder
     holder.connection.close()
@@ -2503,28 +2521,33 @@ def test_an_unlabelled_answer_is_the_same_for_everyone(labelled_graph: m2.Owned)
 
 @pytest.mark.parametrize("view", ["candidates", "history"])
 def test_only_the_local_owner_may_name_the_candidates_or_history_view(
-    graph: m2.Owned, view: str
+    labelled_graph: m2.Owned, view: str
 ) -> None:
     """A non-owner is refused exactly as `memory.list` refuses it, before the read.
 
-    The seed is a version that view really holds, and the owner is answered from it, so the
-    refusal is the view gate's and not the request's. Falsifier: validate the page against
-    the constant owner grant instead of the session principal's, and the non-owner reads the
-    view.
+    The seed is an *unlabelled* version that view really holds, and the owner is answered
+    from it, so the refusal is the view gate's and neither the request's nor the label
+    view's. Falsifier: drop the gate and validate the page against the constant owner grant,
+    and the non-owner reads the view.
     """
     payload = (
-        page(("rec-h", 1)) if view == "history"
-        else {"start": [{"record_id": "rec-a", "version": "ver-rec-a-cand"}], "view": view}
+        page(("rec-open-h", 1)) if view == "history"
+        else {"start": [step_reference("rec-open-h", 0)], "view": view}
     )
-    answered(production_path(graph).dispatch(request_for(payload)))
+    owner, _ = traversed(labelled_graph, payload, principal=LOCAL_PRINCIPAL)
+    assert nodes_of(owner)[0] == ("rec-open-h", 0)
 
     listed = refused(
-        s2._dispatcher(graph, principal=NOT_THE_OWNER, allocator_tag="graph-view").dispatch(
+        s2._dispatcher(
+            labelled_graph, principal=NOT_THE_OWNER, allocator_tag="graph-view"
+        ).dispatch(
             s2._request("memory.list", {"view": view}, request_id="req-graph-view-list")
         )
     )
     searched = refused(
-        production_path(graph, principal=NOT_THE_OWNER).dispatch(request_for(payload))
+        production_path(labelled_graph, principal=NOT_THE_OWNER).dispatch(
+            request_for(payload)
+        )
     )
     assert listed.error.code == ERROR_CODE_AUTHORIZATION_DENIED
     assert (searched.error.code, searched.error.message) == (
@@ -2539,7 +2562,8 @@ def test_a_non_owner_watermark_never_moves_with_a_record_it_cannot_see(
     """The owner's watermark is `rec-hidden-late`'s instant; nobody else's may be.
 
     A principal without labels is stated the newest fact it admits -- `rel-hidden-c`'s version
-    and endpoint row -- so sealing a record it cannot see tells it nothing. Falsifier: take
+    and endpoint row, admitted although one endpoint is not -- so sealing a record it cannot
+    see tells it nothing. Falsifier: take
     the workspace-wide watermark for every principal and the non-owner's reads `LATE_US`.
     """
     payload = start("rec-open-a")
