@@ -285,8 +285,14 @@ def queued_submission_references(
 
     Raises :class:`~omnivia_core_runtime.storage.connection.StorageError` for any entry
     that is neither a tagged attachment reference nor exactly a tagged, pinned context
-    reference: an unknown kind or a malformed entry fails closed.
+    reference: an unknown kind or a malformed entry fails closed. So does a row whose
+    context references break Enqueue's own write rule -- a repeated `referenceId`, or more
+    than :data:`~omnivia_core_runtime.service.chat_part_registry.CONTEXT_REFERENCE_MAX`.
     """
+    # Imported here, not at module top: chat_part_registry -> chat_attachment_authority ->
+    # this module is a cycle.
+    from omnivia_core_runtime.service.chat_part_registry import CONTEXT_REFERENCE_MAX
+
     attachments: list[Mapping[str, Any]] = []
     contexts: list[Mapping[str, Any]] = []
     for entry in references:
@@ -298,4 +304,8 @@ def queued_submission_references(
             contexts.append({key: value for key, value in entry.items() if key != "kind"})
         else:
             attachments.extend(draft_attachment_references((entry,)))
+    if len(contexts) > CONTEXT_REFERENCE_MAX or len(
+        {item["referenceId"] for item in contexts}
+    ) != len(contexts):
+        raise StorageError("a stored queued row's context references are not distinct and bounded")
     return tuple(attachments), tuple(contexts)

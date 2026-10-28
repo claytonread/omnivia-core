@@ -347,8 +347,29 @@ def test_a_stored_entry_of_an_unknown_kind_fails_closed(chat_db: Any) -> None:
     assert queued_submission_references([good]) == ((), ({"referenceId": "mem-a", "sourceRevision": "1"},))
 
     # A row this build did not write: the principal's own, holding an entry of an unknown kind.
+    _assert_stored_row_fails_closed(chat_db, (good | {"kind": "memory"},))
+
+
+@pytest.mark.parametrize("stored", ["duplicate", "nine"])
+def test_a_stored_row_breaking_enqueues_context_rules_fails_closed(chat_db: Any, stored: str) -> None:
+    """Each entry well formed; together they break Enqueue's distinct, at-most-eight rule.
+
+    Falsifier: drop the decoder's distinct-and-bounded check and the snapshot projects the row.
+    """
+    good = {"kind": "context", "referenceId": "mem-a", "sourceRevision": "1"}
+    entries = {
+        "duplicate": (good, good),
+        "nine": tuple(good | {"referenceId": f"mem-{index}"} for index in range(9)),
+    }[stored]
+    with pytest.raises(StorageError):
+        queued_submission_references(entries)
+    _assert_stored_row_fails_closed(chat_db, entries)
+
+
+def _assert_stored_row_fails_closed(holder: Any, references: tuple[dict[str, str], ...]) -> None:
+    """Store `references` on the principal's own queued row; the snapshot and a drain refuse."""
     with chat.chat_writer(
-        chat_db.connection, chat_db.identity, workspace_id=sm.WORKSPACE_ID, fencing_generation=chat_db.generation
+        holder.connection, holder.identity, workspace_id=sm.WORKSPACE_ID, fencing_generation=holder.generation
     ) as writer:
         writer.append_queued_submission(
             queued_submission_id=_QUEUED_ID,
@@ -357,7 +378,7 @@ def test_a_stored_entry_of_an_unknown_kind_fails_closed(chat_db: Any) -> None:
             queue_sequence=1,
             branch_id=sm.BRANCH_ID,
             editable_parts=({"type": "text", "visibility": "standard", "payload": {"text": _QUEUED_TEXT}},),
-            references=(good | {"kind": "memory"},),
+            references=references,
             idempotency_key="cmd-d6q-enqueue",
             created_at_us=sm.BASE_US + 1,
             updated_at_us=sm.BASE_US + 1,
@@ -369,13 +390,13 @@ def test_a_stored_entry_of_an_unknown_kind_fails_closed(chat_db: Any) -> None:
             updated_by_actor_id=sm.PRINCIPAL,
             updated_at_us=sm.BASE_US + 1,
         )
-    gb05._give_principal_a_view_state(chat_db)
+    gb05._give_principal_a_view_state(holder)
     with pytest.raises(OperationError) as refusal:
-        gb05._snapshot(chat_db, request_id="req-d6q-unknown-kind")
+        gb05._snapshot(holder, request_id="req-d6q-stored-row")
     assert refusal.value.code == "internal_non_recoverable"
-    before = sm._counts(chat_db)
-    _refused(_drain(chat_db, [{"referenceId": "mem-a", "sourceRevision": "1"}]), "conflict")
-    assert sm._counts(chat_db) == before
+    before = sm._counts(holder)
+    _refused(_drain(holder, [{"referenceId": "mem-a", "sourceRevision": "1"}]), "conflict")
+    assert sm._counts(holder) == before
 
 
 @pytest.mark.parametrize("part_type", [MEMORY_REQUEST, CONTEXT_REFERENCE_PART_TYPE])
