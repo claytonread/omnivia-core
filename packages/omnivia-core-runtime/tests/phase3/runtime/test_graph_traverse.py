@@ -1,7 +1,8 @@
 """V06-3 Lane E: `graph.traverse` over governed relations and supersessions, end to end.
 
 Nothing here is stubbed. A real workspace database migrated through 0009, every row
-written through the accepted fenced writer and 0009's own seal trigger, the real
+written through the accepted fenced writer and 0009's own seal trigger, then upgraded
+through every later migration -- the evidence-label view needs the tables 0014 adds -- the real
 production `ApplicationDispatcher`, the real registered handler, the real
 `read_graph_snapshot`/`traverse` pair, and a conformant `GraphTraversalResult` on the way
 out -- the handler runs the contract's own `validate_graph_traversal_result` before it
@@ -72,10 +73,12 @@ from omnivia_core_runtime.storage.connection import (
     open_database,
 )
 from omnivia_core_runtime.storage.graph import read_graph_snapshot
+from omnivia_core_runtime.storage.retrieval import local_owner_label_grant
 
 from omnivia_core.contracts.v1 import (
     CONTRACT_VERSION,
     ERROR_CODE_AUTHORIZATION_DENIED,
+    ERROR_CODE_INVALID_REQUEST,
     ERROR_CODE_NOT_FOUND,
     ERROR_CODE_SIZE_LIMIT_EXCEEDED,
     GRAPH_BOUNDARY_REASON_DEPTH,
@@ -102,6 +105,16 @@ WORKSPACE_ID = m3.WORKSPACE_ID
 INSTALLATION_ID = "inst-graph-0001"
 CLIENT = ClientIdentity(id="omnivia-core-cli", version="0.1.0")
 FOREIGN_WORKSPACE_ID = "ws-graph-foreign-0001"
+
+#: Any session principal other than the configured local owner, e.g. an MCP client's.
+NOT_THE_OWNER = "mcp-not-the-owner"
+
+#: The configured local owner's grant: every evidence label in this workspace. Every
+#: record `graph` seeds is on M2's labelled `evd-0001`, so a snapshot read directly below
+#: has to hold it to see anything.
+OWNER_GRANT = local_owner_label_grant(
+    principal_id=LOCAL_PRINCIPAL, workspace_id=WORKSPACE_ID, granted_workspace=WORKSPACE_ID
+)
 
 #: The fixture's own instants, kept clear of the M2/M3 chain the base workspace already
 #: holds. `LATE_US` is the second, much later write: it is what an `as_of` before it must
@@ -157,6 +170,14 @@ RELATED_TO = "reconciliation.related_to"
 #: One content document for every seeded record. `statement` is the primary member 0009's
 #: frozen schema catalogue declares for both `knowledge.claim` and `knowledge.relation`.
 CONTENT = json.dumps({"statement": "a governed graph fixture record"})
+
+#: An evidence link onto M2's second chain -- `evd-second`, its normalized record and span --
+#: which carries no permission label, so a record linked only to it is admitted for everyone.
+UNLABELLED_LINK = {
+    "evidence_id": "evd-second",
+    "normalized_record_id": "nrc-second",
+    "normalized_span_id": "nsp-second",
+}
 
 #: A distinctive value that appears nowhere in this build, so its absence from a refusal can
 #: only mean the refusal never carried it. Spelled twice because the two fields it is
@@ -214,6 +235,7 @@ def seal(
     endpoint_recorded_at_us: int | None = None,
     seal_governed: bool = True,
     candidate_layer: bool = True,
+    labelled: bool = True,
 ) -> None:
     """One record's whole accepted lineage: a sealed candidate, then the sealed, accepted,
     canonical governed version promoted from it.
@@ -234,7 +256,14 @@ def seal(
     dropped with it, because an unsealed assembly fires no trigger and therefore needs no
     predecessor to be legal; keeping the candidate would prove the view rule instead of the
     sealing rule, and this file wants the two separated.
+
+    `labelled=False` links M2's second, unlabelled evidence chain (`seed_unlabelled_evidence`)
+    instead of `evd-0001`, which carries M2's `group.engineering` label.
     """
+    def link_row(event_id: str, assembly_id: str) -> dict[str, object]:
+        row = m3.link_row(event_id, assembly_id)
+        return row if labelled else {**row, **UNLABELLED_LINK}
+
     candidate_assembly, candidate_version = f"asm-{record_id}-cand", f"ver-{record_id}-cand"
     governed_assembly, governed_version = f"asm-{record_id}", f"ver-{record_id}"
     endpoint_at = recorded_at_us if endpoint_recorded_at_us is None else endpoint_recorded_at_us
@@ -298,7 +327,7 @@ def seal(
                     correlation_id=audit_ref,
                 ),
             )
-            m3.insert(holder.connection, m3.LINKS, m3.link_row(proposed, candidate_assembly))
+            m3.insert(holder.connection, m3.LINKS, link_row(proposed, candidate_assembly))
             if endpoint is not None:
                 asserted = f"ev-{candidate_assembly}-asserted"
                 m3.insert(
@@ -314,7 +343,7 @@ def seal(
                         correlation_id=audit_ref,
                     ),
                 )
-                m3.insert(holder.connection, m3.LINKS, m3.link_row(asserted, candidate_assembly))
+                m3.insert(holder.connection, m3.LINKS, link_row(asserted, candidate_assembly))
                 write_endpoint(candidate_assembly, asserted)
             m3.insert(
                 holder.connection,
@@ -366,7 +395,7 @@ def seal(
                 predecessor_version_id=candidate_version,
             ),
         )
-        m3.insert(holder.connection, m3.LINKS, m3.link_row(accepted, governed_assembly))
+        m3.insert(holder.connection, m3.LINKS, link_row(accepted, governed_assembly))
         if endpoint is not None:
             asserted = f"ev-{governed_assembly}-asserted"
             m3.insert(
@@ -385,7 +414,7 @@ def seal(
                     actor_role="reviewer",
                 ),
             )
-            m3.insert(holder.connection, m3.LINKS, m3.link_row(asserted, governed_assembly))
+            m3.insert(holder.connection, m3.LINKS, link_row(asserted, governed_assembly))
             write_endpoint(governed_assembly, asserted)
         if seal_governed:
             seal_row = m3.seal_row(
@@ -768,7 +797,34 @@ def graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
         endpoint_recorded_at_us=LATE_ENDPOINT_US,
     )
     seed_supersessions(m3_owned)
-    yield m3_owned
+    holder = upgraded(m3_owned)
+    yield holder
+    holder.connection.close()
+
+
+def upgraded(holder: m2.Owned) -> m2.Owned:
+    """`holder`'s workspace migrated through every migration, and owned again.
+
+    The traversal reads through the evidence-label view, which needs the application tables
+    0014 adds; the rows here are seeded through 0009's own builders first and the workspace
+    upgraded after -- the path a real workspace takes.
+    """
+    holder.connection.close()
+    m2.bootstrap_and_migrate(holder.path)
+    return m2.take_ownership(holder.path)
+
+
+def seed_unlabelled_evidence(holder: m2.Owned) -> None:
+    """M2's second evidence artifact, with its normalized record and span, and no label."""
+    m2.write(holder, m2.EVIDENCE, **m2.UNIQUE_IDS[m2.EVIDENCE])
+    m2.write(holder, m2.RECORDS, **m2.UNIQUE_IDS[m2.RECORDS], evidence_id="evd-second")
+    m2.write(
+        holder,
+        m2.SPANS,
+        **m2.UNIQUE_IDS[m2.SPANS],
+        normalized_record_id="nrc-second",
+        evidence_id="evd-second",
+    )
 
 
 #: M3's own workspace fixture -- a Phase 0 baseline migrated through 0009, owned under a
@@ -814,7 +870,10 @@ def request_for(payload: Any, *, operation: str = GRAPH_TRAVERSE_OPERATION) -> R
 
 
 def production_path(
-    service: object, *, scopes: frozenset[str] | None = None
+    service: object,
+    *,
+    scopes: frozenset[str] | None = None,
+    principal: str = LOCAL_PRINCIPAL,
 ) -> ApplicationDispatcher:
     """The production dispatcher, wired as `service.main.serve` wires it.
 
@@ -822,10 +881,12 @@ def production_path(
     the purposes and the capability grant stay exactly as the production wiring derives
     them from `PRODUCTION_OPERATIONS`. That is what lets the negative below be a statement
     about scope authority rather than about the allowlist one check earlier.
+
+    `principal` is the one this instance acts as; only the label-view tests name another.
     """
     registry = build_application_registry()
     session = local_owner_session(
-        principal_id=LOCAL_PRINCIPAL,
+        principal_id=principal,
         installation_id=INSTALLATION_ID,
         workspace_id=WORKSPACE_ID,
         operations=PRODUCTION_OPERATIONS,
@@ -840,7 +901,7 @@ def production_path(
         transport=LOCAL_TRANSPORT_ADAPTER,
         probe=Dispatcher.for_service_operations(
             Grant(
-                principal=LOCAL_PRINCIPAL,
+                principal=principal,
                 workspaces=frozenset({WORKSPACE_ID}),
                 operations=frozenset(SERVICE_OPERATIONS),
             ),
@@ -1460,7 +1521,7 @@ def test_a_candidate_layer_relation_is_not_an_edge_in_the_current_canonical_view
 
     Those rows are in `omnivia_authoritative_governed_versions` -- they are sealed -- and the
     endpoint query joins them. They are dropped by the view rule alone: their relation record
-    is not one `read_governed_record_values` returns under `current_canonical`. So every
+    is not one the authorized read returns under `current_canonical`. So every
     returned edge names a governed version, and the edge count is half what the endpoint
     table holds for these relations.
 
@@ -1543,6 +1604,7 @@ def test_a_foreign_workspaces_rows_cannot_be_written_and_are_not_read(
         graph.connection,
         workspace_id=FOREIGN_WORKSPACE_ID,
         resolution_instant_us=LATE_ENDPOINT_US + 1_000,
+        label_grant=OWNER_GRANT,
     )
     assert foreign.records == {}
     assert foreign.relations == ()
@@ -1700,19 +1762,9 @@ def test_neither_scope_grant_reaches_the_others_operation(graph: m2.Owned) -> No
 
     full = production_path(graph)
     answered(full.dispatch(request_for(start("rec-a"))))
-    # `memory.search` reads the evidence-label view, which needs the application tables
-    # 0014 adds; this workspace stops at 0009, so its control runs on it upgraded.
-    graph.connection.close()
-    m2.bootstrap_and_migrate(graph.path)
-    upgraded = m2.take_ownership(graph.path)
-    try:
-        answered(
-            production_path(upgraded).dispatch(
-                request_for({"query": "omnivia"}, operation=MEMORY_SEARCH_OPERATION)
-            )
-        )
-    finally:
-        upgraded.connection.close()
+    answered(
+        full.dispatch(request_for({"query": "omnivia"}, operation=MEMORY_SEARCH_OPERATION))
+    )
 
 
 def message_from_authorization(name: str) -> str:
@@ -2167,7 +2219,7 @@ def test_a_supersession_committed_mid_read_is_wholly_absent_from_that_snapshot(
     edge is there and the watermark has moved to the new fact. Without it, a build that simply
     never materialized supersessions would pass the first half.
     """
-    real_frontier = graph_storage.read_governed_record_values
+    real_frontier = graph_storage.read_authorized_memory_snapshot
     graph.connection.close()
     reader = open_database(graph.path, OpenMode.EPHEMERAL)
     install_authorizer(reader, allow_mutations=False, allow_ddl=False)
@@ -2203,7 +2255,7 @@ def test_a_supersession_committed_mid_read_is_wholly_absent_from_that_snapshot(
         return values
 
     monkeypatch.setattr(
-        graph_storage, "read_governed_record_values", pause_after_the_frontier
+        graph_storage, "read_authorized_memory_snapshot", pause_after_the_frontier
     )
     try:
         during = read_graph_snapshot(
@@ -2211,9 +2263,10 @@ def test_a_supersession_committed_mid_read_is_wholly_absent_from_that_snapshot(
             workspace_id=WORKSPACE_ID,
             resolution_instant_us=CUTOFF_US,
             view="history",
+            label_grant=OWNER_GRANT,
         )
     finally:
-        monkeypatch.setattr(graph_storage, "read_governed_record_values", real_frontier)
+        monkeypatch.setattr(graph_storage, "read_authorized_memory_snapshot", real_frontier)
 
     # The reader really was mid-transaction when the write landed, and the write really did
     # commit -- neither half of the falsifier is vacuous.
@@ -2235,6 +2288,7 @@ def test_a_supersession_committed_mid_read_is_wholly_absent_from_that_snapshot(
         workspace_id=WORKSPACE_ID,
         resolution_instant_us=CUTOFF_US,
         view="history",
+        label_grant=OWNER_GRANT,
     )
     assert step_key("rec-w", 1) in after.records
     assert [
@@ -2245,3 +2299,298 @@ def test_a_supersession_committed_mid_read_is_wholly_absent_from_that_snapshot(
     assert after.watermark_us == MIDREAD_LAST_US
     reader.close()
     writer.close()
+
+
+# --- 11. the evidence-label view ----------------------------------------------
+
+#: The newest fact a principal without labels may see in `labelled_graph`: `rel-hidden-c`,
+#: an unlabelled relation whose own endpoint is the hidden record.
+OPEN_NEWEST_US = BASE_US + 13
+
+#: Ids `labelled_graph` keeps from a principal that holds no labels: the labelled records,
+#: the relations into or out of one, and the records reachable only through them.
+HIDDEN_IDS = (
+    "rec-hidden",
+    "rec-hidden-late",
+    "rel-open-a-hidden",
+    "rel-hidden-c",
+    "rel-hidden-ad",
+    "rec-open-c",
+    "rec-open-d",
+)
+
+
+@pytest.fixture
+def labelled_graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
+    """A graph whose middle is on labelled evidence, and whose edges are not.
+
+    `rec-open-*` and `rel-open-*` are on M2's unlabelled `evd-second`; `rec-hidden`,
+    `rec-hidden-late` and `rel-hidden-ad` are on its `group.engineering`-labelled `evd-0001`:
+
+    * `rec-open-a -> rec-open-b -> rec-open-e`, every part unlabelled: the control.
+    * `rec-open-a -> rec-hidden -> rec-open-c` over two *unlabelled* relations, so
+      `rec-open-c` is reachable only through a restricted intermediate record.
+    * `rec-open-a -> rec-open-d` over the *labelled* relation `rel-hidden-ad`, so two
+      unlabelled records are joined only by a restricted edge.
+    * `rec-hidden-late`, alone and newest, so a watermark that saw it would move.
+    """
+    seed_unlabelled_evidence(m3_owned)
+    with fenced_transaction(
+        m3_owned.connection,
+        m3_owned.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=m3_owned.generation,
+    ):
+        for number in range(9, 21):
+            m3.insert(
+                m3_owned.connection,
+                "omnivia_application_audit_events",
+                m3.audit_row(f"audit-{number}"),
+            )
+    relation = "knowledge.relation"
+    for audit, (record_id, offset, labelled, endpoint) in enumerate(
+        (
+            ("rec-open-a", 1, False, None),
+            ("rec-open-b", 2, False, None),
+            ("rec-open-c", 3, False, None),
+            ("rec-open-d", 4, False, None),
+            ("rec-open-e", 5, False, None),
+            ("rec-hidden", 6, True, None),
+            ("rel-open-ab", 10, False, ("rec-open-a", "rec-open-b")),
+            ("rel-open-be", 11, False, ("rec-open-b", "rec-open-e")),
+            ("rel-open-a-hidden", 12, False, ("rec-open-a", "rec-hidden")),
+            ("rel-hidden-c", 13, False, ("rec-hidden", "rec-open-c")),
+            ("rel-hidden-ad", 9, True, ("rec-open-a", "rec-open-d")),
+        ),
+        start=9,
+    ):
+        seal(
+            m3_owned,
+            record_id=record_id,
+            audit_ref=f"audit-{audit}",
+            record_type="knowledge.claim" if endpoint is None else relation,
+            recorded_at_us=BASE_US + offset,
+            endpoint=None if endpoint is None else (SUPPORTS, *endpoint),
+            labelled=labelled,
+        )
+    seal(m3_owned, record_id="rec-hidden-late", audit_ref="audit-20", recorded_at_us=LATE_US)
+    holder = upgraded(m3_owned)
+    yield holder
+    holder.connection.close()
+
+
+def traversed(
+    holder: m2.Owned, payload: Any, *, principal: str
+) -> tuple[GraphTraversalResult, str]:
+    """One answered traversal as `principal`, decoded and as its whole wire text."""
+    response = answered(
+        production_path(holder, principal=principal).dispatch(request_for(payload))
+    )
+    return GraphTraversalResult.from_wire(response.result), wire_text(response)
+
+
+def test_a_restricted_record_is_no_step_on_any_path(labelled_graph: m2.Owned) -> None:
+    """The owner walks through `rec-hidden`; a principal without labels cannot.
+
+    Outbound from `rec-open-a` the owner reaches `rec-open-c` through `rec-hidden` and
+    `rec-open-d` over the labelled `rel-hidden-ad`. The other principal gets the unlabelled
+    control branch and nothing else: no node, no edge, no edge record and no identifier of
+    anything restricted or reachable only through it, anywhere on the wire. Under `both`
+    from `rec-open-c` the same holds in the inbound direction.
+
+    Falsifier: read the snapshot without the label grant and the non-owner's walk passes
+    through `rec-hidden` exactly as the owner's does.
+    """
+    payload = start("rec-open-a", depth_limit=3)
+    owner, _ = traversed(labelled_graph, payload, principal=LOCAL_PRINCIPAL)
+    other, other_text = traversed(labelled_graph, payload, principal=NOT_THE_OWNER)
+
+    assert nodes_of(owner) == (
+        ("rec-open-a", 0),
+        ("rec-hidden", 1),
+        ("rec-open-b", 1),
+        ("rec-open-d", 1),
+        ("rec-open-c", 2),
+        ("rec-open-e", 2),
+    )
+    assert {edge[3] for edge in edges_of(owner)} == {
+        "rel-open-ab", "rel-open-be", "rel-open-a-hidden", "rel-hidden-c", "rel-hidden-ad",
+    }
+    assert nodes_of(other) == (("rec-open-a", 0), ("rec-open-b", 1), ("rec-open-e", 2))
+    assert edges_of(other) == (
+        ("rec-open-a", SUPPORTS, "rec-open-b", "rel-open-ab", None),
+        ("rec-open-b", SUPPORTS, "rec-open-e", "rel-open-be", None),
+    )
+    for hidden in HIDDEN_IDS:
+        assert hidden not in other_text
+
+    inbound = start("rec-open-c", direction=GRAPH_DIRECTION_BOTH, depth_limit=3)
+    owner_inbound, _ = traversed(labelled_graph, inbound, principal=LOCAL_PRINCIPAL)
+    other_inbound, other_inbound_text = traversed(
+        labelled_graph, inbound, principal=NOT_THE_OWNER
+    )
+    assert ("rec-hidden", 1) in nodes_of(owner_inbound)
+    assert nodes_of(other_inbound) == (("rec-open-c", 0),)
+    assert edges_of(other_inbound) == ()
+    for hidden in set(HIDDEN_IDS) - {"rec-open-c"}:
+        assert hidden not in other_inbound_text
+
+
+def test_a_restricted_record_is_never_a_depth_boundary(labelled_graph: m2.Owned) -> None:
+    """At `depth_limit` 1 the owner's walk stops at `rec-hidden` with a boundary edge.
+
+    `rel-hidden-c` is a depth boundary anchored at `rec-hidden` for the owner. For the other
+    principal neither end of it nor `rel-open-a-hidden` is in the answer's universe, so no
+    boundary is claimed for either -- a boundary would say "raise the depth and you will see
+    it" about a record no depth reveals to this principal.
+    """
+    payload = start("rec-open-a", depth_limit=1)
+    owner, _ = traversed(labelled_graph, payload, principal=LOCAL_PRINCIPAL)
+    other, other_text = traversed(labelled_graph, payload, principal=NOT_THE_OWNER)
+
+    assert ("rec-hidden", SUPPORTS, None, "rel-hidden-c", GRAPH_BOUNDARY_REASON_DEPTH) in (
+        edges_of(owner)
+    )
+    assert edges_of(other) == (
+        ("rec-open-a", SUPPORTS, "rec-open-b", "rel-open-ab", None),
+        ("rec-open-b", SUPPORTS, None, "rel-open-be", GRAPH_BOUNDARY_REASON_DEPTH),
+    )
+    for hidden in HIDDEN_IDS:
+        assert hidden not in other_text
+
+
+@pytest.mark.parametrize("seed", ["rec-hidden", "rel-hidden-ad"])
+def test_a_restricted_seed_is_refused_as_a_seed_that_does_not_exist(
+    labelled_graph: m2.Owned, seed: str
+) -> None:
+    """The owner starts from a labelled record; anyone else is refused, indistinguishably.
+
+    The refusal is the unknown-start one, code and message, so it is no oracle for whether a
+    restricted record exists. Falsifier: without the grant the non-owner is answered.
+    """
+    owner, _ = traversed(labelled_graph, start(seed), principal=LOCAL_PRINCIPAL)
+    assert nodes_of(owner)[0] == (seed, 0)
+
+    other = production_path(labelled_graph, principal=NOT_THE_OWNER)
+    restricted = refused(other.dispatch(request_for(start(seed))))
+    missing = refused(other.dispatch(request_for(start("rec-nowhere"))))
+    assert (restricted.error.code, restricted.error.message) == (
+        ERROR_CODE_NOT_FOUND,
+        message("_MESSAGE_UNKNOWN_START"),
+    )
+    assert (restricted.error.code, restricted.error.message) == (
+        missing.error.code,
+        missing.error.message,
+    )
+    assert seed not in wire_text(restricted)
+
+
+def test_an_unlabelled_answer_is_the_same_for_everyone(labelled_graph: m2.Owned) -> None:
+    """`rec-open-b -> rec-open-e` touches nothing labelled, so both principals get it whole.
+
+    Node records, edge records, references and order are identical; only the label view
+    differs between the two principals, and nothing here is in it.
+    """
+    payload = start("rec-open-b", depth_limit=3)
+    owner, _ = traversed(labelled_graph, payload, principal=LOCAL_PRINCIPAL)
+    other, _ = traversed(labelled_graph, payload, principal=NOT_THE_OWNER)
+
+    assert nodes_of(owner) == (("rec-open-b", 0), ("rec-open-e", 1))
+    assert [node.to_wire() for node in other.nodes] == [node.to_wire() for node in owner.nodes]
+    assert [edge.to_wire() for edge in other.edges] == [edge.to_wire() for edge in owner.edges]
+    assert len(other.edges) == 1
+
+
+@pytest.mark.parametrize("view", ["candidates", "history"])
+def test_only_the_local_owner_may_name_the_candidates_or_history_view(
+    graph: m2.Owned, view: str
+) -> None:
+    """A non-owner is refused exactly as `memory.list` refuses it, before the read.
+
+    The seed is a version that view really holds, and the owner is answered from it, so the
+    refusal is the view gate's and not the request's. Falsifier: validate the page against
+    the constant owner grant instead of the session principal's, and the non-owner reads the
+    view.
+    """
+    payload = (
+        page(("rec-h", 1)) if view == "history"
+        else {"start": [{"record_id": "rec-a", "version": "ver-rec-a-cand"}], "view": view}
+    )
+    answered(production_path(graph).dispatch(request_for(payload)))
+
+    listed = refused(
+        s2._dispatcher(graph, principal=NOT_THE_OWNER, allocator_tag="graph-view").dispatch(
+            s2._request("memory.list", {"view": view}, request_id="req-graph-view-list")
+        )
+    )
+    searched = refused(
+        production_path(graph, principal=NOT_THE_OWNER).dispatch(request_for(payload))
+    )
+    assert listed.error.code == ERROR_CODE_AUTHORIZATION_DENIED
+    assert (searched.error.code, searched.error.message) == (
+        listed.error.code,
+        listed.error.message,
+    )
+
+
+def test_a_non_owner_watermark_never_moves_with_a_record_it_cannot_see(
+    labelled_graph: m2.Owned,
+) -> None:
+    """The owner's watermark is `rec-hidden-late`'s instant; nobody else's may be.
+
+    A principal without labels is stated the newest fact it admits -- `rel-hidden-c`'s version
+    and endpoint row -- so sealing a record it cannot see tells it nothing. Falsifier: take
+    the workspace-wide watermark for every principal and the non-owner's reads `LATE_US`.
+    """
+    payload = start("rec-open-a")
+    owner, _ = traversed(labelled_graph, payload, principal=LOCAL_PRINCIPAL)
+    other, _ = traversed(labelled_graph, payload, principal=NOT_THE_OWNER)
+
+    assert owner.freshness.projection_watermarks == {"graph.governed_relations": str(LATE_US)}
+    assert other.freshness.projection_watermarks == {
+        "graph.governed_relations": str(OPEN_NEWEST_US)
+    }
+
+
+def test_pages_and_tokens_are_the_principals_own(labelled_graph: m2.Owned) -> None:
+    """A non-owner pages over its own answer, and cannot replay the owner's pages.
+
+    One node a page: the non-owner's walk ends after three pages where the owner's runs to
+    six, so no page count or offset reflects a restricted node. The owner's continuation
+    token is bound to the owner, so presented by anyone else it is refused as invalid.
+    """
+    payload = start("rec-open-a", depth_limit=3, node_limit=1)
+
+    def pages(principal: str) -> list[GraphTraversalResult]:
+        dispatcher = production_path(labelled_graph, principal=principal)
+        results: list[GraphTraversalResult] = []
+        request = payload
+        while True:
+            response = answered(dispatcher.dispatch(request_for(request)))
+            for hidden in HIDDEN_IDS if principal == NOT_THE_OWNER else ():
+                assert hidden not in wire_text(response)
+            results.append(GraphTraversalResult.from_wire(response.result))
+            token = results[-1].page.continuation_token
+            if token is None:
+                return results
+            request = {**payload, "page": {"continuation_token": token}}
+
+    assert len(pages(LOCAL_PRINCIPAL)) == 6
+    assert [nodes_of(result) for result in pages(NOT_THE_OWNER)] == [
+        (("rec-open-a", 0),),
+        (("rec-open-b", 1),),
+        (("rec-open-e", 2),),
+    ]
+
+    first = answered(production_path(labelled_graph).dispatch(request_for(payload)))
+    token = GraphTraversalResult.from_wire(first.result).page.continuation_token
+    assert token is not None
+    replayed = refused(
+        production_path(labelled_graph, principal=NOT_THE_OWNER).dispatch(
+            request_for({**payload, "page": {"continuation_token": token}})
+        )
+    )
+    assert (replayed.error.code, replayed.error.message) == (
+        ERROR_CODE_INVALID_REQUEST,
+        message("_MESSAGE_INVALID_INPUT"),
+    )

@@ -7,8 +7,8 @@ versions a sealed `knowledge.relation` record names, and 0009's
 `omnivia_record_supersessions`, the exact replacement one version received -- and nothing
 else. There is no second resolver here, no second view rule, no second governance
 predicate and no DTO lineage of its own: every node record and every relation record below
-is a `GovernedRecord` that `read_governed_record_values` produced, under its rules, at this
-instant.
+is a `GovernedRecord` that `read_authorized_memory_snapshot` produced, under `governed.py`'s
+rules and the caller's evidence-label grant, at this instant.
 
 **One snapshot, one transaction.** The frontier, its provenance, its evidence, the
 relation endpoints, the supersessions and every freshness fact are read inside one explicit
@@ -99,10 +99,9 @@ from omnivia_core.contracts.v1.semantics_knowledge import (
     GRAPH_DIRECTION_OUTBOUND,
 )
 from omnivia_core_runtime.storage.connection import authorised
-from omnivia_core_runtime.storage.governed import (
-    read_governed_record_values,
-    read_governed_supersessions,
-)
+from omnivia_core_runtime.storage.governed import read_governed_supersessions
+from omnivia_core_runtime.storage.memory import read_authorized_memory_snapshot
+from omnivia_core_runtime.storage.retrieval import EvidenceLabelGrant
 
 #: One exact governed record version, as every map and set below keys on it. The same pair
 #: the contract's `RecordVersionReference` names and the same pair its result validator
@@ -160,8 +159,18 @@ def read_graph_snapshot(
     workspace_id: str,
     resolution_instant_us: int,
     view: str | None = None,
+    label_grant: EvidenceLabelGrant,
 ) -> GraphSnapshot:
     """One workspace's `view` at `resolution_instant_us`, with its relations and watermark.
+
+    **The label view comes first.** The frontier is `read_authorized_memory_snapshot` under
+    `label_grant` -- the evidence-label view `memory.search`, `memory.get` and `memory.list`
+    answer from -- so a record whose supporting evidence carries a label the grant does not
+    hold is not in `records` at all. Every edge below needs its relation record in `records`
+    and `traverse` needs both its endpoints there too, so a restricted record is no node, no
+    edge, no edge's record, no endpoint, no boundary and no step on any path. A grant that
+    does not hold every label also gets a watermark over only the facts it admits: the
+    workspace-wide one would move when a record it cannot see is sealed.
 
     The endpoint query joins the authoritative view on the relation's own assembly, so an
     unsealed relation assembly contributes nothing -- 0009's own words, *"it is not in the
@@ -169,8 +178,8 @@ def read_graph_snapshot(
     resolution_instant_us` on both sides keeps a relation recorded after the instant out of
     an answer asked before it. Which of the remaining relations may actually be *seen* is
     then decided by the resolved view alone: a row survives only if its relation record is
-    one `read_governed_record_values` returned, which is the governance, layer, temporal and
-    supersession rule that module owns, applied once.
+    one the authorized read returned, which is the governance, layer, temporal, supersession
+    and evidence-label rule those modules own, applied once.
 
     The supersessions are read through `read_governed_supersessions`, inside this same
     transaction, rather than restated here: what counts as a replacement -- the seal join,
@@ -194,12 +203,14 @@ def read_graph_snapshot(
     if owns_transaction:
         connection.execute("BEGIN")
     try:
-        values = read_governed_record_values(
-            connection,
-            workspace_id=workspace_id,
-            resolution_instant_us=resolution_instant_us,
-            view=view,
-        )
+        with authorised(connection, mutations=False, ddl=False) as fenced:
+            values = read_authorized_memory_snapshot(
+                fenced,
+                workspace_id=workspace_id,
+                resolution_instant_us=resolution_instant_us,
+                view=view,
+                label_grant=label_grant,
+            ).values
         with authorised(connection, mutations=False, ddl=False) as fenced:
             endpoint_rows = fenced.execute(
                 "SELECT a.governed_record_id, a.governed_record_version_id, "
@@ -281,13 +292,28 @@ def read_graph_snapshot(
         if (replacement := (fact.governed_record_id, fact.target_version_id)) in records
         and replacement not in asserted
     )
-    return GraphSnapshot(
-        watermark_us=max(
+    if label_grant.all_labels:
+        watermark_us = max(
             int(version_watermark[0]),
             *(int(row[7]) for row in endpoint_rows),
             *(fact.effective_at_us for fact in supersessions),
             0,
-        ),
+        )
+    else:
+        # Only facts about records this grant admits: its own versions, the endpoint rows
+        # of relation records it holds, and the supersessions whose replacement it holds.
+        watermark_us = max(
+            *(value.recorded_at_us for value in values),
+            *(int(row[7]) for row in endpoint_rows if (str(row[0]), str(row[1])) in records),
+            *(
+                fact.effective_at_us
+                for fact in supersessions
+                if (fact.governed_record_id, fact.target_version_id) in records
+            ),
+            0,
+        )
+    return GraphSnapshot(
+        watermark_us=watermark_us,
         records=MappingProxyType(records),
         relations=explicit + derived,
     )

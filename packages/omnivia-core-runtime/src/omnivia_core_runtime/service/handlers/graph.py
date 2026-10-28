@@ -20,13 +20,17 @@ The order below is the security property, and it is the same order the two gover
 searches beside it state:
 
 1. decode and fully validate the payload; take the workspace from the *authorized* context;
-2. bind any continuation page to the original request and frozen resolution instant;
+   take the session principal's evidence-label grant, and refuse a principal that does not
+   hold every label if it names the `candidates` or `history` view;
+2. bind any continuation page to the original request, principal and frozen resolution
+   instant;
 3. require the authoritative connection;
 4. fix **one** resolution instant -- the request's own `as_of` when it named one, otherwise
    one clock read, and the only one on this path;
 5. read the whole snapshot at that instant, under **one SQLite read transaction** -- the
-   resolved view, its hydrated records, the sealed relation endpoints, the authoritative
-   supersessions and the watermark. That single transaction is what makes those facts one
+   resolved view under that label grant, its hydrated records, the sealed relation
+   endpoints, the authoritative supersessions and the watermark. That single transaction is
+   what makes those facts one
    database state; the authorizer
    fence is not one continuous scope over them but several read-only ones, opened and closed
    around the statements inside it (`storage/governed.py` fences its own reads, and
@@ -61,10 +65,20 @@ with is absent rather than merely out of bounds.
 
 **The view grant is the server's, not the request's.** `validate_graph_traversal_result`
 takes an `authorized_views` set and refuses an explicitly named view outside it. That set is
-`knowledge.LOCAL_OWNER_VIEW_GRANT`, reused rather than restated: a second copy would be a
-second place for `graph.traverse` and `knowledge.search` to disagree about which views this
-build's local owner may reach, which is exactly the side channel the contract's own
-`_validate_graph_record_under_view` exists to close.
+`knowledge.LOCAL_OWNER_VIEW_GRANT` when the session principal's label grant holds every label
+and empty otherwise -- the rule `memory.search` and `memory.list` gate on -- with the constant
+reused rather than restated: a second copy would be a second place for `graph.traverse` and
+`knowledge.search` to disagree about which views this build's local owner may reach, which is
+exactly the side channel the contract's own `_validate_graph_record_under_view` exists to
+close. A non-owner naming either view is refused before the read with `memory.list`'s own
+code and message.
+
+**The records are the caller's label view.** The snapshot is read under
+`local_owner_label_grant(context.principal, ...)`, the same grant `memory.search` reads with:
+the configured local owner holds every label in its workspace and any other principal,
+including every `mcp-*` one, holds none. A record on labelled evidence is therefore absent
+before the walk -- not a node, not an edge or an edge's record, not a path through it -- and
+a seed naming one is refused exactly as a seed that does not exist.
 
 **The workspace is the authorized one.** `context.workspace_id` comes from the session grant
 and the endpoint binding, after the seam refused every workspace they disagreed on.
@@ -86,6 +100,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from omnivia_core.contracts.v1 import (
+    ERROR_CODE_AUTHORIZATION_DENIED,
     ERROR_CODE_INTERNAL_NON_RECOVERABLE,
     ERROR_CODE_INVALID_REQUEST,
     ERROR_CODE_NOT_FOUND,
@@ -118,6 +133,7 @@ from omnivia_core_runtime.storage.graph import (
     read_graph_snapshot,
     traverse,
 )
+from omnivia_core_runtime.storage.retrieval import local_owner_label_grant
 
 #: The one logical projection this operation reports itself as served from. Stable across
 #: every answer this build gives, because the contract's freshness statement is keyed by
@@ -149,6 +165,8 @@ _MESSAGE_UNKNOWN_START: Final = (
 _MESSAGE_TOO_LARGE: Final = (
     "the traversal page exceeds the requested edge limit"
 )
+#: `memory.list`'s refusal text, verbatim, so the two refusals read the same on the wire.
+_MESSAGE_VIEW_DENIED: Final = "the requested governed view is not granted"
 _TOKEN_KEYS: Final = frozenset({"b", "o", "s", "t", "v"})
 
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
@@ -160,6 +178,20 @@ def graph_traverse(context: OperationContext) -> Mapping[str, Any]:
     connection = getattr(getattr(context, "service", None), "connection", None)
     if connection is None:
         raise OperationError(ERROR_CODE_INTERNAL_NON_RECOVERABLE, _MESSAGE_NO_STORAGE)
+
+    # One grant for the view gate, the read and the result validator -- `memory.search`'s
+    # rule: the views are the owner's, and the owner is whoever holds every label here.
+    label_grant = local_owner_label_grant(
+        principal_id=context.principal,
+        workspace_id=context.workspace_id,
+        granted_workspace=context.workspace_id,
+    )
+    authorized_views = LOCAL_OWNER_VIEW_GRANT if label_grant.all_labels else frozenset()
+    if (
+        request_input.view in LOCAL_OWNER_VIEW_GRANT
+        and request_input.view not in authorized_views
+    ):
+        raise OperationError(ERROR_CODE_AUTHORIZATION_DENIED, _MESSAGE_VIEW_DENIED)
 
     depth_limit = (
         GRAPH_DEFAULT_DEPTH_LIMIT
@@ -216,6 +248,7 @@ def graph_traverse(context: OperationContext) -> Mapping[str, Any]:
         workspace_id=context.workspace_id,
         resolution_instant_us=resolved_at_us,
         view=request_input.view,
+        label_grant=label_grant,
     )
     seeds = tuple(
         (reference.record_id, reference.version) for reference in request_input.start
@@ -305,7 +338,7 @@ def graph_traverse(context: OperationContext) -> Mapping[str, Any]:
         request_input,
         context.workspace_id,
         resolved_at,
-        LOCAL_OWNER_VIEW_GRANT,
+        authorized_views,
     )
     return result.to_wire()
 
