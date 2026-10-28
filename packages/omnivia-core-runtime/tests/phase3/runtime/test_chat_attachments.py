@@ -937,6 +937,40 @@ def test_a_stored_entry_that_is_not_a_tagged_attachment_is_never_projected(svc: 
         assert refusal.value.code == "internal_non_recoverable"
 
 
+def test_a_draft_holding_a_well_formed_queued_context_entry_still_fails_closed(
+    svc: Any,
+) -> None:
+    """Exactly the entry a queued row may hold, stored on a draft instead.
+
+    Falsifier: decode drafts with `queued_submission_references` (which admits this entry)
+    and the snapshot and `chat.draft` read-back both answer instead of refusing.
+    """
+    _save(svc, _save_command())
+    gb05._give_principal_a_view_state(svc)
+    entries = [{"kind": "context", "referenceId": "ctx-1", "sourceRevision": "rev-1"}]
+    assert chat_attachments.queued_submission_references(entries) == (
+        (),
+        ({"referenceId": "ctx-1", "sourceRevision": "rev-1"},),
+    )
+    draft = _draft(svc, DRAFT_ID)
+    assert draft is not None
+    with chat.chat_writer(
+        svc.connection, svc.identity, workspace_id=WORKSPACE_ID,
+        fencing_generation=svc.generation,
+    ) as writer:
+        writer.update_draft(
+            draft_id=DRAFT_ID, expected_version=draft.version, text_content="x",
+            references=entries, updated_at_us=BASE_US + 20 + draft.version,
+        )
+    for read in (
+        lambda: gb05._snapshot(svc, request_id="req-c7a-pinned-context"),
+        lambda: _readback(svc, DRAFT_ID),
+    ):
+        with pytest.raises(OperationError) as refusal:
+            read()
+        assert refusal.value.code == "internal_non_recoverable"
+
+
 # --- 8. context references stay fail-closed -------------------------------------------------
 #
 # Attachment-bearing submission itself is `test_chat_attachment_submission.py`. SubmitMessage
