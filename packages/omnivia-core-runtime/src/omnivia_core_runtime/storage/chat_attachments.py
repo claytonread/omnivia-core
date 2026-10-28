@@ -28,9 +28,11 @@ __all__ = [
     "AttachmentEvidence",
     "StagedAttachment",
     "attachment_draft_entry",
+    "context_queue_entry",
     "count_active_staged_attachments",
     "draft_attachment_references",
     "insert_staged_attachment",
+    "queued_submission_references",
     "read_attachment_evidence",
     "read_staged_attachment",
     "transition_staged_attachment",
@@ -47,6 +49,9 @@ _INTEGRITY_FAILURES: Final = ("missing", "digest_mismatch")
 #: the array by what the entry says rather than by a guess. An entry without a kind, or
 #: with a kind this build does not read, is not decoded: it fails closed.
 _ATTACHMENT_KIND: Final = "attachment"
+#: Only a queued submission's array holds this kind (a draft still holds none): the
+#: pinned `{referenceId, sourceRevision}` an `EnqueueMessage` resolved, never a label.
+_CONTEXT_KIND: Final = "context"
 _REFERENCE_KEYS: Final = frozenset({"kind", "referenceId", "sourceRevision"})
 
 _COLUMNS = (
@@ -266,3 +271,31 @@ def draft_attachment_references(
             raise StorageError("a stored chat draft reference is not an attachment reference")
         decoded.append({key: value for key, value in entry.items() if key != "kind"})
     return tuple(decoded)
+
+
+def context_queue_entry(reference: Mapping[str, Any]) -> Mapping[str, Any]:
+    """One pinned wire `ContextReference`, as the tagged entry a queued row stores."""
+    return {"kind": _CONTEXT_KIND, **reference}
+
+
+def queued_submission_references(
+    references: Sequence[Any],
+) -> tuple[tuple[Mapping[str, Any], ...], tuple[Mapping[str, Any], ...]]:
+    """A queued row's stored array, split into (attachment, context) references in order.
+
+    Raises :class:`~omnivia_core_runtime.storage.connection.StorageError` for any entry
+    that is neither a tagged attachment reference nor exactly a tagged, pinned context
+    reference: an unknown kind or a malformed entry fails closed.
+    """
+    attachments: list[Mapping[str, Any]] = []
+    contexts: list[Mapping[str, Any]] = []
+    for entry in references:
+        if isinstance(entry, Mapping) and entry.get("kind") == _CONTEXT_KIND:
+            if set(entry) != _REFERENCE_KEYS or not all(
+                isinstance(entry[key], str) for key in ("referenceId", "sourceRevision")
+            ):
+                raise StorageError("a stored queued context reference is malformed")
+            contexts.append({key: value for key, value in entry.items() if key != "kind"})
+        else:
+            attachments.extend(draft_attachment_references((entry,)))
+    return tuple(attachments), tuple(contexts)

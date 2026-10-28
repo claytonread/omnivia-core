@@ -184,9 +184,10 @@ from omnivia_core_runtime.storage.chat import (
 )
 from omnivia_core_runtime.storage.chat_attachments import (
     attachment_draft_entry,
+    context_queue_entry,
     count_active_staged_attachments,
-    draft_attachment_references,
     insert_staged_attachment,
+    queued_submission_references,
     read_attachment_evidence,
     read_staged_attachment,
     transition_staged_attachment,
@@ -488,9 +489,6 @@ _UPDATE_QUEUE_FIELDS: Final = frozenset(
 #: from the unknown-field check: these are contract members, and a request carrying one
 #: is unimplemented rather than malformed.
 _UNSUPPORTED_FIELDS: Final = ("targetReference",)
-#: SubmitMessage resolves `contextReferences` (D6 slice 2); a queued or drafted
-#: message still cannot carry them.
-_UNSUPPORTED_REFERENCES: Final = ("contextReferences",)
 _MESSAGE_MEMORY_AUTHOR: Final = (
     "only the author of a turn that uses memory may regenerate it"
 )
@@ -498,7 +496,7 @@ _MESSAGE_CONTEXT_REFERENCE: Final = (
     "a context reference does not name a current record you may read at that revision"
 )
 #: `EnqueueMessageRequest` carries the same unsupported `targetReference` member as
-#: `SubmitMessageRequest`; its non-empty references are refused by the same rule.
+#: `SubmitMessageRequest`.
 _ENQUEUE_UNSUPPORTED_FIELDS: Final = ("targetReference",)
 #: `common.schema.json#/$defs/ProviderModelId`: 1..256 provider-safe characters that never
 #: contain the `://` URL-scheme marker. The connection id is an ordinary `_IDENTIFIER`.
@@ -615,6 +613,7 @@ class _EnqueueMessage:
     parts: tuple[_Part, ...]
     attachment_references: tuple[Mapping[str, Any], ...]
     provider_route: _ProviderRoute | None = None
+    context_references: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1003,18 +1002,13 @@ def _attachment_references(attachments: Sequence[Any]) -> tuple[Mapping[str, Any
     return tuple(_plain_json(item) for item in attachments)
 
 
-def _context_references(
-    contexts: Sequence[Any], from_queued_submission_id: str | None
-) -> tuple[Mapping[str, Any], ...]:
-    """SubmitMessage's `contextReferences`: distinct, pinned, at most eight.
+def _context_references(contexts: Sequence[Any]) -> tuple[Mapping[str, Any], ...]:
+    """Submit's or Enqueue's `contextReferences`: distinct, pinned, at most eight.
 
-    `_decode` has already shape-checked each one. A drain restates its queue row,
-    which can never hold a context reference, so a drain naming one is malformed.
+    The decoder has already shape-checked each one. A drain restates its queue row's.
     """
     if not contexts:
         return ()
-    if from_queued_submission_id is not None:
-        raise _invalid("contextReferences", "cannot be sent with a queued submission")
     if len(contexts) > CONTEXT_REFERENCE_MAX:
         raise _invalid("contextReferences", f"names more than {CONTEXT_REFERENCE_MAX} records")
     for index, item in enumerate(contexts):
@@ -1212,7 +1206,7 @@ def _decode(command: Mapping[str, Any]) -> _SubmitMessage:
         from_queued_submission_id=from_queued_submission_id,
         attachment_references=attachment_references,
         provider_route=_provider_route(command),
-        context_references=_context_references(contexts, from_queued_submission_id),
+        context_references=_context_references(contexts),
     )
 
 
@@ -1267,6 +1261,7 @@ def _decode_enqueue(command: Mapping[str, Any]) -> _EnqueueMessage:
         parts=tuple(part for part, _ in decoded),
         attachment_references=attachment_references,
         provider_route=_provider_route(command),
+        context_references=_context_references(contexts),
     )
 
 
@@ -2054,8 +2049,8 @@ def _attachment_entries(
     """The tagged entries a queued row stores for its pinned attachment references.
 
     `.reference` and never the :class:`PinnedAttachment` itself: a stored entry is read
-    back by `draft_attachment_references`, which refuses anything that is not EXACTLY a
-    tagged attachment reference, so the part payload's display facts must not reach it.
+    back by `queued_submission_references`, which refuses anything that is not EXACTLY a
+    tagged reference, so the part payload's display facts must not reach it.
     """
     return tuple(attachment_draft_entry(reference.reference) for reference in pinned)
 
@@ -2105,13 +2100,17 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
                 raise ChatAggregateConflict(_MESSAGE_QUEUE_ROW)
             refusal: Exception | None = None
             try:
-                queued_references = draft_attachment_references(queued_row.references)
+                queued_references, queued_contexts = queued_submission_references(
+                    queued_row.references
+                )
             except StorageError:
                 refusal = ChatAggregateConflict(_MESSAGE_QUEUE_CONTENT)
             if refusal is not None:
                 raise refusal
             if (
                 not _same_references(queued_references, request.attachment_references)
+                # Restated exactly, then re-resolved below at this drain's instant.
+                or not _same_references(queued_contexts, request.context_references)
                 or _queued_content_hash(queued_row.editable_parts)
                 != request.content_hash
             ):
@@ -3354,6 +3353,19 @@ def _enqueue_message(
             references=request.attachment_references,
             blobs_root=blobs_root,
         )
+        # Resolved at the enqueue instant so a dead reference fails fast; only the pin
+        # is stored, and the drain resolves it again at its own instant.
+        if request.context_references:
+            try:
+                resolve_context_references(
+                    writer.connection,
+                    workspace_id=writer.workspace_id,
+                    principal_id=request.actor_id,
+                    resolution_instant_us=now,
+                    references=request.context_references,
+                )
+            except ContextReferenceRefused:
+                raise ChatAggregateConflict(_MESSAGE_CONTEXT_REFERENCE) from None
 
         queued_submission_id = f"{request.command_id}.sub"
         queue_sequence = _next_queue_sequence(
@@ -3368,7 +3380,10 @@ def _enqueue_message(
             queue_sequence=queue_sequence,
             branch_id=request.branch_id,
             editable_parts=tuple(_editable_part_wire(part) for part in request.parts),
-            references=_attachment_entries(pinned),
+            references=(
+                *_attachment_entries(pinned),
+                *(context_queue_entry(item) for item in request.context_references),
+            ),
             idempotency_key=request.command_id,
             created_at_us=now,
             updated_at_us=now,
@@ -5076,7 +5091,6 @@ def resolve_chat_command(
             )
         if (
             any(field in request.command for field in _ENQUEUE_UNSUPPORTED_FIELDS)
-            or any(request.command.get(field) for field in _UNSUPPORTED_REFERENCES)
             or (enqueue.attachment_references and blobs_root is None)
         ):
             return None

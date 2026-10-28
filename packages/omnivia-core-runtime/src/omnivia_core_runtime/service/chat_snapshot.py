@@ -102,7 +102,10 @@ from omnivia_core_runtime.storage.chat import (
     read_generation_job,
     read_generation_job_status_projection,
 )
-from omnivia_core_runtime.storage.chat_attachments import draft_attachment_references
+from omnivia_core_runtime.storage.chat_attachments import (
+    draft_attachment_references,
+    queued_submission_references,
+)
 from omnivia_core_runtime.storage.connection import StorageError
 
 __all__ = [
@@ -448,10 +451,10 @@ def _queued_submission(entry: ActiveQueueEntry) -> Mapping[str, Any]:
     Deliberately narrower than the durable row it is taken from: `claimedBy`,
     `sanitizedErrorCode`/`sanitizedErrorDetail` and `idempotencyKey` are claim and
     execution internals, never actor-facing queue state, and are never read here.
-    `attachmentReferences` are the row's tagged attachment entries decoded back, pinned
-    and in stored order (C7A); `contextReferences` stay empty because this build refuses
-    to store any. An entry that is not a tagged attachment reference is content this
-    build did not write and is an internal error, never projected as either kind.
+    `attachmentReferences` and `contextReferences` are the row's tagged entries decoded
+    back, pinned and in stored order (C7A, D6), so a drain can restate them exactly. An
+    entry of any other kind is content this build did not write and is an internal
+    error, never projected as either kind.
 
     `generationJobId` is the one exception to that narrowing, and it is identity
     only: a drained row stays `state: queued` until the generation claimant advances
@@ -463,7 +466,7 @@ def _queued_submission(entry: ActiveQueueEntry) -> Mapping[str, Any]:
     submission, order = entry.submission, entry.order
     refusal: Exception | None = None
     try:
-        attachments = draft_attachment_references(submission.references)
+        attachments, contexts = queued_submission_references(submission.references)
     except StorageError:
         refusal = _internal()
     if refusal is not None:
@@ -476,7 +479,7 @@ def _queued_submission(entry: ActiveQueueEntry) -> Mapping[str, Any]:
         "branchId": submission.branch_id,
         "editableParts": [dict(part) for part in submission.editable_parts],
         "attachmentReferences": [dict(reference) for reference in attachments],
-        "contextReferences": [],
+        "contextReferences": [dict(reference) for reference in contexts],
         "state": "queued",
         "version": submission.version,
         "position": order.queue_position,

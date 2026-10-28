@@ -940,8 +940,8 @@ def test_a_stored_entry_that_is_not_a_tagged_attachment_is_never_projected(svc: 
 # --- 8. context references stay fail-closed -------------------------------------------------
 #
 # Attachment-bearing submission itself is `test_chat_attachment_submission.py`. SubmitMessage
-# resolves pinned context references (D6 slice 2, `test_chat_memory_context.py`); an
-# unpinned one is malformed, and a queue row still cannot carry one.
+# and EnqueueMessage resolve pinned context references (D6 slice 2,
+# `test_chat_context_reference_submit.py`); an unpinned one is malformed for both.
 
 
 def test_context_references_and_an_unproved_blob_root_still_refuse_submission(
@@ -970,7 +970,7 @@ def test_context_references_and_an_unproved_blob_root_still_refuse_submission(
         attachmentReferences=[_ref("file-a", revision)],
         contextReferences=[context],
     )
-    _refused(_run(svc, "EnqueueMessage", enqueue), "dependency_unavailable")
+    _refused(_run(svc, "EnqueueMessage", enqueue), "invalid_request")
 
     # An attachment cannot be proved without a blob root, so a service that has none
     # refuses it rather than admitting an unchecked file.

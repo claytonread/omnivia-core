@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import test_chat_memory_context as mc
+import test_chat_offline_queue as gb05
 import test_chat_submit_message_resolver as sm
 from omnivia_core_runtime.service.chat_part_registry import (
     CONTEXT_REFERENCE_PART_TYPE,
@@ -21,7 +22,10 @@ from omnivia_core_runtime.service.chat_part_registry import (
 from omnivia_core_runtime.service.chat_part_registry import (
     MEMORY_REQUEST_PART_TYPE as MEMORY_REQUEST,
 )
+from omnivia_core_runtime.service.operations import OperationError
 from omnivia_core_runtime.storage import chat
+from omnivia_core_runtime.storage.chat_attachments import queued_submission_references
+from omnivia_core_runtime.storage.connection import StorageError
 from test_chat_submit_message_resolver import owned, seeded
 
 from omnivia_core.contracts.v1 import ErrorResponseEnvelope, SuccessResponseEnvelope
@@ -202,8 +206,176 @@ def test_a_memory_request_for_another_actor_is_refused(chat_db: Any) -> None:
     _refused(response, "invalid_request")
 
 
-def test_a_drain_cannot_carry_context_references(chat_db: Any, ids: dict[str, Any]) -> None:
-    _refused(_send(chat_db, [_ref(ids["roaster"])], fromQueuedSubmissionId="sub-anything"), "invalid_request")
+# --- the offline queue: enqueue pins, the drain restates and re-resolves ---------------------
+
+_QUEUED_TEXT = "queued with context"
+_QUEUED_ID = "cmd-d6q-enqueue.sub"
+
+
+def _enqueue(holder: Any, references: list[dict[str, str]], *, command_id: str = "cmd-d6q-enqueue") -> Any:
+    command = gb05._enqueue_command(command_id=command_id, text=_QUEUED_TEXT, contextReferences=references)
+    return sm._dispatcher(holder).dispatch(
+        sm._request(command, command_name="EnqueueMessage", idempotency_key=f"idem-{command_id}", request_id=f"req-{command_id}")
+    )
+
+
+def _drain(holder: Any, references: list[dict[str, str]], *, command_id: str = "cmd-d6q-drain") -> Any:
+    command = sm._submit_command(
+        command_id=command_id,
+        message_id=f"{command_id}.msg",
+        actorId=sm.PRINCIPAL,
+        editable_parts=({"type": "text", "payload": {"text": _QUEUED_TEXT}},),
+        context_references=tuple(references),
+        fromQueuedSubmissionId=_QUEUED_ID,
+    )
+    return sm._dispatcher(holder).dispatch(sm._request(command, idempotency_key=f"idem-{command_id}", request_id=f"req-{command_id}"))
+
+
+def _queued(holder: Any) -> Any:
+    return chat.read_queued_submission(holder.connection, workspace_id=sm.WORKSPACE_ID, queued_submission_id=_QUEUED_ID)
+
+
+def test_enqueue_pins_current_references_and_the_snapshot_projects_them(chat_db: Any, ids: dict[str, Any]) -> None:
+    named = [_ref(ids["grinder"]), _ref(ids["roaster"])]
+    assert isinstance(_enqueue(chat_db, named), SuccessResponseEnvelope)
+    row = _queued(chat_db)
+    assert row is not None
+    assert [dict(entry) for entry in row.references] == [{"kind": "context", **item} for item in named]  # no label
+    gb05._give_principal_a_view_state(chat_db)
+    snapshot = gb05._snapshot(chat_db, request_id="req-d6q-snapshot")
+    assert snapshot["queuedSubmissions"][0]["contextReferences"] == named
+    assert sm._snapshot_schema_errors(snapshot) == []
+
+
+@pytest.mark.parametrize("which", ["superseded_old", "rejected", "pending", "future", "stale", "unknown"])
+def test_enqueue_naming_a_record_it_cannot_pin_is_refused_and_writes_nothing(
+    chat_db: Any, ids: dict[str, Any], which: str
+) -> None:
+    reference = {
+        "stale": _ref(ids["roaster"]) | {"sourceRevision": "999"},
+        "unknown": {"referenceId": "mem-nowhere", "sourceRevision": "1"},
+    }.get(which) or _ref(ids[which])
+    before = sm._counts(chat_db)
+    response = _enqueue(chat_db, [_ref(ids["grinder"]), reference])
+    _refused(response, "conflict")
+    assert "context reference" in response.error.message
+    assert sm._counts(chat_db) == before
+
+
+def test_a_drain_restating_the_references_resolves_them_at_the_drain_instant(
+    chat_db: Any, ids: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import omnivia_core_runtime.service.chat_memory_context as module
+    from omnivia_core_runtime.service.chat_generation_executor import _trigger_memory
+
+    instants: list[int] = []
+    real = module.read_authorized_memory_snapshot
+    monkeypatch.setattr(
+        module,
+        "read_authorized_memory_snapshot",
+        lambda connection, **kw: instants.append(kw["resolution_instant_us"]) or real(connection, **kw),
+    )
+    named = [_ref(ids["grinder"]), _ref(ids["roaster"])]
+    assert isinstance(_enqueue(chat_db, named), SuccessResponseEnvelope)
+    response = _drain(chat_db, named)
+    assert isinstance(response, SuccessResponseEnvelope), response
+
+    parts = chat.read_message_parts(chat_db.connection, workspace_id=sm.WORKSPACE_ID, message_id="cmd-d6q-drain.msg")
+    assert [(part.part_type, part.provenance) for part in parts] == [("text", "human"), (CONTEXT_REFERENCE_PART_TYPE, "system")]
+    assert [item["label"] for item in parts[1].payload["references"]] == [
+        "Espresso grinder settings: Niche Zero at 12 for a 36 g shot.",
+        "My preferred espresso roaster is Ona Coffee in Canberra.",
+    ]
+    job = chat.read_generation_job(chat_db.connection, workspace_id=sm.WORKSPACE_ID, generation_job_id="cmd-d6q-enqueue.gen")
+    assert job is not None and job.trigger_message_id == "cmd-d6q-drain.msg"
+    # Resolved once at enqueue and again at the drain, the instant the job is opened at.
+    assert len(instants) == 2 and instants[1] == job.created_at_us == parts[1].created_at_us
+    # What the executor pins first in the turn's lineage, read off the drained message.
+    assert _trigger_memory(chat_db.connection, workspace_id=sm.WORKSPACE_ID, trigger_message_id=job.trigger_message_id) == (
+        False,
+        tuple((item["referenceId"], item["sourceRevision"]) for item in named),
+    )
+
+
+def test_a_drain_after_the_record_was_superseded_is_refused_and_the_row_stays_queued(
+    chat_db: Any, ids: dict[str, Any]
+) -> None:
+    named = [_ref(ids["roaster"])]
+    assert isinstance(_enqueue(chat_db, named), SuccessResponseEnvelope)
+    mc.Corpus(chat_db, "d6q").transition(
+        "record.supersede", ids["roaster"], replacement=mc.s2._memory_input("Roaster preference is now Proud Mary.")
+    )
+    before = sm._counts(chat_db)
+    response = _drain(chat_db, named)
+    _refused(response, "conflict")
+    assert "context reference" in response.error.message
+    assert sm._counts(chat_db) == before
+    row = _queued(chat_db)
+    assert row is not None and row.state == "queued"
+
+
+@pytest.mark.parametrize("stated", ["omitted", "dropped", "reordered", "substituted", "re-pinned"])
+def test_a_drain_that_does_not_restate_the_stored_references_exactly_is_refused(
+    chat_db: Any, ids: dict[str, Any], stated: str
+) -> None:
+    grinder, roaster = _ref(ids["grinder"]), _ref(ids["roaster"])
+    assert isinstance(_enqueue(chat_db, [grinder, roaster]), SuccessResponseEnvelope)
+    references = {
+        "omitted": [],
+        "dropped": [grinder],
+        "reordered": [roaster, grinder],
+        "substituted": [grinder, _ref(ids["tea"])],
+        "re-pinned": [grinder, roaster | {"sourceRevision": ids["grinder"]["version"]}],
+    }[stated]
+    before = sm._counts(chat_db)
+    response = _drain(chat_db, references)
+    _refused(response, "conflict")
+    assert "does not exactly match" in response.error.message
+    assert sm._counts(chat_db) == before
+
+
+def test_a_stored_entry_of_an_unknown_kind_fails_closed(chat_db: Any) -> None:
+    good = {"kind": "context", "referenceId": "mem-a", "sourceRevision": "1"}
+    for entries in (
+        [good | {"kind": "memory"}],
+        [{k: v for k, v in good.items() if k != "sourceRevision"}],
+        [good | {"label": "x"}],
+        [good | {"sourceRevision": 1}],
+    ):
+        with pytest.raises(StorageError):
+            queued_submission_references(entries)
+    assert queued_submission_references([good]) == ((), ({"referenceId": "mem-a", "sourceRevision": "1"},))
+
+    # A row this build did not write: the principal's own, holding an entry of an unknown kind.
+    with chat.chat_writer(
+        chat_db.connection, chat_db.identity, workspace_id=sm.WORKSPACE_ID, fencing_generation=chat_db.generation
+    ) as writer:
+        writer.append_queued_submission(
+            queued_submission_id=_QUEUED_ID,
+            conversation_id=sm.CONVERSATION_ID,
+            actor_id=sm.PRINCIPAL,
+            queue_sequence=1,
+            branch_id=sm.BRANCH_ID,
+            editable_parts=({"type": "text", "visibility": "standard", "payload": {"text": _QUEUED_TEXT}},),
+            references=(good | {"kind": "memory"},),
+            idempotency_key="cmd-d6q-enqueue",
+            created_at_us=sm.BASE_US + 1,
+            updated_at_us=sm.BASE_US + 1,
+        )
+        writer.insert_queue_order_projection(
+            queued_submission_id=_QUEUED_ID,
+            conversation_id=sm.CONVERSATION_ID,
+            queue_position=1,
+            updated_by_actor_id=sm.PRINCIPAL,
+            updated_at_us=sm.BASE_US + 1,
+        )
+    gb05._give_principal_a_view_state(chat_db)
+    with pytest.raises(OperationError) as refusal:
+        gb05._snapshot(chat_db, request_id="req-d6q-unknown-kind")
+    assert refusal.value.code == "internal_non_recoverable"
+    before = sm._counts(chat_db)
+    _refused(_drain(chat_db, [{"referenceId": "mem-a", "sourceRevision": "1"}]), "conflict")
+    assert sm._counts(chat_db) == before
 
 
 @pytest.mark.parametrize("part_type", [MEMORY_REQUEST, CONTEXT_REFERENCE_PART_TYPE])
