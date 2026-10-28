@@ -45,9 +45,11 @@ a window closing between the two is a refusal of a page that was correct when it
 
 **The view grant is the server's, not the request's.** `validate_*_search_result` takes an
 `authorized_views` set and refuses an explicitly named view that is not in it. That set is
-:data:`LOCAL_OWNER_VIEW_GRANT`, a module constant defined without reference to the request,
-so naming `history` cannot authorize `history`: the string selects *which* view, and this
-constant decides whether it may be reached at all.
+:data:`LOCAL_OWNER_VIEW_GRANT` when the session principal's label grant holds every label
+and empty otherwise -- the rule `memory.list` gates on -- so naming `history` cannot
+authorize `history`: the string selects *which* view, and the session principal decides
+whether it may be reached at all. A non-owner naming either view is refused before the read
+with `memory.list`'s own code and message.
 
 **The workspace is the authorized one.** `context.workspace_id` comes from the session grant
 and the endpoint binding, after the seam refused every workspace they disagreed on. Neither
@@ -68,6 +70,7 @@ from datetime import UTC, datetime
 from typing import Any, Final
 
 from omnivia_core.contracts.v1 import (
+    ERROR_CODE_AUTHORIZATION_DENIED,
     ERROR_CODE_INTERNAL_NON_RECOVERABLE,
     ERROR_CODE_INVALID_REQUEST,
     GOVERNED_RECORD_VIEW_CANDIDATES,
@@ -137,6 +140,8 @@ _MESSAGE_INVALID_KNOWLEDGE_INPUT: Final = (
 )
 _MESSAGE_INVALID_MEMORY_INPUT: Final = "the request payload is not a valid memory search"
 _MESSAGE_NO_STORAGE: Final = "this service instance is not serving authoritative storage"
+#: `memory.list`'s refusal text, verbatim, so the two refusals read the same on the wire.
+_MESSAGE_VIEW_DENIED: Final = "the requested governed view is not granted"
 _TOKEN_KEYS: Final = frozenset({"b", "o", "s", "t", "v"})
 
 
@@ -145,7 +150,7 @@ def knowledge_search(
 ) -> Mapping[str, Any] | AuditedOperationResult:
     """Answer one `knowledge.search` over the frozen governed frontier."""
     request_input = _knowledge_input(context)
-    resolved_at_us, records, page = _search(
+    resolved_at_us, records, page, authorized_views = _search(
         context,
         request_input,
         operation="knowledge.search",
@@ -160,7 +165,7 @@ def knowledge_search(
         request_input,
         context.workspace_id,
         _timestamp(resolved_at_us),
-        LOCAL_OWNER_VIEW_GRANT,
+        authorized_views,
     )
     return AuditedOperationResult(
         result.to_wire(), canonical_resolution_time=_timestamp(resolved_at_us)
@@ -172,7 +177,7 @@ def memory_search(
 ) -> Mapping[str, Any] | AuditedOperationResult:
     """Answer one `memory.search`: `knowledge.search` without a domain selector."""
     request_input = _memory_input(context)
-    resolved_at_us, records, page = _search(
+    resolved_at_us, records, page, authorized_views = _search(
         context, request_input, operation="memory.search", domain_scope=None
     )
     result = MemorySearchResult(records=records, page=page)
@@ -181,7 +186,7 @@ def memory_search(
         request_input,
         context.workspace_id,
         _timestamp(resolved_at_us),
-        LOCAL_OWNER_VIEW_GRANT,
+        authorized_views,
     )
     return AuditedOperationResult(
         result.to_wire(), canonical_resolution_time=_timestamp(resolved_at_us)
@@ -194,7 +199,7 @@ def _search(
     *,
     operation: str,
     domain_scope: str | None,
-) -> tuple[int, tuple[GovernedRecord, ...], PageMetadata]:
+) -> tuple[int, tuple[GovernedRecord, ...], PageMetadata, frozenset[str]]:
     """The read, the filters, the freeze and the ranking -- shared by both operations.
 
     `domain_scope` is a parameter rather than an attribute read off `request_input` because
@@ -202,12 +207,26 @@ def _search(
     that it has no domain selector, rather than leaving a `getattr` to make the absence look
     like an unset value.
 
-    Returns the resolution instant alongside the page, because the caller has to validate
-    the result at *that* instant and there is exactly one of it per request.
+    Returns the resolution instant and the authorized view set alongside the page, because
+    the caller has to validate the result at *that* instant against *that* grant.
     """
     connection = getattr(getattr(context, "service", None), "connection", None)
     if connection is None:
         raise OperationError(ERROR_CODE_INTERNAL_NON_RECOVERABLE, _MESSAGE_NO_STORAGE)
+
+    # One grant for the view gate, the read and the result validator. `memory.list`'s rule:
+    # the views are the owner's, and the owner is whoever holds every label here.
+    label_grant = local_owner_label_grant(
+        principal_id=context.principal,
+        workspace_id=context.workspace_id,
+        granted_workspace=context.workspace_id,
+    )
+    authorized_views = LOCAL_OWNER_VIEW_GRANT if label_grant.all_labels else frozenset()
+    if (
+        request_input.view in LOCAL_OWNER_VIEW_GRANT
+        and request_input.view not in authorized_views
+    ):
+        raise OperationError(ERROR_CODE_AUTHORIZATION_DENIED, _MESSAGE_VIEW_DENIED)
 
     limit = _limit(request_input.limit)
     binding = request_input.to_wire()
@@ -259,11 +278,7 @@ def _search(
         workspace_id=context.workspace_id,
         resolution_instant_us=resolved_at_us,
         view=request_input.view,
-        label_grant=local_owner_label_grant(
-            principal_id=context.principal,
-            workspace_id=context.workspace_id,
-            granted_workspace=context.workspace_id,
-        ),
+        label_grant=label_grant,
     ).values
 
     # The freeze, and the request's own two selectors immediately before it. Everything
@@ -308,7 +323,12 @@ def _search(
                 "v": 1,
             }
         )
-    return resolved_at_us, records, PageMetadata(continuation_token=continuation)
+    return (
+        resolved_at_us,
+        records,
+        PageMetadata(continuation_token=continuation),
+        authorized_views,
+    )
 
 
 def _invalid_message(operation: str) -> str:

@@ -153,3 +153,37 @@ def test_the_candidates_view_leaves_out_governance_source_versions(
         operation,
         {"query": "governance source", "view": "candidates"},
     ) == [(pending["record_id"], pending["version"])]
+
+
+@BOTH_OPERATIONS
+@pytest.mark.parametrize("view", ["candidates", "history"])
+def test_only_the_local_owner_may_name_the_candidates_or_history_view(
+    owned: m3.m2.Owned, operation: str, view: str
+) -> None:
+    """A non-owner is refused exactly as `memory.list` refuses it; the owner is answered.
+
+    Falsifier: validate the page against the constant owner grant instead of the session
+    principal's, and the non-owner reads the view.
+    """
+    listed = s2._dispatcher(
+        owned, principal=_NOT_THE_OWNER, allocator_tag="label-view-list"
+    ).dispatch(
+        s2._request("memory.list", {"view": view}, request_id="req-label-view-list")
+    )
+    payload = {"query": "governance source", "view": view}
+    searched = kv.refused(
+        kv.production_path(owned, principal=_NOT_THE_OWNER).dispatch(
+            kv.request_for(operation, payload)
+        )
+    )
+
+    assert kv.refused(listed).error.code == "authorization_denied"
+    assert (searched.error.code, searched.error.message) == (
+        listed.error.code,
+        listed.error.message,
+    )
+    kv.answered(
+        kv.production_path(owned, principal=LOCAL_PRINCIPAL).dispatch(
+            kv.request_for(operation, payload)
+        )
+    )

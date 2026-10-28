@@ -1416,16 +1416,19 @@ def test_lc_b4_the_view_string_alone_cannot_widen_trust(stocked: m2.Owned) -> No
 
     So a request naming `history` succeeds -- and that is not the same claim as "the string
     widened trust". What decides is `LOCAL_OWNER_VIEW_GRANT`, a server-owned constant built
-    from the contract's own view names and from nothing about the request; the handler
-    passes that constant to the result validator, and the validator refuses an explicitly
-    named view that is not in it. So the evidence here is direct rather than end-to-end:
+    from the contract's own view names and from nothing about the request, granted when the
+    session principal's label grant holds every label and withheld otherwise; the handler
+    passes that set to the result validator, and the validator refuses an explicitly named
+    view that is not in it. So the evidence here is direct rather than end-to-end (the
+    non-owner's refusal is `test_knowledge_search_label_view.py`'s):
 
     * the exact same result, revalidated against a grant that does *not* hold the view, is
       refused by the contract with the message that names this rule;
     * the constant is exactly the two views, so the grant is a decision and not a default;
-    * the handlers pass that constant, read off their own source -- a mutation that passed
-      `frozenset({request.view})` instead would satisfy every other assertion in this file
-      while making the request self-authorizing, and is what this check kills.
+    * the handlers pass the set built from that constant and nothing else, read off their
+      own source -- a mutation that built `frozenset({request.view})` instead would satisfy
+      every other assertion in this file while making the request self-authorizing, and is
+      what this check kills.
     """
     payload = {"query": "durable", "view": GOVERNED_RECORD_VIEW_HISTORY}
     result = search(stocked, payload)
@@ -1453,7 +1456,7 @@ def test_lc_b4_the_view_string_alone_cannot_widen_trust(stocked: m2.Owned) -> No
             frozenset({GOVERNED_RECORD_VIEW_CANDIDATES}),
         )
 
-    # And the grant the handlers actually hand the validator is that constant.
+    # And the grant the handlers actually hand the validator is built from that constant.
     module = ast.parse(
         Path(inspect.getsourcefile(knowledge_handlers) or "").read_text()
     )
@@ -1469,7 +1472,16 @@ def test_lc_b4_the_view_string_alone_cannot_widen_trust(stocked: m2.Owned) -> No
     for call in calls:
         authorized = call.args[4]
         assert isinstance(authorized, ast.Name)
-        assert authorized.id == "LOCAL_OWNER_VIEW_GRANT"
+        assert authorized.id == "authorized_views"
+    (built,) = [
+        node.value
+        for node in ast.walk(module)
+        if isinstance(node, ast.Assign)
+        and [ast.unparse(target) for target in node.targets] == ["authorized_views"]
+    ]
+    assert ast.unparse(built) == (
+        "LOCAL_OWNER_VIEW_GRANT if label_grant.all_labels else frozenset()"
+    )
 
 
 # --- B5: every filter runs before the freeze ----------------------------------
