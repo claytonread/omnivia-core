@@ -147,8 +147,13 @@ def test_resolution_reads_the_author_label_permission_view(
         module, "read_authorized_memory_snapshot", lambda connection, **kw: grants.append(kw) or real(connection, **kw)
     )
     assert isinstance(_send(chat_db, [_ref(ids["roaster"])]), SuccessResponseEnvelope)
+    sent = chat.read_message(
+        chat_db.connection, workspace_id=sm.WORKSPACE_ID, conversation_id=sm.CONVERSATION_ID, message_id="msg-gb01-submitted"
+    )
+    assert sent is not None
+    # Resolved at the submit instant: the same instant the user message is committed at.
     assert [(kw["label_grant"].principal_id, kw["view"], kw["resolution_instant_us"]) for kw in grants] == [
-        (sm.PRINCIPAL, module.GOVERNED_RECORD_VIEW_CURRENT_CANONICAL, grants[0]["resolution_instant_us"])
+        (sm.PRINCIPAL, module.GOVERNED_RECORD_VIEW_CURRENT_CANONICAL, sent.created_at_us)
     ]
 
 
@@ -229,3 +234,86 @@ def test_only_the_author_may_regenerate_a_turn_that_uses_memory(chat_db: Any, pa
         )
     # The root's author is ACTOR_ID; the regenerating principal is not.
     _refused(_regenerate(chat_db), "conflict")
+
+
+
+def _regenerate_reply(holder: Any, sequence: int) -> Any:
+    """`RegenerateResponse` of the reply `_reply_to_the_sent_turn` wrote, by the principal."""
+    from omnivia_core.chat_contract.v1 import PROTOCOL_VERSION
+
+    command = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "commandId": "cmd-d6r-regen",
+        "workspaceId": sm.WORKSPACE_ID,
+        "conversationId": sm.CONVERSATION_ID,
+        "actorId": sm.PRINCIPAL,
+        "sourceMessageId": "msg-d6r-assistant",
+        "newBranchId": "branch-d6r-regen",
+    }
+    return sm._dispatcher(holder).dispatch(
+        sm._request(
+            command,
+            command_name="RegenerateResponse",
+            idempotency_key="cmd-d6r-regen",
+            request_id="req-cmd-d6r-regen",
+            expected_sequence=sequence,
+        )
+    )
+
+
+def _reply_to_the_sent_turn(holder: Any) -> int:
+    """An assistant reply to the turn `_send` wrote, so that turn can be regenerated; its sequence."""
+    sent = chat.read_message(
+        holder.connection, workspace_id=sm.WORKSPACE_ID, conversation_id=sm.CONVERSATION_ID, message_id="msg-gb01-submitted"
+    )
+    conversation = chat.read_conversation(holder.connection, workspace_id=sm.WORKSPACE_ID, conversation_id=sm.CONVERSATION_ID)
+    assert sent is not None and conversation is not None
+    at = conversation.updated_at_us + 10
+    with chat.chat_writer(
+        holder.connection, holder.identity, workspace_id=sm.WORKSPACE_ID, fencing_generation=holder.generation
+    ) as writer:
+        writer.update_conversation(
+            conversation_id=sm.CONVERSATION_ID,
+            expected_graph_revision=conversation.graph_revision,
+            graph_revision=conversation.graph_revision,
+            latest_conversation_sequence=conversation.latest_conversation_sequence + 1,
+            state="active",
+            default_branch_id=conversation.default_branch_id,
+            updated_at_us=at,
+        )
+        writer.append_message(
+            message_id="msg-d6r-assistant",
+            conversation_id=sm.CONVERSATION_ID,
+            parent_message_id="msg-gb01-submitted",
+            role="assistant",
+            author_type="provider",
+            author_id="core.chat.generation",
+            conversation_sequence=conversation.latest_conversation_sequence + 1,
+            schema_version=1,
+            content_hash=f"sha256:{'d' * 64}",
+            completion_status="complete",
+            visibility="standard",
+            created_on_branch_id=sent.created_on_branch_id,
+            generation_job_id="cmd-gb01-submit.gen",
+            created_at_us=at,
+            committed_at_us=at,
+        )
+    return conversation.latest_conversation_sequence + 1
+
+
+def test_regenerating_a_turn_re_pins_its_records_as_of_now(chat_db: Any, ids: dict[str, Any]) -> None:
+    assert isinstance(_send(chat_db, [_ref(ids["roaster"])]), SuccessResponseEnvelope)
+    sequence = _reply_to_the_sent_turn(chat_db)
+    response = _regenerate_reply(chat_db, sequence)
+    assert isinstance(response, SuccessResponseEnvelope), response
+
+
+def test_regenerating_a_turn_whose_record_was_superseded_since_is_refused(chat_db: Any, ids: dict[str, Any]) -> None:
+    assert isinstance(_send(chat_db, [_ref(ids["roaster"])]), SuccessResponseEnvelope)
+    sequence = _reply_to_the_sent_turn(chat_db)
+    mc.Corpus(chat_db, "d6r").transition(
+        "record.supersede", ids["roaster"], replacement=mc.s2._memory_input("Roaster preference is now Proud Mary.")
+    )
+    response = _regenerate_reply(chat_db, sequence)
+    _refused(response, "conflict")
+    assert "context reference" in response.error.message

@@ -28,10 +28,12 @@ SDK, and registers no operation of its own.
 
 **The bounded variant this build serves.** `SubmitMessageRequest` admits attachment
 and context references, a `targetReference` and a `fromQueuedSubmissionId`. Context
-references, another authority's target and the queued-submission claim walk have no
-implementation in this repository, so a request carrying a non-empty
-`contextReferences` or a `targetReference` is refused as `dependency_unavailable` rather
-than served with the field silently dropped. A structurally invalid document is a
+references resolve at submit (D6 slice 2): up to eight current records the author may
+read, at their stated revisions, or the whole submission is refused; a queued
+submission or a drain cannot carry them. Another authority's target and the
+queued-submission claim walk have no implementation in this repository, so a request
+carrying a `targetReference` is refused as `dependency_unavailable` rather than served
+with the field silently dropped. A structurally invalid document is a
 different refusal (`invalid_request`) and is decided before any grant is issued.
 
 **Attachments (C7A).** `StageAttachment` and `RemoveStagedAttachment` keep a durable
@@ -2971,13 +2973,34 @@ def _regenerate_response(request: _RegenerateResponse) -> ChatCommand:
             conversation_id=request.conversation_id,
             message_id=parent_message_id,
         )
+        parent_parts = read_message_parts(
+            writer.connection, workspace_id=writer.workspace_id, message_id=parent_message_id
+        )
         if parent is not None and parent.author_id != request.actor_id and any(
             part.part_type in (MEMORY_REQUEST_PART_TYPE, CONTEXT_REFERENCE_PART_TYPE)
-            for part in read_message_parts(
-                writer.connection, workspace_id=writer.workspace_id, message_id=parent_message_id
-            )
+            for part in parent_parts
         ):
             raise ChatAggregateConflict(_MESSAGE_MEMORY_AUTHOR)
+        # The new job pins the named records as of now. A record superseded or withdrawn
+        # since the turn was sent refuses the regeneration, rather than answering without
+        # it while the turn still shows its chip.
+        named = tuple(
+            {"referenceId": item["referenceId"], "sourceRevision": item["sourceRevision"]}
+            for part in parent_parts
+            if part.part_type == CONTEXT_REFERENCE_PART_TYPE and part.visibility == "standard"
+            for item in part.payload["references"]
+        )
+        if named:
+            try:
+                resolve_context_references(
+                    writer.connection,
+                    workspace_id=writer.workspace_id,
+                    principal_id=request.actor_id,
+                    resolution_instant_us=now,
+                    references=named,
+                )
+            except ContextReferenceRefused:
+                raise ChatAggregateConflict(_MESSAGE_CONTEXT_REFERENCE) from None
         if (
             read_branch(
                 writer.connection,
