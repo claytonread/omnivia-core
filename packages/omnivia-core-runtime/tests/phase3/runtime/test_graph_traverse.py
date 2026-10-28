@@ -2315,8 +2315,10 @@ def test_a_supersession_committed_mid_read_is_wholly_absent_from_that_snapshot(
 #: chain, before `rec-hidden-late`.
 OPEN_NEWEST_US = HISTORY_US + 10
 
-#: Ids `labelled_graph` keeps from a principal that holds no labels: the labelled records,
-#: the relations into or out of one, and the records reachable only through them.
+#: Ids no walk from `rec-open-a` may show a principal that holds no labels: the labelled
+#: records, the unlabelled relations whose edge needs one as an endpoint, and the records
+#: reachable only through them. Those unlabelled relation *records* stay readable when named
+#: directly, as `memory.get` reads them; it is their edges no such principal may see.
 HIDDEN_IDS = (
     "rec-hidden",
     "rec-hidden-late",
@@ -2343,6 +2345,10 @@ def labelled_graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
     * `rec-hidden-late`, alone and newest, so a watermark that saw it would move.
     * `rec-open-h`, unlabelled and corrected once, so the `candidates` and `history` views
       both hold something a principal without labels could read if no gate stopped it.
+    * Two late facts about labelled records, each newer than `OPEN_NEWEST_US`, one for each
+      watermark filter: `rel-hidden-fg`, a labelled relation between two unlabelled records
+      whose endpoint row is stamped late, and `rec-hidden-h`, a labelled record corrected
+      once whose supersession row is stamped late.
     """
     seed_unlabelled_evidence(m3_owned)
     with fenced_transaction(
@@ -2351,7 +2357,7 @@ def labelled_graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
         workspace_id=WORKSPACE_ID,
         fencing_generation=m3_owned.generation,
     ):
-        for number in range(9, 22):
+        for number in range(9, 26):
             m3.insert(
                 m3_owned.connection,
                 "omnivia_application_audit_events",
@@ -2371,6 +2377,9 @@ def labelled_graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
             ("rel-open-a-hidden", 12, False, ("rec-open-a", "rec-hidden")),
             ("rel-hidden-c", OPEN_NEWEST_US - BASE_US, False, ("rec-hidden", "rec-open-c")),
             ("rel-hidden-ad", 9, True, ("rec-open-a", "rec-open-d")),
+            ("rec-open-f", 7, False, None),
+            ("rec-open-g", 8, False, None),
+            ("rel-hidden-fg", 20, True, ("rec-open-f", "rec-open-g")),
         ),
         start=9,
     ):
@@ -2381,16 +2390,28 @@ def labelled_graph(m3_owned: m2.Owned) -> Iterator[m2.Owned]:
             record_type="knowledge.claim" if endpoint is None else relation,
             recorded_at_us=BASE_US + offset,
             endpoint=None if endpoint is None else (SUPPORTS, *endpoint),
+            endpoint_recorded_at_us=(
+                OPEN_NEWEST_US + 50 if record_id == "rel-hidden-fg" else None
+            ),
             labelled=labelled,
         )
-    seal(m3_owned, record_id="rec-hidden-late", audit_ref="audit-20", recorded_at_us=LATE_US)
+    seal(m3_owned, record_id="rec-hidden-late", audit_ref="audit-23", recorded_at_us=LATE_US)
     chain(
         m3_owned,
         record_id="rec-open-h",
-        audit_ref="audit-21",
+        audit_ref="audit-24",
         length=2,
         first_us=HISTORY_US + 1,
         labelled=False,
+    )
+    chain(
+        m3_owned,
+        record_id="rec-hidden-h",
+        audit_ref="audit-25",
+        length=2,
+        first_us=HISTORY_US + 3,
+        last_supersession_us=OPEN_NEWEST_US + 60,
+        labelled=True,
     )
     holder = upgraded(m3_owned)
     yield holder
@@ -2563,8 +2584,9 @@ def test_a_non_owner_watermark_never_moves_with_a_record_it_cannot_see(
 
     A principal without labels is stated the newest fact it admits -- `rel-hidden-c`'s version
     and endpoint row, admitted although one endpoint is not -- so sealing a record it cannot
-    see tells it nothing. Falsifier: take
-    the workspace-wide watermark for every principal and the non-owner's reads `LATE_US`.
+    see tells it nothing. Falsifiers, one per filter: take the workspace-wide watermark for
+    every principal and the non-owner's reads `LATE_US`; count every endpoint row and it
+    reads `rel-hidden-fg`'s; count every supersession and it reads `rec-hidden-h`'s.
     """
     payload = start("rec-open-a")
     owner, _ = traversed(labelled_graph, payload, principal=LOCAL_PRINCIPAL)
@@ -2618,3 +2640,31 @@ def test_pages_and_tokens_are_the_principals_own(labelled_graph: m2.Owned) -> No
         ERROR_CODE_INVALID_REQUEST,
         message("_MESSAGE_INVALID_INPUT"),
     )
+
+
+def test_a_principal_that_admits_nothing_is_refused_rather_than_failed(
+    graph: m2.Owned,
+) -> None:
+    """Every record in `graph` is on labelled evidence, so a non-owner's view is empty.
+
+    The answer is the ordinary unknown-start refusal for a seed that exists and for one that
+    does not, and the snapshot under that grant holds nothing and states the empty
+    watermark. Falsifier: fold the admitted facts with no default and the read raises
+    instead of answering.
+    """
+    other = production_path(graph, principal=NOT_THE_OWNER)
+    for seed in ("rec-a", "rec-nowhere"):
+        response = refused(other.dispatch(request_for(start(seed))))
+        assert (response.error.code, response.error.message) == (
+            ERROR_CODE_NOT_FOUND,
+            message("_MESSAGE_UNKNOWN_START"),
+        )
+    empty = read_graph_snapshot(
+        graph.connection,
+        workspace_id=WORKSPACE_ID,
+        resolution_instant_us=LATE_ENDPOINT_US + 1_000,
+        label_grant=local_owner_label_grant(
+            principal_id=NOT_THE_OWNER, workspace_id=WORKSPACE_ID, granted_workspace=WORKSPACE_ID
+        ),
+    )
+    assert (dict(empty.records), empty.relations, empty.watermark_us) == ({}, (), 0)

@@ -302,15 +302,22 @@ def read_graph_snapshot(
     else:
         # Only facts about records this grant admits: its own versions, the endpoint rows
         # of relation records it holds, and the supersessions whose replacement it holds.
+        # One iterable with a default, because a grant may admit nothing at all.
         watermark_us = max(
-            *(value.recorded_at_us for value in values),
-            *(int(row[7]) for row in endpoint_rows if (str(row[0]), str(row[1])) in records),
-            *(
-                fact.effective_at_us
-                for fact in supersessions
-                if (fact.governed_record_id, fact.target_version_id) in records
+            (
+                *(value.recorded_at_us for value in values),
+                *(
+                    int(row[7])
+                    for row in endpoint_rows
+                    if (str(row[0]), str(row[1])) in records
+                ),
+                *(
+                    fact.effective_at_us
+                    for fact in supersessions
+                    if (fact.governed_record_id, fact.target_version_id) in records
+                ),
             ),
-            0,
+            default=0,
         )
     return GraphSnapshot(
         watermark_us=watermark_us,
