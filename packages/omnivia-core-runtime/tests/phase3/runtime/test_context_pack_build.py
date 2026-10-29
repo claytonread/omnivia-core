@@ -228,6 +228,12 @@ def owned(tmp_path: Path) -> Iterator[m2.Owned]:
     Tombstoned, it is removed by the tombstone stage of the same chain every other
     exclusion below runs through, identically in every run, so every candidate any test
     reasons about is one that test wrote.
+
+    Its `group.engineering` label is **withdrawn** in the same write. Every governed version
+    this file seals links `evd-0001`, and the governed partitions are the caller's label
+    view, so left labelled every record here would vanish for a non-owner and the L0 cases
+    below would measure two stages at once. A record on labelled evidence is sealed only
+    where the L2 label view is the thing measured (`seed_restricted_record`).
     """
     path = tmp_path / "workspace.sqlite"
     materialise_phase0_baseline(path)
@@ -249,6 +255,16 @@ def owned(tmp_path: Path) -> Iterator[m2.Owned]:
                 provenance_sequence=2,
                 action="tombstoned",
                 tombstoned_observation=1,
+            ),
+        )
+        m2.insert(
+            holder.connection,
+            m2.LABELS,
+            m2.row_for(
+                m2.LABELS,
+                label_event_id="lbl-0001-withdrawn",
+                label_sequence=2,
+                label_action="withdrawn",
             ),
         )
     yield holder
@@ -635,6 +651,15 @@ def frontier_identities(
         else:
             identities.add((candidate.partition, candidate.record_id, candidate.version))
     return identities
+
+
+def partition(freeze: ContextPackFreeze, name: str) -> set[tuple[str, str, str]]:
+    """One partition of a frozen frontier, read off its manifest."""
+    return {
+        identity
+        for identity in frontier_identities(freeze.manifest)
+        if identity[0] == name
+    }
 
 
 def selected_identities(result: ContextPackBuildResult) -> set[tuple[str, str, str]]:
@@ -1303,10 +1328,11 @@ def test_the_acl_stage_runs_before_the_freeze_and_narrows_the_frontier(
 
     assert identity in frontier_identities(admitted.manifest)
     # And the difference between the two frontiers is exactly that one candidate, so the
-    # grant is what moved and nothing else did.
+    # grant is what moved and nothing else did -- beside the history partition, which the
+    # same principal change withholds through the view grant (F3, below).
     assert frontier_identities(admitted.manifest) - frontier_identities(
         excluded.manifest
-    ) == {identity}
+    ) == {identity} | partition(admitted, CONTEXT_PACK_CANDIDATE_PARTITION_HISTORY)
 
 
 def test_no_unauthorized_candidate_reaches_ranking_or_assembly(
@@ -1485,6 +1511,165 @@ def test_f2_one_unauthorized_candidate_ranked_last_and_dropped_on_the_budget_is_
             observed.validated[2],
             expected_authorized_candidate_set=honest_manifest,
         )
+
+
+# --- F3: the governed partitions are the caller's label view -------------------
+
+#: A query `gt.seal`'s fixed content matches, so the owner's pack selects `rec-restricted`
+#: rather than only freezing it. `gt.chain`'s versions carry the same content, so the leak
+#: checks below are on the record's identity, which no other record shares.
+RESTRICTED_QUERY = "graph fixture"
+RESTRICTED_IDENTITY = (
+    CONTEXT_PACK_CANDIDATE_PARTITION_RECORDS,
+    "rec-restricted",
+    "ver-rec-restricted",
+)
+
+
+def seed_restricted_record(holder: m2.Owned) -> None:
+    """`rec-restricted`: one sealed governed version whose only evidence is labelled.
+
+    Sealed over M2's second evidence chain, which `gt.seal(labelled=False)` links and which
+    this file then labels `RESTRICTED_LABEL` -- because `owned` withdraws `evd-0001`'s label
+    and every other record here sits on that. The projection is brought level again, since
+    the new artifact moves the authoritative checkpoint.
+    """
+    gt.seed_unlabelled_evidence(holder)
+    m2.write(
+        holder,
+        m2.LABELS,
+        label_event_id="lbl-second",
+        evidence_id="evd-second",
+        permission_label=RESTRICTED_LABEL,
+    )
+    seed_audit(holder, "audit-rec-restricted")
+    gt.seal(
+        holder,
+        record_id="rec-restricted",
+        audit_ref="audit-rec-restricted",
+        recorded_at_us=BASE_US + 5,
+        labelled=False,
+    )
+    project(holder)
+
+
+def test_a_restricted_governed_version_is_in_no_partition_of_a_non_owner_pack(
+    standard: m2.Owned, observed: Observed
+) -> None:
+    """The owner's pack selects `rec-restricted`; a non-owner's never holds a byte of it.
+
+    The complement is the first dispatch, so the negative cannot pass on a record that is
+    simply not there: same storage, same query, the local owner, and the version is ranked,
+    selected and returned. Then the non-owner: not on the frozen frontier, not in the
+    manifest, and its id nowhere on the wire -- no record, citation or omission.
+    The two record partitions differ by that one version, so the grant is what moved.
+
+    Falsifier: read `records` without the grant, as before UI29.Q27, and the non-owner's
+    pack ranks the version over the same frontier the owner's does.
+    """
+    seed_restricted_record(standard)
+    payload = build_input(query=RESTRICTED_QUERY)
+
+    owner = pack(production_path(standard).dispatch(request_for(payload)))
+    assert RESTRICTED_IDENTITY in selected_identities(owner)
+
+    foreign = production_path(
+        standard,
+        session=production_session(principal=FOREIGN_PRINCIPAL),
+        principal=FOREIGN_PRINCIPAL,
+    ).dispatch(request_for(payload))
+    admitted, excluded = observed.freezes
+    assert RESTRICTED_IDENTITY not in frontier_identities(excluded.manifest)
+    assert "rec-restricted" not in {
+        value.record.provenance.identity.record_id
+        for value in (*excluded.frontier.records, *excluded.frontier.history)
+    }
+    assert "rec-restricted" not in wire_text(foreign)
+    assert partition(admitted, CONTEXT_PACK_CANDIDATE_PARTITION_RECORDS) - partition(
+        excluded, CONTEXT_PACK_CANDIDATE_PARTITION_RECORDS
+    ) == {RESTRICTED_IDENTITY}
+
+
+def test_an_unlabelled_current_partition_is_the_same_for_everyone(
+    standard: m2.Owned, observed: Observed
+) -> None:
+    """Over records on readable evidence, both principals freeze and return one answer.
+
+    `standard`'s three current versions all sit on `evd-0001`, whose label `owned`
+    withdraws: the label view admits them for every principal, and the grant changes
+    nothing a caller selects.
+    """
+    owner = pack(production_path(standard).dispatch(request_for(build_input())))
+    foreign = pack(
+        production_path(
+            standard,
+            session=production_session(principal=FOREIGN_PRINCIPAL),
+            principal=FOREIGN_PRINCIPAL,
+        ).dispatch(request_for(build_input()))
+    )
+    admitted, excluded = observed.freezes
+    assert admitted.frontier.records == excluded.frontier.records
+    assert partition(admitted, CONTEXT_PACK_CANDIDATE_PARTITION_RECORDS) == {
+        (CONTEXT_PACK_CANDIDATE_PARTITION_RECORDS, "rec-alpha", "ver-rec-alpha"),
+        (CONTEXT_PACK_CANDIDATE_PARTITION_RECORDS, "rec-beta", "ver-rec-beta"),
+        (
+            CONTEXT_PACK_CANDIDATE_PARTITION_RECORDS,
+            "rec-corrected",
+            "ver-rec-corrected-2",
+        ),
+    }
+    assert selected_content(foreign) == selected_content(owner)
+
+
+def test_the_history_partition_is_the_local_owners_alone(
+    standard: m2.Owned, observed: Observed
+) -> None:
+    """`ver-rec-corrected-1` is frontier for the owner and absent for anyone else.
+
+    It is unlabelled, so the label view alone would admit it; what withholds it is the view
+    grant `memory.list` applies, which refuses the history view to every principal but the
+    local owner. The owner's freeze is the complement, so the negative is not an empty
+    history partition by accident.
+    """
+    production_path(standard).dispatch(request_for(build_input()))
+    foreign = production_path(
+        standard,
+        session=production_session(principal=FOREIGN_PRINCIPAL),
+        principal=FOREIGN_PRINCIPAL,
+    ).dispatch(request_for(build_input()))
+    admitted, excluded = observed.freezes
+
+    assert partition(admitted, CONTEXT_PACK_CANDIDATE_PARTITION_HISTORY) == {
+        (
+            CONTEXT_PACK_CANDIDATE_PARTITION_HISTORY,
+            "rec-corrected",
+            "ver-rec-corrected-1",
+        )
+    }
+    assert excluded.frontier.history == ()
+    assert partition(excluded, CONTEXT_PACK_CANDIDATE_PARTITION_HISTORY) == set()
+    assert "ver-rec-corrected-1" not in wire_text(foreign)
+
+
+def test_a_principal_whose_label_view_is_empty_is_answered_rather_than_failed(
+    owned: m2.Owned, observed: Observed
+) -> None:
+    """Nothing on the frontier at all for a non-owner, and still an answer, not a 500.
+
+    `owned`'s only evidence is tombstoned and `rec-restricted` and its artifact are
+    labelled, so a non-owner's L0 and L2 partitions are both empty.
+    """
+    seed_restricted_record(owned)
+    result = pack(
+        production_path(
+            owned,
+            session=production_session(principal=FOREIGN_PRINCIPAL),
+            principal=FOREIGN_PRINCIPAL,
+        ).dispatch(request_for(build_input(query=RESTRICTED_QUERY)))
+    )
+    assert observed.freeze.manifest.candidates == ()
+    assert result.records == ()
+    assert result.evidence == ()
 
 
 # --- 4. freshness: refused, not reported --------------------------------------

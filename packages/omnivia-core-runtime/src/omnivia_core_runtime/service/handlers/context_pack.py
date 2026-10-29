@@ -24,18 +24,20 @@ security property rather than a convenience:
    instant it attests are one value rather than two that agree by rounding;
 5. read the whole snapshot at that instant under **one SQLite read transaction**: the
    authoritative checkpoint, the contributing projection's readiness, the projection's
-   active build, every evidence candidate, the current canonical governed view and the
-   history view. Six reads, one database state. Each of them opens its own read-only
-   authorizer fence inside that transaction; the fence is the narrower guarantee that no
-   statement can write, and the transaction is the snapshot;
+   active build, every evidence candidate, and the current canonical and history governed
+   views as the caller's evidence-label view -- the history view for the local owner only,
+   as `memory.list` grants it. Six reads, one database state. Each of them opens its own
+   read-only authorizer fence inside that transaction; the fence is the narrower guarantee
+   that no statement can write, and the transaction is the snapshot;
 6. **refuse a missing or lagging contributing projection.** Reporting staleness is not
    enough for this operation: the pack states its own freshness, and a pack whose
    freshness says the material it ranked over was behind the write model is
    known-invalid at the instant it is sealed;
 7. apply the authorization chain, all of it, before anything is frozen -- the
    evidence-label grant and `authorized_frontier`'s workspace/ACL/sensitivity/tombstone/
-   temporal filters for L0, the governed resolver's view/governance/temporal narrowing
-   plus the request's own `record_type` and `domain_scope` selectors for L2;
+   temporal filters for L0; for L2 the same grant, already applied by the snapshot's
+   `read_authorized_memory_snapshot`, the governed resolver's view/governance/temporal
+   narrowing, and the request's own `record_type` and `domain_scope` selectors;
 8. **freeze**, in `storage/context_pack.py`, which produces the frozen frontier *and*
    the out-of-band manifest from the frozen members, before the first ranking or
    selection decision;
@@ -105,6 +107,7 @@ from omnivia_core.contracts.v1 import (
     validate_context_pack_build_input,
     validate_context_pack_build_result,
 )
+from omnivia_core_runtime.service.handlers.knowledge import LOCAL_OWNER_VIEW_GRANT
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.storage.context_pack import (
     CONTEXT_PACK_BUILDER_VERSION,
@@ -126,10 +129,8 @@ from omnivia_core_runtime.storage.context_pack import (
     build_context_pack,
     freeze_context_pack_frontier,
 )
-from omnivia_core_runtime.storage.governed import (
-    GovernedRecordValue,
-    read_governed_record_values,
-)
+from omnivia_core_runtime.storage.governed import GovernedRecordValue
+from omnivia_core_runtime.storage.memory import read_authorized_memory_snapshot
 from omnivia_core_runtime.storage.projections.fts import ActiveBuild, active_build
 from omnivia_core_runtime.storage.repository import (
     CONTRIBUTING_PROJECTIONS,
@@ -138,6 +139,7 @@ from omnivia_core_runtime.storage.repository import (
     read_evidence_candidates,
 )
 from omnivia_core_runtime.storage.retrieval import (
+    EvidenceLabelGrant,
     authorized_frontier,
     local_owner_label_grant,
     normalize_query,
@@ -156,21 +158,22 @@ _Produced = TypeVar("_Produced")
 #: authorization chains of step 7 -- rather than taken from a caller or from a fixture. A
 #: change to that retrieval without a change to this constant is the one drift a reviewer
 #: can then actually see.
-CONTEXT_PACK_RETRIEVAL_VERSION: Final = "context-pack.retrieval.authoritative-snapshot.v1"
+CONTEXT_PACK_RETRIEVAL_VERSION: Final = "context-pack.retrieval.authoritative-snapshot.v2"
 
 #: The policies in force over one build of this operation, and their versions.
 #:
 #: Two entries, because this build applies two policies and no more: the Personal-mode
-#: evidence-label grant `storage/retrieval.py` evaluates on every L0 candidate, and the
-#: governed view grant that decides which of 0009's views this operation may resolve. Both
-#: name code in this tree; neither is a placeholder and neither is read from a request. A
-#: pack records the policy versions it was built under, so a third entry here without a
-#: third policy behind it would be exactly the fabricated-but-verifying claim the version
-#: constants above are pinned to prevent.
+#: evidence-label grant `storage/retrieval.py` evaluates on every L0 candidate and every
+#: governed version, and the governed view grant that decides which of 0009's views this
+#: operation may resolve -- the current canonical view for every principal, and history
+#: for the local owner only. Both name code in this tree; neither is a placeholder and
+#: neither is read from a request. A pack records the policy versions it was built under,
+#: so a third entry here without a third policy behind it would be exactly the
+#: fabricated-but-verifying claim the version constants above are pinned to prevent.
 CONTEXT_PACK_POLICY_VERSIONS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "evidence_label_acl": "local-owner.all-labels.v1",
-        "governed_view": "current-canonical-and-history.v1",
+        "governed_view": "current-canonical.history-for-local-owner.v1",
     }
 )
 
@@ -227,9 +230,20 @@ def context_pack_build(context: OperationContext) -> Mapping[str, Any]:
         raise OperationError(ERROR_CODE_INTERNAL_NON_RECOVERABLE, _MESSAGE_NO_STORAGE)
 
     workspace_id = context.workspace_id
+    # The L0 and L2 authorization grant. `configured_principal` is left at the constant in
+    # `storage/retrieval.py` rather than passed from this context: comparing the session's
+    # own principal with itself is not a check, and it would admit every principal.
+    grant = local_owner_label_grant(
+        principal_id=context.principal,
+        workspace_id=workspace_id,
+        granted_workspace=workspace_id,
+    )
     resolved_at_us, resolution = _instant()
     snapshot = _snapshot(
-        connection, workspace_id=workspace_id, resolution_instant_us=resolved_at_us
+        connection,
+        workspace_id=workspace_id,
+        resolution_instant_us=resolved_at_us,
+        label_grant=grant,
     )
 
     # Refused, not reported. `ContextPackBuildResult` does carry a freshness statement, so
@@ -255,14 +269,7 @@ def context_pack_build(context: OperationContext) -> Mapping[str, Any]:
             retry_class=RETRY_CLASS_RETRYABLE_AFTER_DELAY,
         )
 
-    # The L0 authorization chain. `configured_principal` is left at the constant in
-    # `storage/retrieval.py` rather than passed from this context: comparing the session's
-    # own principal with itself is not a check, and it would admit every principal.
-    grant = local_owner_label_grant(
-        principal_id=context.principal,
-        workspace_id=workspace_id,
-        granted_workspace=workspace_id,
-    )
+    # The L0 authorization chain.
     frontier = authorized_frontier(
         snapshot.evidence,
         workspace_id=workspace_id,
@@ -435,7 +442,11 @@ class _Snapshot:
 
 
 def _snapshot(
-    connection: Any, *, workspace_id: str, resolution_instant_us: int
+    connection: Any,
+    *,
+    workspace_id: str,
+    resolution_instant_us: int,
+    label_grant: EvidenceLabelGrant,
 ) -> _Snapshot:
     """Every fact this build needs, read in one transaction at one instant.
 
@@ -453,6 +464,13 @@ def _snapshot(
     The readiness comparison is made here, inside the snapshot, rather than re-asked
     later: a projection that moved between the read and the refusal would make the pack's
     freshness statement describe a database state this answer was never built from.
+
+    **Both governed partitions are the caller's label view.** They are read through
+    `read_authorized_memory_snapshot` under `label_grant`, the view `memory.search` and
+    `graph.traverse` answer from, so a version whose supporting evidence carries a label the
+    grant does not hold is in no partition, no manifest and no omission. History is read for
+    a grant holding every label and is empty for any other, because `memory.list` refuses the
+    history view to every principal but the local owner.
     """
     connection.execute("BEGIN")
     try:
@@ -465,17 +483,26 @@ def _snapshot(
         )
         build = active_build(connection, workspace_id=workspace_id)
         evidence = read_evidence_candidates(connection, workspace_id=workspace_id)
-        records = read_governed_record_values(
+        records = read_authorized_memory_snapshot(
             connection,
             workspace_id=workspace_id,
             resolution_instant_us=resolution_instant_us,
             view=CONTENT_VIEW,
+            label_grant=label_grant,
+        ).values
+        authorized_views = (
+            LOCAL_OWNER_VIEW_GRANT if label_grant.all_labels else frozenset()
         )
-        history = read_governed_record_values(
-            connection,
-            workspace_id=workspace_id,
-            resolution_instant_us=resolution_instant_us,
-            view=HISTORY_VIEW,
+        history = (
+            read_authorized_memory_snapshot(
+                connection,
+                workspace_id=workspace_id,
+                resolution_instant_us=resolution_instant_us,
+                view=HISTORY_VIEW,
+                label_grant=label_grant,
+            ).values
+            if HISTORY_VIEW in authorized_views
+            else ()
         )
     except BaseException:
         connection.execute("ROLLBACK")
