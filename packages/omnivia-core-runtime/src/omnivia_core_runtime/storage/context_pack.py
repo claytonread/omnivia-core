@@ -68,17 +68,20 @@ handler must perform it, in one explicit read transaction, before calling the fr
     readiness  = projection_readiness(connection, workspace_id=..., source_checkpoint=...)
     build      = active_build(connection, workspace_id=...)      # storage/projections/fts
     evidence   = read_evidence_candidates(connection, workspace_id=...)
-    current    = read_governed_record_values(connection, ..., view="current_canonical")
-    history    = read_governed_record_values(connection, ..., view="history")
+    current    = read_authorized_memory_snapshot(connection, ..., view="current_canonical",
+                                                 label_grant=grant)
+    history    = read_authorized_memory_snapshot(connection, ..., view="history",
+                                                 label_grant=grant)  # local owner only
     connection.execute("COMMIT")
 
-Every one of those reads already states a total `ORDER BY` and already runs inside
-`authorised(connection, mutations=False, ddl=False)`; `resolve_governed_versions` already
-declines to end a transaction it did not open, which is what lets all six share one
-snapshot. The handler then applies the authorization chain that is likewise already
-written -- `local_owner_label_grant` and `authorized_frontier` for L0, the resolver's own
-view/governance/temporal narrowing plus the request's `record_type` and `domain_scope`
-selectors for L2 -- and hands the surviving material here. Nothing below sees anything
+Every one of those reads already states a total `ORDER BY` and runs inside
+`authorised(connection, mutations=False, ddl=False)`; each declines to end a transaction it
+did not open, which is what lets all six share one snapshot. The two governed reads are
+the caller's evidence-label view, never the ungranted `read_governed_record_values`, and
+history is read for the local owner alone. The handler then applies the rest of the
+authorization chain -- `authorized_frontier` under the same `local_owner_label_grant` for
+L0, the request's `record_type` and `domain_scope` selectors for L2 -- and hands the
+surviving material here. Nothing below sees anything
 else.
 
 **`context_models` is empty, and it is empty for a stated reason.** Migration 0009 admits

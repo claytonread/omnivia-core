@@ -1648,7 +1648,12 @@ def test_the_history_partition_is_the_local_owners_alone(
     }
     assert excluded.frontier.history == ()
     assert partition(excluded, CONTEXT_PACK_CANDIDATE_PARTITION_HISTORY) == set()
-    assert "ver-rec-corrected-1" not in wire_text(foreign)
+    # Not a whole-wire check: a selected `ver-rec-corrected-2` names its predecessor in
+    # `provenance.identity.supersedes`, as `memory.get` does for the same principal.
+    assert not any(
+        omission.path is not None and "ver-rec-corrected-1" in omission.path
+        for omission in pack(foreign).omissions
+    )
 
 
 def test_a_principal_whose_label_view_is_empty_is_answered_rather_than_failed(

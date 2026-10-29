@@ -109,6 +109,7 @@ from omnivia_core.contracts.v1 import (
 )
 from omnivia_core_runtime.service.handlers.knowledge import LOCAL_OWNER_VIEW_GRANT
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
+from omnivia_core_runtime.storage.connection import authorised
 from omnivia_core_runtime.storage.context_pack import (
     CONTEXT_PACK_BUILDER_VERSION,
     CONTEXT_PACK_FRESHNESS_PROJECTION_ID,
@@ -483,27 +484,29 @@ def _snapshot(
         )
         build = active_build(connection, workspace_id=workspace_id)
         evidence = read_evidence_candidates(connection, workspace_id=workspace_id)
-        records = read_authorized_memory_snapshot(
-            connection,
-            workspace_id=workspace_id,
-            resolution_instant_us=resolution_instant_us,
-            view=CONTENT_VIEW,
-            label_grant=label_grant,
-        ).values
         authorized_views = (
             LOCAL_OWNER_VIEW_GRANT if label_grant.all_labels else frozenset()
         )
-        history = (
-            read_authorized_memory_snapshot(
-                connection,
+        # The label view's identity phase opens no fence of its own, so it is given one.
+        with authorised(connection, mutations=False, ddl=False) as fenced:
+            records = read_authorized_memory_snapshot(
+                fenced,
                 workspace_id=workspace_id,
                 resolution_instant_us=resolution_instant_us,
-                view=HISTORY_VIEW,
+                view=CONTENT_VIEW,
                 label_grant=label_grant,
             ).values
-            if HISTORY_VIEW in authorized_views
-            else ()
-        )
+            history = (
+                read_authorized_memory_snapshot(
+                    fenced,
+                    workspace_id=workspace_id,
+                    resolution_instant_us=resolution_instant_us,
+                    view=HISTORY_VIEW,
+                    label_grant=label_grant,
+                ).values
+                if HISTORY_VIEW in authorized_views
+                else ()
+            )
     except BaseException:
         connection.execute("ROLLBACK")
         raise
