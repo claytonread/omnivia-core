@@ -327,6 +327,12 @@ def test_the_owners_label_view_reads_application_records_as_the_governed_view(
     version = move("candidate.approve", record_id, move("knowledge.propose", record_id, version))
     for number in (1, 2):
         version = move("record.supersede", record_id, version, s2._memory_input(f"owner readers replacement {number}"))
+    # Valid throughout and replaced twice: in the one-microsecond run its versions share an
+    # instant with their replacements.
+    record_id, version = create("replaced", labelled)
+    version = move("candidate.approve", record_id, move("knowledge.propose", record_id, version))
+    for number in (1, 2):
+        version = move("record.supersede", record_id, version, s2._memory_input(f"owner readers plain replacement {number}"))
     record_id, version = create("future-valid", labelled, proposed_valid_from="2099-01-01T00:00:00Z")
     version = move("candidate.approve", record_id, move("knowledge.propose", record_id, version))
     move("record.supersede", record_id, version, s2._memory_input("owner readers future replacement"))

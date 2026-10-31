@@ -1471,6 +1471,29 @@ def _future_valid_superseded(holder: m2.Owned) -> None:
     )
 
 
+def _replaced_in_its_own_microsecond(holder: m2.Owned) -> None:
+    """A correction recorded in its source's microsecond, the source in the later stream.
+
+    Precedence would pick the source, so at that instant only the replacement rule
+    (effective at, not after, the instant) keeps it out of the current view.
+    """
+    gr.seal_accepted(
+        holder,
+        assembly_id="assembly-late-stream",
+        version_id="version-late-stream",
+        audit_ref="audit-3",
+        recorded_at_us=gr.BASE_US + 10,
+        digest=m3.DIGEST_B,
+    )
+    m3.seed_corrected_version(
+        holder,
+        source_version_id="version-late-stream",
+        target_recorded_at_us=gr.BASE_US + 10,
+        audit_ref="audit-2",
+        bootstrap=False,
+    )
+
+
 def _extracted(holder: m2.Owned) -> None:
     """An extraction-run candidate, with no audit stream, beside an accepted version."""
     m3.seed_extracted_candidate(holder)
@@ -1499,6 +1522,7 @@ def _extracted(holder: m2.Owned) -> None:
         _multi_label,
         _policy_accepted,
         _future_valid_superseded,
+        _replaced_in_its_own_microsecond,
     ],
     ids=lambda seed: seed.__name__,
 )
