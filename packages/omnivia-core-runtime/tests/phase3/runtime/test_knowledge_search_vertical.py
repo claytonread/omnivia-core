@@ -57,6 +57,7 @@ from typing import Any
 
 import pytest
 import test_blobs_staged_sources_and_evidence_migration as m2
+import test_governed_resolution as gr
 import test_governed_truth_and_relations_migration as m3
 import test_v06_5_s2_memory_family as s2
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
@@ -1173,48 +1174,86 @@ CANONICAL_MATCHES = frozenset(
 CANONICAL_FRONTIER = CANONICAL_MATCHES | {"record-1"}
 
 
-def test_the_owners_label_view_reads_exactly_the_governed_view(stocked: m2.Owned) -> None:
-    """For the local owner, the label-view reader gives the governed reader's record values.
+#: Every table holding an instant the two readers resolve against.
+_READER_INSTANT_TABLES = (
+    m3.ASSEMBLIES,
+    m3.EVENTS,
+    m3.SUPERSESSIONS,
+    "omnivia_application_claim_lineage",
+    "omnivia_application_governance_transitions",
+)
+_EVERY_VIEW = (
+    None,
+    GOVERNED_RECORD_VIEW_CURRENT_CANONICAL,
+    GOVERNED_RECORD_VIEW_CANDIDATES,
+    GOVERNED_RECORD_VIEW_HISTORY,
+)
+
+
+def assert_owner_readers_agree(
+    connection: Any,
+) -> dict[str | None, set[tuple[str, str]]]:
+    """The local owner's label view reads the governed view; returns what each view held.
 
     `memory.search` and `knowledge.search` moved from `read_governed_record_values` to
     `read_authorized_memory_snapshot` under the session principal's label grant (e151184c).
-    The local owner holds every label, so on this workspace -- 0009-seeded legacy records
-    upgraded through every migration -- the two readers must agree, value for value, in
-    every view at every instant a stored row names and one microsecond either side of it.
-    A label-view reader that dropped, added or altered an owner-visible version fails here.
+    The local owner holds every label, so the two must agree value for value, in every view,
+    at every instant a stored row names and one microsecond either side of it -- but for
+    the one declared change: `candidates` leaves out each version a settled application
+    transition moved on from.
     """
     grant = local_owner_label_grant(
         principal_id=LOCAL_PRINCIPAL,
         workspace_id=STORAGE_WORKSPACE_ID,
         granted_workspace=STORAGE_WORKSPACE_ID,
     )
-    connection = stocked.connection
-    stored = {
-        instant
-        for table in (m3.ASSEMBLIES, m3.EVENTS)
-        for column in [row[1] for row in connection.execute(f"PRAGMA table_info({table})") if row[1].endswith("_us")]
-        for (instant,) in connection.execute(f"SELECT DISTINCT {column} FROM {table} WHERE {column} IS NOT NULL")
-    }
-    instants = sorted({instant + step for instant in stored | {NOT_YET_US} for step in (-1, 0, 1)})
-    views = (
-        None,
-        GOVERNED_RECORD_VIEW_CURRENT_CANONICAL,
-        GOVERNED_RECORD_VIEW_CANDIDATES,
-        GOVERNED_RECORD_VIEW_HISTORY,
-    )
+    stored = {NOT_YET_US}
+    for table in _READER_INSTANT_TABLES:
+        columns = [
+            row[1]
+            for row in connection.execute(f"PRAGMA table_info({table})")
+            if row[1].endswith("_us")
+        ]
+        assert columns, table  # a misnamed table would sample nothing, silently
+        for column in columns:
+            stored |= {
+                instant
+                for (instant,) in connection.execute(
+                    f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL"
+                )
+            }
+    instants = sorted({instant + step for instant in stored for step in (-1, 0, 1)})
 
     def identity(value: Any) -> tuple[str, str]:
-        return (value.record.provenance.identity.record_id, value.record.provenance.identity.version)
+        return (
+            value.record.provenance.identity.record_id,
+            value.record.provenance.identity.version,
+        )
 
-    seen: dict[str | None, set[tuple[str, str]]] = {view: set() for view in views}
+    seen: dict[str | None, set[tuple[str, str]]] = {view: set() for view in _EVERY_VIEW}
     for instant in instants:
-        for view in views:
+        moved_on = {
+            version
+            for (version,) in connection.execute(
+                "SELECT source_record_version_id FROM omnivia_application_governance_transitions "
+                "WHERE workspace_id = ? AND settled_at_us <= ?",
+                (STORAGE_WORKSPACE_ID, instant),
+            )
+        }
+        for view in _EVERY_VIEW:
             governed = sorted(
                 read_governed_record_values(
-                    connection, workspace_id=STORAGE_WORKSPACE_ID, resolution_instant_us=instant, view=view
+                    connection,
+                    workspace_id=STORAGE_WORKSPACE_ID,
+                    resolution_instant_us=instant,
+                    view=view,
                 ),
                 key=identity,
             )
+            if view == GOVERNED_RECORD_VIEW_CANDIDATES:
+                governed = [
+                    value for value in governed if identity(value)[1] not in moved_on
+                ]
             authorized = sorted(
                 read_authorized_memory_snapshot(
                     connection,
@@ -1227,10 +1266,108 @@ def test_the_owners_label_view_reads_exactly_the_governed_view(stocked: m2.Owned
             )
             assert authorized == governed, (instant, view)
             seen[view] |= {identity(value) for value in governed}
+    return seen
 
-    # Not vacuous: the instants span the fixture, and every view held versions somewhere.
-    assert instants[0] < STORAGE_BASE_US < NOT_YET_US < instants[-1] and all(seen.values())
-    assert {record_id for record_id, _ in seen[None]} >= CANONICAL_FRONTIER | {"rec-stale", "rec-early"}
+
+def test_the_owners_label_view_reads_exactly_the_governed_view(
+    stocked: m2.Owned,
+) -> None:
+    """e151184c's owner claim, on 0009-seeded legacy records upgraded through every migration."""
+    seen = assert_owner_readers_agree(stocked.connection)
+    assert all(seen.values())
+    assert {record_id for record_id, _ in seen[None]} >= CANONICAL_FRONTIER | {
+        "rec-stale",
+        "rec-early",
+    }
+
+
+def _same_microsecond(holder: m2.Owned) -> None:
+    for assembly_id, version_id, audit_ref, digest in (
+        ("assembly-zeta", "version-zeta", "audit-2", m3.DIGEST_B),
+        ("assembly-alpha", "version-alpha", "audit-3", "sha256:" + "6" * 64),
+    ):
+        gr.seal_accepted(
+            holder,
+            assembly_id=assembly_id,
+            version_id=version_id,
+            audit_ref=audit_ref,
+            recorded_at_us=gr.BASE_US + 10,
+            digest=digest,
+        )
+
+
+def _two_streams(holder: m2.Owned) -> None:
+    for assembly_id, version_id, audit_ref, ordinal, digest in (
+        (
+            "assembly-earlier-stream",
+            "version-earlier-stream",
+            "audit-2",
+            9_000,
+            m3.DIGEST_B,
+        ),
+        (
+            "assembly-later-stream",
+            "version-later-stream",
+            "audit-3",
+            1,
+            "sha256:" + "6" * 64,
+        ),
+    ):
+        gr.seal_accepted(
+            holder,
+            assembly_id=assembly_id,
+            version_id=version_id,
+            audit_ref=audit_ref,
+            recorded_at_us=gr.BASE_US + 10,
+            ordinal=ordinal,
+            digest=digest,
+        )
+
+
+def _one_stream(holder: m2.Owned) -> None:
+    for assembly_id, version_id, ordinal, digest in (
+        ("assembly-alpha-stream", "version-alpha-stream", 7, m3.DIGEST_B),
+        ("assembly-zeta-stream", "version-zeta-stream", 1, "sha256:" + "6" * 64),
+    ):
+        gr.seal_accepted(
+            holder,
+            assembly_id=assembly_id,
+            version_id=version_id,
+            audit_ref="audit-2",
+            recorded_at_us=gr.BASE_US + 10,
+            ordinal=ordinal,
+            digest=digest,
+        )
+
+
+def _edge_before_target(holder: m2.Owned) -> None:
+    gr.seal_correction_recorded_early(
+        holder,
+        edge_recorded_at_us=gr.BASE_US + 20,
+        target_recorded_at_us=gr.BASE_US + 30,
+    )
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [_same_microsecond, _two_streams, _one_stream, _edge_before_target],
+    ids=lambda seed: seed.__name__,
+)
+def test_the_owners_label_view_resolves_competing_versions_as_the_governed_view(
+    owned: m2.Owned, seed: Any
+) -> None:
+    """The precedence and replacement-instant rules the label view's frontier restates.
+
+    `test_governed_resolution.py` lane C 10, 14, 15 and 16 pin them for the governed
+    resolver; none of their shapes is in `stocked`. Seeded through 0009 and upgraded the way
+    `stocked` is.
+    """
+    seed(owned)
+    holder = upgraded(owned)
+    try:
+        assert assert_owner_readers_agree(holder.connection)[None]
+    finally:
+        holder.connection.close()
 
 
 def request_for(operation: str, payload: Any, **overrides: Any) -> RequestEnvelope:

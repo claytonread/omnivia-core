@@ -10,12 +10,14 @@ dispatchers, and read back through the production application path.
 from __future__ import annotations
 
 import types
+from datetime import UTC, datetime
 
 import pytest
 import test_governed_truth_and_relations_migration as m3
 import test_knowledge_search_vertical as kv
 import test_v06_5_s2_memory_family as s2
 import test_v06_5_s4_governance_family as s4
+from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service.application import (
     KNOWLEDGE_SEARCH_OPERATION,
     MEMORY_SEARCH_OPERATION,
@@ -187,3 +189,69 @@ def test_only_the_local_owner_may_name_the_candidates_or_history_view(
             kv.request_for(operation, payload)
         )
     )
+
+
+def test_the_owners_label_view_reads_application_records_as_the_governed_view(
+    owned: m3.m2.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """e151184c's owner claim on what today's writers make, which `stocked` never holds.
+
+    `memory.create` records on labelled and unlabelled evidence, taken through propose,
+    approve, reject and two supersedes, each write a second after the one before, so every
+    settled transition and replacement has its own instant to read either side of.
+
+    Falsifier: hydrate the label view without its application transitions, and the owner's
+    read of an approved record fails instead of matching the governed view.
+    """
+    clock = FakeClock(wall=datetime.fromtimestamp(1_900_000_000, tz=UTC))
+    # s2's and s4's dispatchers each make their own fixed clock; share one the test advances.
+    monkeypatch.setattr(s2, "FakeClock", lambda wall: clock)
+    monkeypatch.setattr(s4, "FakeClock", lambda wall: clock)
+    m3.m2.seed_chain(owned)
+    m3.m2.write(owned, m3.m2.EVIDENCE, **m3.m2.UNIQUE_IDS[m3.m2.EVIDENCE])
+    memory, governance = s4._dispatchers(owned, tag="owner-readers")
+    steps = iter(range(100))
+
+    def create(tag: str, source: dict[str, object] | None) -> tuple[str, str]:
+        clock.advance_wall(1)
+        text = f"owner readers {tag}"
+        created = memory.dispatch(
+            s2._request(
+                "memory.create",
+                s2._memory_input(text) if source is None else s2._available_memory_input(text, source),
+                request_id=f"req-owner-readers-{tag}",
+                idempotency_key=f"idem-owner-readers-{tag}",
+            )
+        )
+        assert isinstance(created, SuccessResponseEnvelope), created
+        identity = created.result["record"]["provenance"]["identity"]
+        return identity["record_id"], identity["version"]
+
+    def move(operation: str, record_id: str, version: str, replacement: dict[str, object] | None = None) -> str:
+        clock.advance_wall(1)
+        moved = s4._transition(
+            governance,
+            operation=operation,
+            record_id=record_id,
+            version=version,
+            tag=f"owner-readers-{next(steps)}",
+            replacement=replacement,
+        )
+        return str(s4._identity(moved, "updated")["version"])
+
+    labelled = s2._seeded_source()
+    for tag, source in (("labelled", labelled), ("unlabelled", {**labelled, "source_id": "doc-2"})):
+        record_id, version = create(tag, source)
+        move("candidate.approve", record_id, move("knowledge.propose", record_id, version))
+    record_id, version = create("superseded", labelled)
+    version = move("candidate.approve", record_id, move("knowledge.propose", record_id, version))
+    for number in (1, 2):
+        version = move("record.supersede", record_id, version, s2._memory_input(f"owner readers replacement {number}"))
+    record_id, version = create("rejected", labelled)
+    move("candidate.reject", record_id, move("knowledge.propose", record_id, version))
+    record_id, version = create("proposed", None)
+    move("knowledge.propose", record_id, version)
+    create("pending", labelled)
+
+    seen = kv.assert_owner_readers_agree(owned.connection)
+    assert all(seen.values())
