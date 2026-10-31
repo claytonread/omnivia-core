@@ -87,6 +87,7 @@ from omnivia_core_runtime.service.operations import (
 )
 from omnivia_core_runtime.storage import retrieval as retrieval_module
 from omnivia_core_runtime.storage.governed import read_governed_record_values
+from omnivia_core_runtime.storage.memory import read_authorized_memory_snapshot
 from omnivia_core_runtime.storage.projections.fts import session_search_projection
 from omnivia_core_runtime.storage.retrieval import (
     GOVERNED_FRONTIER_FILTERS,
@@ -94,6 +95,7 @@ from omnivia_core_runtime.storage.retrieval import (
     GovernedFrontier,
     governed_order_key,
     governed_search_text,
+    local_owner_label_grant,
     rank_governed,
 )
 
@@ -1169,6 +1171,66 @@ CANONICAL_MATCHES = frozenset(
 #: the query, at ranking -- which is the distinction between a filter and a selection, and
 #: the reason the two sets are named separately rather than one being reused for both.
 CANONICAL_FRONTIER = CANONICAL_MATCHES | {"record-1"}
+
+
+def test_the_owners_label_view_reads_exactly_the_governed_view(stocked: m2.Owned) -> None:
+    """For the local owner, the label-view reader gives the governed reader's record values.
+
+    `memory.search` and `knowledge.search` moved from `read_governed_record_values` to
+    `read_authorized_memory_snapshot` under the session principal's label grant (e151184c).
+    The local owner holds every label, so on this workspace -- 0009-seeded legacy records
+    upgraded through every migration -- the two readers must agree, value for value, in
+    every view at every instant a stored row names and one microsecond either side of it.
+    A label-view reader that dropped, added or altered an owner-visible version fails here.
+    """
+    grant = local_owner_label_grant(
+        principal_id=LOCAL_PRINCIPAL,
+        workspace_id=STORAGE_WORKSPACE_ID,
+        granted_workspace=STORAGE_WORKSPACE_ID,
+    )
+    connection = stocked.connection
+    stored = {
+        instant
+        for table in (m3.ASSEMBLIES, m3.EVENTS)
+        for column in [row[1] for row in connection.execute(f"PRAGMA table_info({table})") if row[1].endswith("_us")]
+        for (instant,) in connection.execute(f"SELECT DISTINCT {column} FROM {table} WHERE {column} IS NOT NULL")
+    }
+    instants = sorted({instant + step for instant in stored | {NOT_YET_US} for step in (-1, 0, 1)})
+    views = (
+        None,
+        GOVERNED_RECORD_VIEW_CURRENT_CANONICAL,
+        GOVERNED_RECORD_VIEW_CANDIDATES,
+        GOVERNED_RECORD_VIEW_HISTORY,
+    )
+
+    def identity(value: Any) -> tuple[str, str]:
+        return (value.record.provenance.identity.record_id, value.record.provenance.identity.version)
+
+    seen: dict[str | None, set[tuple[str, str]]] = {view: set() for view in views}
+    for instant in instants:
+        for view in views:
+            governed = sorted(
+                read_governed_record_values(
+                    connection, workspace_id=STORAGE_WORKSPACE_ID, resolution_instant_us=instant, view=view
+                ),
+                key=identity,
+            )
+            authorized = sorted(
+                read_authorized_memory_snapshot(
+                    connection,
+                    workspace_id=STORAGE_WORKSPACE_ID,
+                    resolution_instant_us=instant,
+                    view=view,
+                    label_grant=grant,
+                ).values,
+                key=identity,
+            )
+            assert authorized == governed, (instant, view)
+            seen[view] |= {identity(value) for value in governed}
+
+    # Not vacuous: the instants span the fixture, and every view held versions somewhere.
+    assert instants[0] < STORAGE_BASE_US < NOT_YET_US < instants[-1] and all(seen.values())
+    assert {record_id for record_id, _ in seen[None]} >= CANONICAL_FRONTIER | {"rec-stale", "rec-early"}
 
 
 def request_for(operation: str, payload: Any, **overrides: Any) -> RequestEnvelope:
