@@ -1427,6 +1427,50 @@ def _accepted_reviewed(holder: m2.Owned) -> None:
         m3.assembly_row = real
 
 
+def _multi_label(holder: m2.Owned) -> None:
+    """A second label on the one evidence every version cites: the owner still holds both."""
+    m2.write(
+        holder,
+        m2.LABELS,
+        label_event_id="lbl-0002",
+        label_sequence=2,
+        permission_label="group.finance",
+        recorded_at_us=m2.BASE_US + 7,
+    )
+    gr.seal_accepted(
+        holder,
+        assembly_id="assembly-plain",
+        version_id="version-plain",
+        audit_ref="audit-2",
+        recorded_at_us=gr.BASE_US + 10,
+        digest=m3.DIGEST_B,
+    )
+
+
+def _policy_accepted(holder: m2.Owned) -> None:
+    """A version a policy evaluator accepted, so its event names a policy and no actor."""
+    m3.seed_governed_outcome(holder, "accepted", decision_kind="policy_evaluator")
+
+
+def _future_valid_superseded(holder: m2.Owned) -> None:
+    """A version superseded before its window opened: history holds it only once valid."""
+    gr.seal_accepted(
+        holder,
+        assembly_id="assembly-early-window",
+        version_id="version-early-window",
+        audit_ref="audit-2",
+        recorded_at_us=gr.BASE_US + 10,
+        valid_from_us=NOT_YET_US,
+        digest=m3.DIGEST_B,
+    )
+    m3.seed_corrected_version(
+        holder,
+        source_version_id="version-early-window",
+        target_recorded_at_us=gr.BASE_US + 20,
+        bootstrap=False,
+    )
+
+
 def _extracted(holder: m2.Owned) -> None:
     """An extraction-run candidate, with no audit stream, beside an accepted version."""
     m3.seed_extracted_candidate(holder)
@@ -1452,6 +1496,9 @@ def _extracted(holder: m2.Owned) -> None:
         _superseded_windowed,
         _accepted_reviewed,
         _extracted,
+        _multi_label,
+        _policy_accepted,
+        _future_valid_superseded,
     ],
     ids=lambda seed: seed.__name__,
 )

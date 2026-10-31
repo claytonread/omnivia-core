@@ -263,16 +263,18 @@ def test_the_mcp_prefix_is_the_one_the_installation_schema_mints() -> None:
     assert knowledge_handlers._MCP_PRINCIPAL_PREFIX == "mcp-"
 
 
+@pytest.mark.parametrize("step_seconds", [1, 0], ids=["a-second-apart", "one-microsecond"])
 def test_the_owners_label_view_reads_application_records_as_the_governed_view(
-    owned: m3.m2.Owned, monkeypatch: pytest.MonkeyPatch
+    owned: m3.m2.Owned, monkeypatch: pytest.MonkeyPatch, step_seconds: int
 ) -> None:
     """e151184c's owner claim on what today's writers make, which `stocked` never holds.
 
     `memory.create` records on labelled and unlabelled evidence, taken through propose,
     approve, reject and two supersedes, each write a second after the one before, so every
-    settled transition and replacement has its own instant to read either side of. The
-    superseded record's validity window closed before it was superseded, which history
-    must still hold.
+    settled transition and replacement has its own instant to read either side of -- or
+    every write in one microsecond, so a version and its replacement share their instant.
+    One superseded record's validity window closed before it was superseded, and another's
+    had not yet opened; history must hold each exactly while it is valid.
 
     Falsifier: hydrate the label view without its application transitions, and the owner's
     read of an approved record fails instead of matching the governed view.
@@ -287,7 +289,7 @@ def test_the_owners_label_view_reads_application_records_as_the_governed_view(
     steps = iter(range(100))
 
     def create(tag: str, source: dict[str, object] | None, **assertion: str) -> tuple[str, str]:
-        clock.advance_wall(1)
+        clock.advance_wall(step_seconds)
         text = f"owner readers {tag}"
         body = s2._memory_input(text) if source is None else s2._available_memory_input(text, source)
         base_assertion = body["assertion"]
@@ -306,7 +308,7 @@ def test_the_owners_label_view_reads_application_records_as_the_governed_view(
         return identity["record_id"], identity["version"]
 
     def move(operation: str, record_id: str, version: str, replacement: dict[str, object] | None = None) -> str:
-        clock.advance_wall(1)
+        clock.advance_wall(step_seconds)
         moved = s4._transition(
             governance,
             operation=operation,
@@ -325,6 +327,9 @@ def test_the_owners_label_view_reads_application_records_as_the_governed_view(
     version = move("candidate.approve", record_id, move("knowledge.propose", record_id, version))
     for number in (1, 2):
         version = move("record.supersede", record_id, version, s2._memory_input(f"owner readers replacement {number}"))
+    record_id, version = create("future-valid", labelled, proposed_valid_from="2099-01-01T00:00:00Z")
+    version = move("candidate.approve", record_id, move("knowledge.propose", record_id, version))
+    move("record.supersede", record_id, version, s2._memory_input("owner readers future replacement"))
     record_id, version = create("rejected", labelled)
     move("candidate.reject", record_id, move("knowledge.propose", record_id, version))
     record_id, version = create("proposed", None)
