@@ -190,6 +190,7 @@ EXPECTED_ALLOCATION = (
     (76, "0076_chat_message_feedback.sql", "Chat", "candidate"),
     (77, "0077_chat_structured_outputs.sql", "Chat", "candidate"),
     (78, "0078_chat_context_lineage.sql", "Chat", "candidate"),
+    (79, "0079_chat_context_lineage_insert_guard.sql", "Chat", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")

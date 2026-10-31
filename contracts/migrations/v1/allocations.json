@@ -678,6 +678,17 @@
       "sha256": "84c599dd6c0a8ecc1f6e373b05924fa9f4be5ec2d1d1c8392c8dd6badcf60f47",
       "introduced_commit": "dfdb8b0664ddfee3835d4d78ad1768aea6dd8e34",
       "accepted_commit": null
+    },
+    {
+      "number": 79,
+      "filename": "0079_chat_context_lineage_insert_guard.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 78,
+      "sha256": "ae6b5f44a09de0335b9920a4b540fddf3c7c8d94605ede2444235363e2bdd303",
+      "introduced_commit": "b92b8c01bb4633e9b3678414f5573960ce144c83",
+      "accepted_commit": null
     }
   ]
 }
