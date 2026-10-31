@@ -198,7 +198,9 @@ def test_the_owners_label_view_reads_application_records_as_the_governed_view(
 
     `memory.create` records on labelled and unlabelled evidence, taken through propose,
     approve, reject and two supersedes, each write a second after the one before, so every
-    settled transition and replacement has its own instant to read either side of.
+    settled transition and replacement has its own instant to read either side of. The
+    superseded record's validity window closed before it was superseded, which history
+    must still hold.
 
     Falsifier: hydrate the label view without its application transitions, and the owner's
     read of an approved record fails instead of matching the governed view.
@@ -212,13 +214,17 @@ def test_the_owners_label_view_reads_application_records_as_the_governed_view(
     memory, governance = s4._dispatchers(owned, tag="owner-readers")
     steps = iter(range(100))
 
-    def create(tag: str, source: dict[str, object] | None) -> tuple[str, str]:
+    def create(tag: str, source: dict[str, object] | None, **assertion: str) -> tuple[str, str]:
         clock.advance_wall(1)
         text = f"owner readers {tag}"
+        body = s2._memory_input(text) if source is None else s2._available_memory_input(text, source)
+        base_assertion = body["assertion"]
+        assert isinstance(base_assertion, dict)
+        body["assertion"] = {**base_assertion, **assertion}
         created = memory.dispatch(
             s2._request(
                 "memory.create",
-                s2._memory_input(text) if source is None else s2._available_memory_input(text, source),
+                body,
                 request_id=f"req-owner-readers-{tag}",
                 idempotency_key=f"idem-owner-readers-{tag}",
             )
@@ -243,7 +249,7 @@ def test_the_owners_label_view_reads_application_records_as_the_governed_view(
     for tag, source in (("labelled", labelled), ("unlabelled", {**labelled, "source_id": "doc-2"})):
         record_id, version = create(tag, source)
         move("candidate.approve", record_id, move("knowledge.propose", record_id, version))
-    record_id, version = create("superseded", labelled)
+    record_id, version = create("superseded", labelled, proposed_valid_until="2025-01-01T00:00:00Z")
     version = move("candidate.approve", record_id, move("knowledge.propose", record_id, version))
     for number in (1, 2):
         version = move("record.supersede", record_id, version, s2._memory_input(f"owner readers replacement {number}"))

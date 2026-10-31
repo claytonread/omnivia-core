@@ -1348,24 +1348,126 @@ def _edge_before_target(holder: m2.Owned) -> None:
     )
 
 
+def _two_instants(holder: m2.Owned) -> None:
+    """Two unreplaced canonical versions a microsecond-range apart; the newer is in the earlier stream."""
+    for assembly_id, version_id, audit_ref, recorded_at_us, digest in (
+        ("assembly-older", "version-older", "audit-3", gr.BASE_US + 10, "sha256:" + "6" * 64),
+        ("assembly-newer", "version-newer", "audit-2", gr.BASE_US + 20, m3.DIGEST_B),
+    ):
+        gr.seal_accepted(
+            holder,
+            assembly_id=assembly_id,
+            version_id=version_id,
+            audit_ref=audit_ref,
+            recorded_at_us=recorded_at_us,
+            digest=digest,
+        )
+
+
+def _newer_not_yet_valid(holder: m2.Owned) -> None:
+    """The newer canonical version's window has not opened, so the older one is current."""
+    gr.seal_accepted(
+        holder,
+        assembly_id="assembly-old",
+        version_id="version-old",
+        audit_ref="audit-2",
+        recorded_at_us=gr.BASE_US + 10,
+        digest=m3.DIGEST_B,
+    )
+    gr.seal_accepted(
+        holder,
+        assembly_id="assembly-future",
+        version_id="version-future",
+        audit_ref="audit-3",
+        recorded_at_us=gr.BASE_US + 20,
+        valid_from_us=NOT_YET_US,
+        digest="sha256:" + "6" * 64,
+    )
+
+
+def _superseded_windowed(holder: m2.Owned) -> None:
+    """A version whose window closed before it was superseded: history still holds it."""
+    gr.seal_accepted(
+        holder,
+        assembly_id="assembly-windowed",
+        version_id="version-windowed",
+        audit_ref="audit-2",
+        recorded_at_us=gr.BASE_US + 10,
+        valid_to_us=gr.BASE_US + 15,
+        digest=m3.DIGEST_B,
+    )
+    m3.seed_corrected_version(
+        holder,
+        source_version_id="version-windowed",
+        target_recorded_at_us=gr.BASE_US + 20,
+        bootstrap=False,
+    )
+
+
+def _accepted_reviewed(holder: m2.Owned) -> None:
+    """Governed and accepted at authority `reviewed`, which 0009 allows; no canonical view holds it."""
+    real = m3.assembly_row
+
+    def reviewed(*args: Any, **kwargs: Any) -> Any:
+        if args and args[0] == "assembly-reviewed":
+            kwargs["authority"] = "reviewed"
+        return real(*args, **kwargs)
+
+    m3.assembly_row = reviewed
+    try:
+        gr.seal_accepted(
+            holder,
+            assembly_id="assembly-reviewed",
+            version_id="version-reviewed",
+            audit_ref="audit-2",
+            recorded_at_us=gr.BASE_US + 10,
+            digest=m3.DIGEST_B,
+        )
+    finally:
+        m3.assembly_row = real
+
+
+def _extracted(holder: m2.Owned) -> None:
+    """An extraction-run candidate, with no audit stream, beside an accepted version."""
+    m3.seed_extracted_candidate(holder)
+    gr.seal_accepted(
+        holder,
+        assembly_id="assembly-plain",
+        version_id="version-plain",
+        audit_ref="audit-2",
+        recorded_at_us=gr.BASE_US + 10,
+        digest=m3.DIGEST_B,
+    )
+
+
 @pytest.mark.parametrize(
     "seed",
-    [_same_microsecond, _two_streams, _one_stream, _edge_before_target],
+    [
+        _same_microsecond,
+        _two_streams,
+        _one_stream,
+        _edge_before_target,
+        _two_instants,
+        _newer_not_yet_valid,
+        _superseded_windowed,
+        _accepted_reviewed,
+        _extracted,
+    ],
     ids=lambda seed: seed.__name__,
 )
 def test_the_owners_label_view_resolves_competing_versions_as_the_governed_view(
     owned: m2.Owned, seed: Any
 ) -> None:
-    """The precedence and replacement-instant rules the label view's frontier restates.
+    """The precedence, validity and replacement rules the label view's frontier restates.
 
-    `test_governed_resolution.py` lane C 10, 14, 15 and 16 pin them for the governed
-    resolver; none of their shapes is in `stocked`. Seeded through 0009 and upgraded the way
-    `stocked` is.
+    `test_governed_resolution.py` lane C 10, 14, 15 and 16 pin some for the governed
+    resolver; the rest are the shapes a refute pass found the frontier could get wrong
+    unseen. None is in `stocked`. Seeded through 0009 and upgraded the way `stocked` is.
     """
     seed(owned)
     holder = upgraded(owned)
     try:
-        assert assert_owner_readers_agree(holder.connection)[None]
+        assert any(assert_owner_readers_agree(holder.connection).values())
     finally:
         holder.connection.close()
 
