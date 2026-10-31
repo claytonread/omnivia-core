@@ -49,7 +49,8 @@ a window closing between the two is a refusal of a page that was correct when it
 and empty otherwise -- the rule `memory.list` gates on -- so naming `history` cannot
 authorize `history`: the string selects *which* view, and the session principal decides
 whether it may be reached at all. A non-owner naming either view is refused before the read
-with `memory.list`'s own code and message.
+with `memory.list`'s own code and message -- with one recorded exception: an installed-MCP
+principal may name `candidates` on `memory.search` (:data:`MCP_CANDIDATES_VIEW_GRANT`).
 
 **The workspace is the authorized one.** `context.workspace_id` comes from the session grant
 and the endpoint binding, after the seam refused every workspace they disagreed on. Neither
@@ -130,6 +131,17 @@ MAX_RESULT_LIMIT: Final = KNOWLEDGE_SEARCH_DEFAULT_RESULT_LIMIT
 LOCAL_OWNER_VIEW_GRANT: Final[frozenset[str]] = frozenset(
     {GOVERNED_RECORD_VIEW_CANDIDATES, GOVERNED_RECORD_VIEW_HISTORY}
 )
+
+#: The second recorded exception to the owner-only view rule, beside engineering's: owner
+#: decision, 31 Oct 2026, relayed by the Platform session. An installed-MCP principal may
+#: read `candidates` on `memory.search`, so an agent finds the candidate it just authored
+#: (`test_mcp_standalone_authoring_acceptance`). Nothing wider: `history`, `knowledge.search`
+#: and every other non-owner stay refused, and the evidence-label filter still applies, so
+#: the agent's empty label grant keeps labelled candidates from it.
+MCP_CANDIDATES_VIEW_GRANT: Final[frozenset[str]] = frozenset({GOVERNED_RECORD_VIEW_CANDIDATES})
+#: Every installed-MCP principal is minted `mcp-<host>-<hex>`, a prefix the installation
+#: schema enforces, and the principal is the session's, never the request's.
+_MCP_PRINCIPAL_PREFIX: Final = "mcp-"
 
 #: Refusal messages, frozen as constants for the reason every refusal on this path is: a
 #: handler failure becomes a wire `ApiError` a caller reads, and nothing about this server's
@@ -221,7 +233,13 @@ def _search(
         workspace_id=context.workspace_id,
         granted_workspace=context.workspace_id,
     )
-    authorized_views = LOCAL_OWNER_VIEW_GRANT if label_grant.all_labels else frozenset()
+    authorized_views = (
+        LOCAL_OWNER_VIEW_GRANT
+        if label_grant.all_labels
+        else MCP_CANDIDATES_VIEW_GRANT
+        if operation == "memory.search" and context.principal.startswith(_MCP_PRINCIPAL_PREFIX)
+        else frozenset()
+    )
     if (
         request_input.view in LOCAL_OWNER_VIEW_GRANT
         and request_input.view not in authorized_views
@@ -399,6 +417,7 @@ def _timestamp(microseconds: int) -> str:
 __all__ = [
     "LOCAL_OWNER_VIEW_GRANT",
     "MAX_RESULT_LIMIT",
+    "MCP_CANDIDATES_VIEW_GRANT",
     "knowledge_search",
     "memory_search",
 ]

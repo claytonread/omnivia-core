@@ -1726,7 +1726,8 @@ def test_lc_b4_the_view_string_alone_cannot_widen_trust(stocked: m2.Owned) -> No
     * the exact same result, revalidated against a grant that does *not* hold the view, is
       refused by the contract with the message that names this rule;
     * the constant is exactly the two views, so the grant is a decision and not a default;
-    * the handlers pass the set built from that constant and nothing else, read off their
+    * the handlers pass the set built from that constant, or the recorded MCP candidates
+      exception's (`MCP_CANDIDATES_VIEW_GRANT`), and nothing else, read off their
       own source -- a mutation that built `frozenset({request.view})` instead would satisfy
       every other assertion in this file while making the request self-authorizing, and is
       what this check kills.
@@ -1757,7 +1758,7 @@ def test_lc_b4_the_view_string_alone_cannot_widen_trust(stocked: m2.Owned) -> No
             frozenset({GOVERNED_RECORD_VIEW_CANDIDATES}),
         )
 
-    # And the grant the handlers actually hand the validator is built from that constant.
+    # And the grant the handlers actually hand the validator is built from those constants.
     module = ast.parse(
         Path(inspect.getsourcefile(knowledge_handlers) or "").read_text()
     )
@@ -1781,7 +1782,9 @@ def test_lc_b4_the_view_string_alone_cannot_widen_trust(stocked: m2.Owned) -> No
         and [ast.unparse(target) for target in node.targets] == ["authorized_views"]
     ]
     assert ast.unparse(built) == (
-        "LOCAL_OWNER_VIEW_GRANT if label_grant.all_labels else frozenset()"
+        "LOCAL_OWNER_VIEW_GRANT if label_grant.all_labels else MCP_CANDIDATES_VIEW_GRANT "
+        "if operation == 'memory.search' and context.principal.startswith(_MCP_PRINCIPAL_PREFIX) "
+        "else frozenset()"
     )
 
 

@@ -37,6 +37,9 @@ _RESOLVED_AT_NS = 2_000_000_000 * 1_000_000_000
 #: Any session principal other than the configured local owner, e.g. an MCP client's.
 _NOT_THE_OWNER = "mcp-not-the-owner"
 
+#: A non-owner that is not an installed-MCP principal either, so no recorded exception applies.
+_NOT_THE_OWNER_NOR_MCP = "principal-not-the-owner"
+
 BOTH_OPERATIONS = pytest.mark.parametrize(
     "operation", [MEMORY_SEARCH_OPERATION, KNOWLEDGE_SEARCH_OPERATION]
 )
@@ -164,17 +167,21 @@ def test_only_the_local_owner_may_name_the_candidates_or_history_view(
 ) -> None:
     """A non-owner is refused exactly as `memory.list` refuses it; the owner is answered.
 
+    The principal is not an installed-MCP one, so the MCP candidates exception (tested
+    below) does not reach it.
+
     Falsifier: validate the page against the constant owner grant instead of the session
-    principal's, and the non-owner reads the view.
+    principal's, or extend the MCP exception to every non-owner, and the non-owner reads
+    the view.
     """
     listed = s2._dispatcher(
-        owned, principal=_NOT_THE_OWNER, allocator_tag="label-view-list"
+        owned, principal=_NOT_THE_OWNER_NOR_MCP, allocator_tag="label-view-list"
     ).dispatch(
         s2._request("memory.list", {"view": view}, request_id="req-label-view-list")
     )
     payload = {"query": "governance source", "view": view}
     searched = kv.refused(
-        kv.production_path(owned, principal=_NOT_THE_OWNER).dispatch(
+        kv.production_path(owned, principal=_NOT_THE_OWNER_NOR_MCP).dispatch(
             kv.request_for(operation, payload)
         )
     )
@@ -189,6 +196,50 @@ def test_only_the_local_owner_may_name_the_candidates_or_history_view(
             kv.request_for(operation, payload)
         )
     )
+
+
+def test_an_mcp_principal_reads_its_unlabelled_candidates_on_memory_search_and_nothing_wider(
+    owned: m3.m2.Owned,
+) -> None:
+    """The recorded exception (owner decision, 31 Oct 2026): an installed-MCP principal may
+    name `candidates` on `memory.search`, so an agent finds the candidate it just authored.
+
+    Its empty label grant still keeps a candidate on labelled evidence from it, and
+    `history` and `knowledge.search` stay the owner's.
+
+    Falsifier: drop the exception and the agent's candidate is refused; widen it to
+    `history` or to `knowledge.search` and those answer.
+    """
+    m3.m2.seed_chain(owned)
+    m3.m2.write(owned, m3.m2.EVIDENCE, **m3.m2.UNIQUE_IDS[m3.m2.EVIDENCE])
+    memory, _ = s4._dispatchers(owned, tag="mcp-candidates")
+
+    def create(tag: str, source: dict[str, object]) -> tuple[str, str]:
+        created = memory.dispatch(
+            s2._request(
+                "memory.create",
+                s2._available_memory_input(f"mcp candidates {tag}", source),
+                request_id=f"req-mcp-candidates-{tag}",
+                idempotency_key=f"idem-mcp-candidates-{tag}",
+            )
+        )
+        assert isinstance(created, SuccessResponseEnvelope), created
+        identity = created.result["record"]["provenance"]["identity"]
+        return identity["record_id"], identity["version"]
+
+    labelled = create("labelled", s2._seeded_source())
+    unlabelled = create("unlabelled", {**s2._seeded_source(), "source_id": "doc-2"})
+    payload = {"query": "mcp candidates", "view": "candidates"}
+
+    assert _found(owned, _NOT_THE_OWNER, MEMORY_SEARCH_OPERATION, payload) == [unlabelled]
+    assert _found(owned, LOCAL_PRINCIPAL, MEMORY_SEARCH_OPERATION, payload) == sorted([labelled, unlabelled])
+    for operation, view in ((MEMORY_SEARCH_OPERATION, "history"), (KNOWLEDGE_SEARCH_OPERATION, "candidates")):
+        refused = kv.refused(
+            kv.production_path(owned, principal=_NOT_THE_OWNER).dispatch(
+                kv.request_for(operation, {"query": "mcp candidates", "view": view})
+            )
+        )
+        assert refused.error.code == "authorization_denied", (operation, view)
 
 
 def test_the_owners_label_view_reads_application_records_as_the_governed_view(
