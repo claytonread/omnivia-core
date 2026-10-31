@@ -294,6 +294,8 @@ DEEP = "https://y.example/" + "(" * 33 + ")" * 33
         (f"x <!-- [a]({A}) --> y", ()),
         (f"x <!-- a\n\n[a]({A}) -->", (A,)),
         (f"x <!--> [a]({A})\n\n-->", (A,)),
+        (f"x <!--> [a]({A}) -->", (A,)),
+        (f"<!-->\n[a]({A})\n-->", (A,)),
         (f"<!-- [a]({A}) --> [b]({B})", ()),
         (f"[a]({A}<!-- -->)", ()),
         # Only spaces and tabs may follow a closing fence.
