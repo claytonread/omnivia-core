@@ -208,5 +208,89 @@ def test_the_preview_validators_refuse(part_type: str, payload: dict[str, Any]) 
 
 
 def test_the_preview_validators_accept_the_produced_shapes() -> None:
-    validate_registered_payload(LINK_PREVIEW_PART_TYPE, {"title": "T", "siteName": "a.example", "url": "https://a.example:443/x"})
+    validate_registered_payload(LINK_PREVIEW_PART_TYPE, {"title": "T", "siteName": "a.example", "url": "https://a.example/x"})
     validate_registered_payload(WEB_PREVIEW_PART_TYPE, {"title": "T", "url": "https://a.example/x"})
+
+
+# Platform opens a preview only when its URL text is already its WHATWG href,
+# drops any other spelling, and refuses the whole view when one does not parse.
+@pytest.mark.parametrize(
+    ("url", "canonical"),
+    [
+        # Upper-case hosts, which WHATWG lower-cases.
+        ("https://EXAMPLE.com/x", False),
+        ("https://Docs.Example.com/x", False),
+        # An explicit port, even the default one, which WHATWG drops.
+        ("https://a.example:443/x", False),
+        ("https://a.example:/x", False),
+        # Dot segments, plain or percent-encoded, which WHATWG resolves.
+        ("https://a.example/a/%2e%2e/b", False),
+        ("https://a.example/a/%2E/b", False),
+        ("https://a.example/a/.%2e", False),
+        ("https://a.example/a/../b", False),
+        ("https://a.example/./b", False),
+        ("https://a.example/a/.../b", True),
+        # Percent-encoding: kept as written, but a character WHATWG would encode is refused.
+        ("https://a.example/a%2fb%2Fc", True),
+        ("https://exa%6dple.com/x", False),
+        ('https://a.example/a"b', False),
+        ("https://a.example/a<b>", False),
+        ("https://a.example/a{b}", False),
+        ("https://a.example/a`b", False),
+        ("https://a.example/a^b", False),
+        ("https://a.example/?q='x'", False),
+        ("https://a.example/#a`b", False),
+        ("https://a.example/ä", False),
+        ("https://a.example/?q=ä", False),
+        # Punycode: WHATWG encodes Unicode and lower-cases, and throws on a bad label;
+        # Core has no UTS-46 tables, so it refuses every `xn--` label.
+        ("https://bücher.example/", False),
+        ("https://XN--BCHER-KVA.example/", False),
+        ("https://xn--zz.example/", False),
+        ("https://xn--bcher-kva.example/", False),
+        # Trailing dots.
+        ("https://example.com./x", False),
+        # IPv6.
+        ("https://[::1]/", False),
+        ("https://[2001:db8::1]/x", False),
+        # Decimal, octal and hex IPv4, and a host WHATWG would parse as one and throw.
+        ("https://2130706433/", False),
+        ("https://0177.0.0.1/", False),
+        ("https://0x7f.0.0.1/", False),
+        ("https://0x7f000001/", False),
+        ("https://example.0xff/", False),
+        ("https://example.0x/", False),
+        ("https://0x7f.example/", True),
+        ("https://a.0xg/", True),
+        # No path, which WHATWG adds.
+        ("https://a.example", False),
+        ("https://a.example?q", False),
+        ("https://a.example#f", False),
+        # Query and fragment are kept.
+        ("https://a.example/x?q=1&r=two#frag", True),
+        ("https://a.example/?", True),
+        ("https://a.example/#", True),
+        ("https://a.example/x?q=%C3%A4#a?b#c", True),
+    ],
+)
+def test_a_preview_url_is_already_its_whatwg_href(url: str, canonical: bool) -> None:
+    host = url.split("/")[2].split(":")[0].lower()
+    for part_type, payload in (
+        (LINK_PREVIEW_PART_TYPE, {"title": "T", "siteName": host, "url": url}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "T", "url": url}),
+    ):
+        if canonical:
+            validate_registered_payload(part_type, payload)
+        else:
+            with pytest.raises(PartPayloadInvalid):
+                validate_registered_payload(part_type, payload)
+
+
+def test_a_preview_keeps_its_source_url_exactly() -> None:
+    url = "https://a.example/x?q=1&r=two#frag"
+    noncanonical = "https://A.example/y"
+    derived = source_preview_parts([search(cited(url, opened=True), cited(noncanonical, opened=True))])
+    assert derived == [
+        (LINK_PREVIEW_PART_TYPE, {"title": "T rag", "siteName": "a.example", "url": url}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "T rag", "url": url}),
+    ]

@@ -719,23 +719,36 @@ def _validate_web_search(payload: Mapping[str, Any]) -> None:
             raise PartPayloadInvalid("sources", "must not repeat a URL")
 
 
-_PREVIEW_HOST: Final = re.compile(r"(?:[a-z0-9-]+\.)+[a-z0-9-]*[a-z][a-z0-9-]*")
+#: A URL that WHATWG serialises back to its own text: a lower-case ASCII host
+#: with no port, then a path, and no character its component would percent-encode
+#: (`^` too in a path, which newer WHATWG revisions encode).
+_CANONICAL_PREVIEW_URL: Final = re.compile(
+    r"https://(?P<host>[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?P<path>/[^\"#<>?\\^`{}]*)(?:\?[^\"#'<>\\]*)?(?:#[^\"<>\\`]*)?"
+)
+#: A last host label WHATWG reads as an IPv4 number (or that has no letter).
+_NUMERIC_HOST_LABEL: Final = re.compile(r"[0-9-]+|0x[0-9a-f]*")
 
 
 def _preview_url(url: Any) -> str:
-    """`web.search`'s URL checks, plus Platform's: no port other than 443.
+    """`web.search`'s URL checks, plus Platform's: the text is already its WHATWG href.
 
-    Platform's main process refuses the WHOLE conversation view when one
-    preview URL fails its own check, so Core never commits one it would refuse.
+    Platform opens a preview only when its committed URL equals the URL's WHATWG
+    canonical href (it drops any other spelling), and refuses the WHOLE
+    conversation view when one does not parse, so Core commits neither.
     """
-    host = _public_https_host(url, "url")
-    if urlsplit(url).port not in (None, 443):
-        raise PartPayloadInvalid("url", "must use the default https port")
-    # Platform's WHATWG parser reads `127.1` as an IP and punycodes Unicode hosts;
-    # either mismatch would make it refuse the whole view, so both are refused here.
-    if _PREVIEW_HOST.fullmatch(host) is None:
-        raise PartPayloadInvalid("url", "must name an ASCII domain whose last label has a letter")
-    return host
+    _public_https_host(url, "url")
+    canonical = _CANONICAL_PREVIEW_URL.fullmatch(url) if url.isascii() else None
+    labels = [] if canonical is None else canonical.group("host").split(".")
+    if (
+        canonical is None
+        # WHATWG validates and re-encodes punycode with UTS-46 tables Core does not have.
+        or any(label.startswith("xn--") for label in labels)
+        or _NUMERIC_HOST_LABEL.fullmatch(labels[-1]) is not None
+        # A `.` or `..` segment, plain or as `%2e`, which WHATWG resolves away.
+        or any(segment.lower().replace("%2e", ".") in (".", "..") for segment in canonical.group("path").split("/"))
+    ):
+        raise PartPayloadInvalid("url", "must already be its WHATWG canonical href")
+    return canonical.group("host")
 
 
 def _validate_link_preview(payload: Mapping[str, Any]) -> None:
