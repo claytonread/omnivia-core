@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import types
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 import test_governed_truth_and_relations_migration as m3
@@ -25,6 +26,7 @@ from omnivia_core_runtime.service.application import (
 )
 from omnivia_core_runtime.service.handlers import knowledge as knowledge_handlers
 from omnivia_core_runtime.service.main import LOCAL_PRINCIPAL
+from omnivia_core_runtime.storage import installation_migrations
 
 from omnivia_core.contracts.v1 import SuccessResponseEnvelope
 
@@ -198,17 +200,19 @@ def test_only_the_local_owner_may_name_the_candidates_or_history_view(
     )
 
 
-def test_an_mcp_principal_reads_its_unlabelled_candidates_on_memory_search_and_nothing_wider(
+def test_an_mcp_principal_reads_unlabelled_candidates_on_memory_search_and_nothing_wider(
     owned: m3.m2.Owned,
 ) -> None:
     """The recorded exception (owner decision, 31 Oct 2026): an installed-MCP principal may
-    name `candidates` on `memory.search`, so an agent finds the candidate it just authored.
+    name `candidates` on `memory.search`.
 
-    Its empty label grant still keeps a candidate on labelled evidence from it, and
-    `history` and `knowledge.search` stay the owner's.
+    It reads the workspace's unlabelled candidates -- these two are the owner's, since a
+    record carries no server-set author -- while its empty label grant keeps a candidate on
+    labelled evidence from it. `history` and `knowledge.search` stay the owner's, and a
+    principal that only resembles an MCP one is refused.
 
-    Falsifier: drop the exception and the agent's candidate is refused; widen it to
-    `history` or to `knowledge.search` and those answer.
+    Falsifier: drop the exception and the candidate is refused; widen it to `history`, to
+    `knowledge.search` or to a near-miss prefix and those answer.
     """
     m3.m2.seed_chain(owned)
     m3.m2.write(owned, m3.m2.EVIDENCE, **m3.m2.UNIQUE_IDS[m3.m2.EVIDENCE])
@@ -240,6 +244,23 @@ def test_an_mcp_principal_reads_its_unlabelled_candidates_on_memory_search_and_n
             )
         )
         assert refused.error.code == "authorization_denied", (operation, view)
+    near_miss = kv.refused(
+        kv.production_path(owned, principal="mcpx-not-an-mcp-principal").dispatch(
+            kv.request_for(MEMORY_SEARCH_OPERATION, payload)
+        )
+    )
+    assert near_miss.error.code == "authorization_denied"
+
+
+def test_the_mcp_prefix_is_the_one_the_installation_schema_mints() -> None:
+    """The exception keys on the prefix every installed-MCP principal is minted with, and the
+    installation schema refuses any other, so the two are pinned together."""
+    schema = (
+        Path(installation_migrations.__file__).parent
+        / "installation_migration_files/0002_mcp_principals_and_authoring_intent.sql"
+    ).read_text()
+    assert "principal_id GLOB 'mcp-*'" in schema
+    assert knowledge_handlers._MCP_PRINCIPAL_PREFIX == "mcp-"
 
 
 def test_the_owners_label_view_reads_application_records_as_the_governed_view(

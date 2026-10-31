@@ -134,10 +134,12 @@ LOCAL_OWNER_VIEW_GRANT: Final[frozenset[str]] = frozenset(
 
 #: The second recorded exception to the owner-only view rule, beside engineering's: owner
 #: decision, 31 Oct 2026, relayed by the Platform session. An installed-MCP principal may
-#: read `candidates` on `memory.search`, so an agent finds the candidate it just authored
-#: (`test_mcp_standalone_authoring_acceptance`). Nothing wider: `history`, `knowledge.search`
-#: and every other non-owner stay refused, and the evidence-label filter still applies, so
-#: the agent's empty label grant keeps labelled candidates from it.
+#: read `candidates` on `memory.search`, so an agent can find a candidate it authored
+#: (`test_mcp_standalone_authoring_acceptance`). It reads every unlabelled candidate in the
+#: workspace, the owner's and other agents' included: a record carries no server-set author
+#: to narrow by. Nothing wider: `history`, `knowledge.search` and every other non-owner stay
+#: refused, and the evidence-label filter still applies, so the agent's empty label grant
+#: keeps labelled candidates from it.
 MCP_CANDIDATES_VIEW_GRANT: Final[frozenset[str]] = frozenset({GOVERNED_RECORD_VIEW_CANDIDATES})
 #: Every installed-MCP principal is minted `mcp-<host>-<hex>`, a prefix the installation
 #: schema enforces, and the principal is the session's, never the request's.
