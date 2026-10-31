@@ -18,8 +18,10 @@ import omnivia_core_runtime.service.chat_generation_executor as executor_module
 import pytest
 from omnivia_core_runtime.service.chat_generation_executor import (
     MAX_PROVIDER_TOOL_RESULT_BYTES,
+    MAX_RESPONSE_TEXT_BYTES,
     PROVIDER_WEB_SEARCH_TOOL_NAME,
     _message_hash,
+    answer_link_order,
     answer_link_urls,
 )
 from omnivia_core_runtime.service.chat_part_registry import (
@@ -256,3 +258,20 @@ def test_answer_links_are_read_in_the_exact_form_written() -> None:
         f"[e](https://en.wikipedia.org/wiki/Ender's_Game) bare {A}x `[c](https://code.example/)`"
     )
     assert answer_link_urls(text) == {A, B, WIKI, C, "https://en.wikipedia.org/wiki/Ender's_Game"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[" * 65_536 + "](" * 65_536,  # each `](` would rescan a raw destination
+        "[a](x (" * 37_449,  # each unclosed title would rescan the block
+        "[" * 131_072 + "]" * 131_072,  # each `]` would slice its text as a label
+        "<!--" * 65_536,  # each unclosed comment would rescan the answer
+    ],
+)
+def test_reading_the_links_of_a_maximal_answer_is_linear(text: str) -> None:
+    import time
+
+    started = time.monotonic()
+    answer_link_order(text[:MAX_RESPONSE_TEXT_BYTES])
+    assert time.monotonic() - started < 2.0

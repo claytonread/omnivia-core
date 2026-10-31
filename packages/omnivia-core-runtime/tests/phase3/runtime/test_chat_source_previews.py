@@ -124,11 +124,42 @@ def test_link_previews_follow_citation_order_and_the_web_preview_is_the_first_ci
         f"![image]({A})",
         f"\\[escaped]({A})",
         f"`[code]({A})`",
+        # Code spans of any backtick length; fences of either character and any length.
+        f"``[code `x`]({A})``",
+        f"\n~~~\n[code]({A})\n~~~",
+        f"\n````\n```\n[code]({A})\n```\n````",
+        # An odd run of backslashes escapes the bracket; escapes close nothing and open no autolink.
+        f"\\\\\\[escaped]({A})",
+        f"[escaped\\]({A})",
+        f"\\<{A}>",
+        # A reference link needs its definition, and a definition alone is no link.
+        f"[text][nowhere]\n\n[ref]: {A}",
+        f"\n\n[ref]: {A}",
     ],
 )
 def test_a_link_the_reader_never_sees_cites_nothing(seeded: Any, text: str) -> None:
     run(seeded, Scripted(search_stream({"sources": SOURCES}, f"Answer. {text}")))
     assert previews(seeded) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # An even run of backslashes escapes only itself, so the link is seen.
+        f"\\\\[seen]({A})",
+        # A reference link with its definition, in each CommonMark form.
+        f"[seen][ref]\n\n[ref]: {A}",
+        f"[seen][REF]\n\n[ref]: <{A}> \"title\"",
+        f"[ref][]\n\n[ref]: {A}",
+        f"[ref]\n\n[ref]: {A}",
+    ],
+)
+def test_a_link_the_reader_sees_cites_its_source(seeded: Any, text: str) -> None:
+    run(seeded, Scripted(search_stream({"sources": SOURCES}, f"Answer. {text}")))
+    assert previews(seeded) == [
+        (LINK_PREVIEW_PART_TYPE, {"title": "Node.js 24.0.0", "siteName": "nodejs.org", "url": A}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "Node.js 24.0.0", "url": A}),
+    ]
 
 
 def test_a_source_platform_would_refuse_gives_no_preview() -> None:

@@ -213,6 +213,11 @@ def test_fences_close_only_on_their_own_kind_and_indented_code_is_not_a_fence() 
     assert _sections("## One\n```\n[a](" + A + ")\n```")[0]["sources"] == 0  # type: ignore[index]
 
 
+def test_a_reference_link_counts_in_its_own_section_wherever_its_definition_is() -> None:
+    text = f"## One\nSee [notes][1].\n## Two\nNone here.\n\n[1]: {A}"
+    assert [(s["heading"], s["sources"]) for s in _sections(text) or []] == [("One", 1), ("Two", 0)]
+
+
 def test_a_heading_or_link_inside_an_html_comment_is_neither_a_section_nor_a_citation() -> None:
     text = f"## Visible\nx\n<!--\n## Hidden\nsee [a]({A})\n-->"
     assert [(s["heading"], s["sources"]) for s in _sections(text) or []] == [("Visible", 0)]
