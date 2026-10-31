@@ -267,6 +267,10 @@ def test_answer_links_are_read_in_the_exact_form_written() -> None:
         "[a](x (" * 37_449,  # each unclosed title would rescan the block
         "[" * 131_072 + "]" * 131_072,  # each `]` would slice its text as a label
         "<!--" * 65_536,  # each unclosed comment would rescan the answer
+        "x" + "<!--" * 65_535 + "-->",  # each inline comment would seek its own close
+        "\\" * 262_144,  # a title closer would be sought from inside every backslash run
+        "[a](u" + " " * 262_000 + "x",  # space before a title would backtrack
+        "[a]: u" + " " * 262_000 + "x",  # ...and before a definition's title
     ],
 )
 def test_reading_the_links_of_a_maximal_answer_is_linear(text: str) -> None:
@@ -275,3 +279,40 @@ def test_reading_the_links_of_a_maximal_answer_is_linear(text: str) -> None:
     started = time.monotonic()
     answer_link_order(text[:MAX_RESPONSE_TEXT_BYTES])
     assert time.monotonic() - started < 2.0
+
+
+DEEP = "https://y.example/" + "(" * 33 + ")" * 33
+
+
+# Each checked against micromark with remark-gfm, Platform's renderer.
+@pytest.mark.parametrize(
+    ("text", "linked"),
+    [
+        # A comment is read after code spans and fences, inside its block; a comment block hides its whole line.
+        (f"Open a comment with `<!--`. See [docs]({A}). Close it with `-->`.", (A,)),
+        (f"Comments open with `<!--`:\n\n```html\n-->\n[docs]({A})\n```", ()),
+        (f"x <!-- [a]({A}) --> y", ()),
+        (f"x <!-- a\n\n[a]({A}) -->", (A,)),
+        (f"x <!--> [a]({A})\n\n-->", (A,)),
+        (f"<!-- [a]({A}) --> [b]({B})", ()),
+        (f"[a]({A}<!-- -->)", ()),
+        # Only spaces and tabs may follow a closing fence.
+        (f"```\nprint(1)\n```\u00a0\n[a]({A})\n```", ()),
+        # A `[` after the text that is neither a full nor a collapsed reference makes no link.
+        (f"See [docs][ and more.\n\n[docs]: {A}", ()),
+        (f"[docs][ ]\n\n[docs]: {A}", ()),
+        # A definition's destination has no parenthesis bound; the first definition of a label wins.
+        (f"[a]: {DEEP}\n\n[a]", (DEEP,)),
+        (f"[r]\n\n[r]: {A}\n[r]: {B}", (A,)),
+        # A footnote is not a link definition.
+        (f"[^x]\n\n[^x]: {A}", ()),
+        # An image's text is alt text, and a link holds no link.
+        (f"![a [b]({A})]({B})", ()),
+        (f"[a [b]({A})]({B})", (A,)),
+        # A code span closes only on a backtick run of its own length; an escaped quote does not close a title.
+        (f"`` a ` [x]({A}) ``", ()),
+        (f'[a]({A} "t\\" x")', (A,)),
+    ],
+)
+def test_answer_links_are_the_links_micromark_renders(text: str, linked: tuple[str, ...]) -> None:
+    assert answer_link_order(text) == linked

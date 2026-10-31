@@ -1124,6 +1124,8 @@ def _trigger_requested_research(connection: sqlite3.Connection, *, workspace_id:
 _REPORT_HEADING: Final = re.compile(r"^ {0,3}##(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
 #: A CommonMark fence opener or closer: up to three spaces, then 3+ ``` or ~~~.
 _FENCE: Final = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+#: The start of a CommonMark HTML comment block (type 2).
+_HTML_COMMENT_BLOCK: Final = re.compile(r" {0,3}<!--")
 _MARKDOWN_LINK: Final = re.compile(r"!?\[([^\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])")
 _LINK_DEFINITION: Final = re.compile(r"^ {0,3}\[[^\]\n]+\]:.*$", re.MULTILINE)
 _URL_OR_TAG: Final = re.compile(r"<[^<>\n]*>|\b(?:https?|ftp)://\S+|\bwww\.\S+")
@@ -1148,27 +1150,30 @@ def _report_plain(text: str, maximum: int) -> str:
 
 
 def _prose_lines(text: str) -> list[str]:
-    """The answer's lines without HTML comments, each fenced line made empty.
+    """The answer's lines, each line of fenced code or of an HTML comment block made empty.
 
-    Lines split on newlines only (Markdown's own line ends). A fenced line is no
-    prose, so neither a heading nor a citation can come from code, and as an
-    empty line it still ends the paragraph before it.
+    Lines split on newlines only (Markdown's own line ends). Neither a heading nor a
+    citation can come from code or a comment, and an emptied line still ends the
+    paragraph before it. A comment inside a paragraph is left to the inline scan,
+    which reads it after code spans, as CommonMark does.
     """
-    # Each `<!--` to its first `-->`, found forwards only: a regex would rescan
-    # the rest of the answer from every unclosed `<!--`.
-    kept: list[str] = []
-    at = 0
-    while (opened := text.find("<!--", at)) != -1 and (closed := text.find("-->", opened + 4)) != -1:
-        kept.append(text[at:opened])
-        at = closed + 3
-    kept.append(text[at:])
     lines: list[str] = []
     fence: tuple[str, int] | None = None
-    for line in "".join(kept).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    comment = False
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         opener = _FENCE.match(line)
-        if fence is not None:
-            if opener is not None and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= fence[1] and not opener.group(2).strip():
+        if comment:
+            comment = "-->" not in line
+            line = ""
+        elif fence is not None:
+            # Only spaces and tabs may follow a closing fence.
+            if opener is not None and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= fence[1] and not opener.group(2).strip(" \t"):
                 fence = None
+            line = ""
+        elif (start := _HTML_COMMENT_BLOCK.match(line)) is not None:
+            # A comment block runs to the end of the line holding `-->`, which may
+            # be its own line (`<!-->` and `<!--->` close at once).
+            comment = "-->" not in line[start.end() - 2 :]
             line = ""
         elif opener is not None and not (opener.group(1)[0] == "`" and "`" in opener.group(2)):
             fence = (opener.group(1)[0], len(opener.group(1)))
@@ -1281,10 +1286,10 @@ def tool_call_part_payload(call: chat.ChatToolCall) -> dict[str, Any]:
 # parity, never inside an image and never a link inside a link. It is recorded
 # only when its target, in the exact form written, is a committed source URL;
 # bare URLs in prose are never read, and nothing is inferred.
-# ponytail: a scanner, not a CommonMark parser. Indented code, raw HTML (blocks
-# and tags), list- and quote-aware blocks, setext headings and a GFM bare URL
-# that runs into link syntax are not modelled; a parser is the upgrade if a
-# reviewed answer ever needs them.
+# ponytail: a scanner, not a CommonMark parser. Indented code, raw HTML other
+# than comments, list- and quote-aware blocks, setext headings, thematic breaks,
+# GFM tables and footnotes, and a GFM bare URL that runs into link syntax are
+# not modelled; a parser is the upgrade if a reviewed answer ever needs them.
 _ATX_HEADING: Final = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 _ESCAPABLE: Final = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 _BACKTICKS: Final = re.compile(r"`+")
@@ -1294,17 +1299,19 @@ _REFERENCE_DEFINITION: Final = re.compile(r" {0,3}\[((?:[^\\\[\]]|\\.){1,999})\]
 _ANGLE_DESTINATION: Final = re.compile(r"<((?:[^<>\n\\]|\\.)*)>")
 #: Micromark's bound on a raw destination's open parentheses, past which there is no link.
 _DESTINATION_PAREN_DEPTH: Final = 32
-_INLINE_LINK_START: Final = re.compile(r"\([ \t]*\n?[ \t]*")
-_INLINE_TITLE_START: Final = re.compile(r"(?:[ \t]+\n?|\n)[ \t]*[\"'(]")
-_INLINE_LINK_CLOSE: Final = re.compile(r"[ \t]*\n?[ \t]*\)")
+# Whitespace runs are possessive (`*+`) and a backslash run is matched only from its
+# start, so no pattern here backtracks over a long run.
+_INLINE_LINK_START: Final = re.compile(r"\([ \t]*+\n?[ \t]*+")
+_INLINE_TITLE_START: Final = re.compile(r"(?=[ \t\n])[ \t]*+\n?[ \t]*+[\"'(]")
+_INLINE_LINK_CLOSE: Final = re.compile(r"[ \t]*+\n?[ \t]*+\)")
 #: A title's closing character where it is unescaped: after an even run of backslashes.
-_TITLE_CLOSER: Final = re.compile(r"(\\*)([\"')])")
+_TITLE_CLOSER: Final = re.compile(r"(?<!\\)(\\*)([\"')])")
 _TITLE_CLOSES: Final = {'"': '"', "'": "'", "(": ")"}
 #: A link title. Like micromark (Platform's renderer), a `(` title may hold an unescaped `(`.
 _LINK_TITLE: Final = r"(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\((?:[^)\\]|\\.)*\))"
 #: The rest of a definition: a title (on its line or the next) that ends its
 #: line, or else nothing more on the destination's line.
-_DEFINITION_END: Final = re.compile(rf"(?:(?:[ \t]+\n?|\n)[ \t]*{_LINK_TITLE}[ \t]*|[ \t]*)(?:\n|$)", re.DOTALL)
+_DEFINITION_END: Final = re.compile(rf"(?:(?=[ \t\n])[ \t]*+\n?[ \t]*+{_LINK_TITLE}[ \t]*+|[ \t]*+)(?:\n|$)", re.DOTALL)
 _LABEL_SPACE: Final = re.compile(r"[\t\n\r ]+")
 
 
@@ -1313,7 +1320,7 @@ def _link_label(text: str) -> str:
     return _LABEL_SPACE.sub(" ", text).strip(" ").lower().upper()
 
 
-def _link_destination(text: str, start: int) -> tuple[str, int] | None:
+def _link_destination(text: str, start: int, max_depth: int = _DESTINATION_PAREN_DEPTH) -> tuple[str, int] | None:
     """The link destination at `start`, as written, and where it ends; or None."""
     angle = _ANGLE_DESTINATION.match(text, start)
     if angle is not None:
@@ -1325,7 +1332,7 @@ def _link_destination(text: str, start: int) -> tuple[str, int] | None:
         if text[end] == "\\" and text[end + 1 : end + 2] in _ESCAPABLE:
             end += 1
         elif text[end] == "(":
-            if depth == _DESTINATION_PAREN_DEPTH:
+            if depth == max_depth:
                 return None
             depth += 1
         elif text[end] == ")":
@@ -1358,14 +1365,15 @@ def _answer_blocks(text: str) -> tuple[list[str], dict[str, str]]:
     definitions: dict[str, str] = {}
     blocks: list[str] = []
     for block in _link_blocks(_prose_lines(text)):
-        while (start := _REFERENCE_DEFINITION.match(block)) is not None and start.group(1).strip(" \t\n") and not start.group(1).startswith("^"):
-            destination = _link_destination(block, start.end())
+        at = 0  # read forward, not by slicing the block once per definition
+        while (start := _REFERENCE_DEFINITION.match(block, at)) is not None and start.group(1).strip(" \t\n") and not start.group(1).startswith("^"):
+            destination = _link_destination(block, start.end(), max_depth=len(block))  # unbounded, as micromark
             end = None if destination is None or destination[1] == start.end() else _DEFINITION_END.match(block, destination[1])
             if destination is None or end is None:
                 break
             definitions.setdefault(_link_label(start.group(1)), destination[0])
-            block = block[end.end() :]
-        blocks.append(block)
+            at = end.end()
+        blocks.append(block[at:])
     return blocks, definitions
 
 
@@ -1394,6 +1402,8 @@ def _link_target(
     if label is not None and label.group(1).strip(" \t\n"):
         url = definitions.get(_link_label(label.group(1)))
         return None if url is None else (url, label.end())
+    if block.startswith("[", after) and (label is None or label.group(1) != ""):
+        return None  # micromark: a `[` that is neither a full nor a collapsed reference ends it
     # Collapsed or shortcut: the text is the label, so it is at most 999 characters.
     url = definitions.get(_link_label(block[text : after - 1])) if after - 1 - text <= 999 else None
     if url is None:
@@ -1417,6 +1427,7 @@ def _block_links(block: str, definitions: Mapping[str, str]) -> list[tuple[int, 
     # how many were found before it (an image's links are only alt text).
     openers: list[tuple[int, bool, int, int]] = []
     links = 0
+    comment_close = block.rfind("-->")  # no `<!--` after the last `-->` is a comment
     at = 0
     while at < len(block):
         character = block[at]
@@ -1426,6 +1437,8 @@ def _block_links(block: str, definitions: Mapping[str, str]) -> list[tuple[int, 
             starts = runs.get(len(opener.group()), [])
             index = bisect.bisect_left(starts, opener.end())
             at = starts[index] + len(opener.group()) if index < len(starts) else opener.end()
+        elif character == "<" and block.startswith("<!--", at) and comment_close >= at + 2:
+            at = block.index("-->", at + 2) + 3  # `<!-->` and `<!--->` close at once
         elif character == "<" and (autolink := _AUTOLINK.match(block, at)) is not None:
             found.append((at, autolink.group(1)))
             at = autolink.end()
