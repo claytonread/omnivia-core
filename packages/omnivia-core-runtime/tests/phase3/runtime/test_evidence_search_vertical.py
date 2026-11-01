@@ -1919,7 +1919,9 @@ def test_evidence_a_non_owner_may_not_see_changes_nothing_it_is_searched(
     seed_two_visible_and_one_hidden(owned)
     first = searched_as(owned, principal)
     token = token_of(first)
-    answers = (wire(first), wire(searched_as(owned, principal, page={"continuation_token": token})))
+    second = searched_as(owned, principal, page={"continuation_token": token})
+    assert sorted(returned_ids(first) + returned_ids(second)) == ["evd-1", "evd-2"]
+    answers = (wire(first), wire(second))
     owner_token = token_of(searched_as(owned, LOCAL_PRINCIPAL))
     assert "evd-hidden" not in "".join(answers)
 
@@ -2037,3 +2039,59 @@ def test_a_non_owners_read_point_is_its_newest_admitted_instant_wherever_that_is
     assert returned_ids(stranger) == ("evd-2",)
     assert read_point(token_of(stranger)) == BASE_US + 50
     assert read_point(token_of(searched_as(owned, LOCAL_PRINCIPAL))) == BASE_US + 90
+
+
+def test_a_non_owners_next_page_is_stale_once_its_newest_artifact_is_hidden(owned: Owned) -> None:
+    """The page gate is "the view's newest instant is no longer the token's", in either
+    direction and from the view alone: labelling the stranger's newest artifact moves its
+    view backwards, under an activated build that has not moved at all."""
+    seed(
+        owned,
+        artifact_row("evd-1", recorded_at_us=BASE_US),
+        artifact_row("evd-2", native_id="doc-2", checksum=DIGEST_B, recorded_at_us=BASE_US + 10),
+    )
+    project(owned)
+    token = token_of(searched_as(owned, STRANGERS[0]))
+    assert read_point(token) == BASE_US + 10
+
+    seed_more(owned, extra=((LABELS, label_row("evd-2", "restricted")),))
+    moved = refusal(searched_as(owned, STRANGERS[0], page={"continuation_token": token}))
+    assert moved.error.code == ERROR_CODE_STALE_PROJECTION
+
+
+def test_a_non_owners_emptied_view_is_stale_against_a_token_at_the_first_instant(
+    owned: Owned,
+) -> None:
+    """An empty view's read point is `"0"`, which no token carries: a token at the
+    smallest instant there is, `1`, still goes stale when the view empties."""
+    rows = []
+    for evidence_id, checksum in (("evd-1", DIGEST_A), ("evd-2", DIGEST_B)):
+        row = artifact_row(evidence_id, native_id=f"doc-{evidence_id}", checksum=checksum, recorded_at_us=1)
+        row.update(ingested_at_us=1, observed_at_us=None, event_at_us=None)
+        rows.append(row)
+    seed(owned, *rows)
+    project(owned)
+    token = token_of(searched_as(owned, STRANGERS[0]))
+    assert read_point(token) == 1
+
+    seed_more(owned, extra=tuple((LABELS, label_row(e, "restricted")) for e in ("evd-1", "evd-2")))
+    moved = refusal(searched_as(owned, STRANGERS[0], page={"continuation_token": token}))
+    assert moved.error.code == ERROR_CODE_STALE_PROJECTION
+
+
+def test_a_non_owners_forged_token_is_refused_before_any_evidence_is_read(
+    owned: Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stranger's candidates are read only once its token has been checked, so a
+    forged token is `invalid_request` whatever the evidence holds -- including a row
+    that cannot be read at all."""
+    from omnivia_core_runtime.service.handlers import evidence as handler_module
+
+    seed_two_visible_and_one_hidden(owned)
+
+    def unreadable(*_: Any, **__: Any) -> Any:
+        raise AssertionError("evidence was read before the token was checked")
+
+    monkeypatch.setattr(handler_module, "read_evidence_candidates", unreadable)
+    forged = refusal(searched_as(owned, STRANGERS[1], page={"continuation_token": "e30.AAAA"}))
+    assert forged.error.code == ERROR_CODE_INVALID_REQUEST

@@ -322,7 +322,9 @@ class SearchProjection:
     build: ActiveBuild
     #: `evidence_id` to that document's tokens, in order. A `Mapping` rather than a
     #: `dict` because addressing it is the whole of `project`'s access to it, and a test
-    #: substitutes a store that fails on iteration to prove that. What materialisation
+    #: substitutes a store that fails on iteration to prove that. `evidence.search` also
+    #: asks it whether it holds each artifact a non-owner may see, by id, never one that
+    #: caller's labels exclude. What materialisation
     #: puts here is read-only in fact and not only in annotation -- see
     #: `_materialise_terms`.
     material: Mapping[str, tuple[str, ...]]

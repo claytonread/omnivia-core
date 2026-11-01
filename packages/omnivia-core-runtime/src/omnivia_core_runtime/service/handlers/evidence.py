@@ -252,26 +252,6 @@ def evidence_search(context: OperationContext) -> Mapping[str, Any]:
         workspace_id=workspace_id,
         granted_workspace=workspace_id,
     )
-    # The local owner's read point and stale gates are the workspace's. Anyone else's
-    # are its own view's -- the artifacts its grant admits, tombstoned ones included --
-    # as `context_pack.build` states a non-owner's freshness, so evidence it may not see
-    # moves nothing it is answered or refused. That includes the token's `t`, which is
-    # signed, not encrypted. So a non-owner's candidates are read first.
-    candidates = (
-        None
-        if grant.all_labels
-        else read_evidence_candidates(connection, workspace_id=workspace_id)
-    )
-    view = (
-        None
-        if candidates is None
-        else tuple(
-            candidate
-            for candidate in candidates
-            if grant.permits(candidate.permission_labels)
-        )
-    )
-
     # Freshness, before any read that would answer the caller. Packet §20.7's clause
     # resolves to *refuse* rather than report for this operation, because
     # `EvidenceSearchResult` has no freshness field to report in and succeeding
@@ -307,10 +287,32 @@ def evidence_search(context: OperationContext) -> Mapping[str, Any]:
         if type(read_point) is not int or read_point <= 0:
             raise OperationError(ERROR_CODE_INVALID_REQUEST, _MESSAGE_INVALID_INPUT)
         checkpoint = str(read_point)
-    elif view is None:
-        checkpoint = authoritative_checkpoint(connection, workspace_id=workspace_id)
-    else:
-        checkpoint = _view_point(view)
+    # The local owner's read point and stale gates are the workspace's. Anyone else's
+    # are its own view's -- the artifacts its grant admits, tombstoned ones included --
+    # as `context_pack.build` states a non-owner's freshness, so evidence it may not see
+    # moves nothing it is answered or refused. That includes the token's `t`, which is
+    # signed, not encrypted. So a non-owner's candidates are read here, after its token
+    # is checked and before freshness is decided.
+    candidates = (
+        None
+        if grant.all_labels
+        else read_evidence_candidates(connection, workspace_id=workspace_id)
+    )
+    view = (
+        None
+        if candidates is None
+        else tuple(
+            candidate
+            for candidate in candidates
+            if grant.permits(candidate.permission_labels)
+        )
+    )
+    if supplied is None:
+        checkpoint = (
+            authoritative_checkpoint(connection, workspace_id=workspace_id)
+            if view is None
+            else _view_point(view)
+        )
     readiness = projection_readiness(
         connection,
         workspace_id=workspace_id,
