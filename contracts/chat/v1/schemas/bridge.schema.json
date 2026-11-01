@@ -127,7 +127,7 @@
       "enum": [
         "CreateConversation", "CreateScopedConversation", "RenameConversation", "ArchiveConversation", "DeleteConversation",
         "SaveDraft", "DiscardDraft",
-        "EnqueueMessage", "UpdateQueuedSubmission", "ReorderQueuedSubmission", "CancelQueuedSubmission",
+        "EnqueueMessage", "UpdateQueuedSubmission", "ReorderQueuedSubmission", "CancelQueuedSubmission", "ResumeQueue",
         "SubmitMessage", "StopGeneration", "RetryGeneration", "RegenerateResponse", "CommitMessageAmendment",
         "SelectConversationPath", "SetDefaultConversationPath",
         "StageAttachment", "RemoveStagedAttachment",
@@ -347,6 +347,10 @@
         {
           "if": { "properties": { "commandKind": { "const": "ReorderQueuedSubmission" } }, "required": ["commandKind"] },
           "then": { "properties": { "payload": { "$ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/ReorderQueuedSubmissionRequest" } } }
+        },
+        {
+          "if": { "properties": { "commandKind": { "const": "ResumeQueue" } }, "required": ["commandKind"] },
+          "then": { "properties": { "payload": { "$ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/ResumeQueueRequest" } } }
         },
         {
           "if": { "properties": { "commandKind": { "const": "CancelQueuedSubmission" } }, "required": ["commandKind"] },

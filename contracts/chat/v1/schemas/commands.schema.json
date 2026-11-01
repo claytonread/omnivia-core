@@ -11,7 +11,7 @@
       "enum": [
         "CreateConversation", "CreateScopedConversation", "RenameConversation", "ArchiveConversation", "DeleteConversation",
         "SaveDraft", "DiscardDraft",
-        "EnqueueMessage", "UpdateQueuedSubmission", "ReorderQueuedSubmission", "CancelQueuedSubmission",
+        "EnqueueMessage", "UpdateQueuedSubmission", "ReorderQueuedSubmission", "CancelQueuedSubmission", "ResumeQueue",
         "SubmitMessage", "StopGeneration", "RetryGeneration", "RegenerateResponse", "CommitMessageAmendment",
         "SelectConversationPath", "SetDefaultConversationPath",
         "StageAttachment", "RemoveStagedAttachment",
@@ -243,7 +243,7 @@
     },
     "EnqueueMessageRequest": {
       "title": "EnqueueMessageRequest",
-      "description": "Queue a message on the branch it names, to be sent later (W5 GB-05). Dispatch policy (R151.C4): the row belongs to that branch for its whole life, and nothing retargets it. Core never dispatches a waiting row on its own: a row is dispatched only by a `SubmitMessage` that names it in `fromQueuedSubmissionId` with the row's own `branchId`, which commits its message and opens its generation job in one transaction. Once dispatched, Core's worker runs that job whatever path any device has selected, and `CancelQueuedSubmission` then answers `status: \"conflict\"` with `resultRef: \"generation:<job id>\"` instead of cancelling (R151.C3). A view change -- selecting another path or conversation -- dispatches, retargets and deletes nothing: rows on a path no device has selected keep waiting with their content, references and position, and a snapshot shows only its own path's rows.",
+      "description": "Queue a message on the branch it names, to be sent later (W5 GB-05). Dispatch policy (R151.C4): the row belongs to that branch for its whole life, and nothing retargets it. Core never dispatches a waiting row on its own: a row is dispatched only by a `SubmitMessage` that names it in `fromQueuedSubmissionId` with the row's own `branchId`, which commits its message and opens its generation job in one transaction. Once dispatched, Core's worker runs that job whatever path any device has selected, and `CancelQueuedSubmission` then answers `status: \"conflict\"` with `resultRef: \"generation:<job id>\"` instead of cancelling (R151.C3). A view change -- selecting another path or conversation -- dispatches, retargets and deletes nothing: rows on a path no device has selected keep waiting with their content, references and position, and a snapshot shows only its own path's rows. Pause policy (R151.D3): after a job on a path ends failed (policy denial included), retryable or stopped while a row there is still waiting -- or is found still running when the service starts -- the path pauses: Core refuses every drain on it with `conflict`, writing nothing, until `ResumeQueue`; a plain `SubmitMessage`, `RetryGeneration` and `StopGeneration` are unaffected, and neither Retry nor any other command resumes it. The pause survives a restart and is stated by the snapshot's `queuePause`.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "attachmentReferences", "branchId", "commandId", "contextReferences", "conversationId", "editableParts", "protocolVersion", "workspaceId"],
@@ -305,6 +305,22 @@
         "queuedSubmissionId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/QueuedSubmissionId" },
         "targetPosition": { "type": "integer", "minimum": 1, "maximum": 100000 },
         "expectedVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ViewStateVersion" }
+      }
+    },
+    "ResumeQueueRequest": {
+      "title": "ResumeQueueRequest",
+      "description": "Lets one path's queue advance again after the answer that paused it (R151.D3). A path pauses when a job on it ends failed (a policy denial included), retryable or stopped while a row on it is still waiting, or when a job is still running at service start (uncertain outcome); the snapshot states the pause as `queuePause`, and a drain (`SubmitMessage` naming a waiting row) on a paused path is refused with `conflict`. `pausedByGenerationJobId` names the answer whose pause the caller saw, so a pause a newer answer set after that view is not lifted unseen: that, an unpaused path, and a branch or conversation that is not this one are the same governed conflict, writing nothing. Resume closes every open pause on the path and does nothing else -- it drains no row and retries no answer; Retry, likewise, never resumes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "branchId", "commandId", "conversationId", "pausedByGenerationJobId", "protocolVersion", "workspaceId"],
+      "properties": {
+        "protocolVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ProtocolVersion" },
+        "commandId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/CommandId" },
+        "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
+        "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+        "branchId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/BranchId" },
+        "pausedByGenerationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationJobId" }
       }
     },
     "CancelQueuedSubmissionRequest": {

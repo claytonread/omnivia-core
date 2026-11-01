@@ -172,6 +172,7 @@ from omnivia_core_runtime.storage.chat import (
     read_messages_by_conversation_sequence,
     read_queue_order_for_conversation,
     read_queue_order_projection,
+    read_queue_pause,
     read_queued_submission,
 )
 from omnivia_core_runtime.storage.chat_attachments import (
@@ -193,6 +194,7 @@ __all__ = [
     "ENQUEUE_MESSAGE_COMMAND",
     "REMOVE_STAGED_ATTACHMENT_COMMAND",
     "REORDER_QUEUED_SUBMISSION_COMMAND",
+    "RESUME_QUEUE_COMMAND",
     "RETRY_GENERATION_COMMAND",
     "SAVE_DRAFT_COMMAND",
     "SET_MESSAGE_FEEDBACK_COMMAND",
@@ -209,6 +211,8 @@ CANCEL_QUEUED_SUBMISSION_COMMAND: Final = "CancelQueuedSubmission"
 CREATE_CONVERSATION_COMMAND: Final = "CreateConversation"
 ENQUEUE_MESSAGE_COMMAND: Final = "EnqueueMessage"
 REORDER_QUEUED_SUBMISSION_COMMAND: Final = "ReorderQueuedSubmission"
+#: R151.D3: lets a path's queue advance again after the answer that paused it.
+RESUME_QUEUE_COMMAND: Final = "ResumeQueue"
 RETRY_GENERATION_COMMAND: Final = "RetryGeneration"
 STOP_GENERATION_COMMAND: Final = "StopGeneration"
 SUBMIT_MESSAGE_COMMAND: Final = "SubmitMessage"
@@ -442,6 +446,17 @@ _CANCEL_QUEUE_FIELDS: Final = frozenset(
         "queuedSubmissionId",
     }
 )
+_RESUME_QUEUE_FIELDS: Final = frozenset(
+    {
+        "protocolVersion",
+        "commandId",
+        "workspaceId",
+        "conversationId",
+        "actorId",
+        "branchId",
+        "pausedByGenerationJobId",
+    }
+)
 _STOP_GENERATION_FIELDS: Final = frozenset(
     {
         "protocolVersion",
@@ -526,6 +541,13 @@ _MESSAGE_QUEUE_CONTENT: Final = (
 _MESSAGE_QUEUE_ROUTE: Final = (
     "the request's provider route differs from the route the queued submission pinned "
     "at enqueue time"
+)
+_MESSAGE_QUEUE_PAUSED: Final = (
+    "the queue on this path is paused after a failed, stopped or uncertain answer; "
+    "ResumeQueue lets it advance"
+)
+_MESSAGE_QUEUE_NOT_PAUSED: Final = (
+    "the queue on this path is not paused by the answer this command names"
 )
 _MESSAGE_QUEUE_DRAINED: Final = (
     "the queued submission this command names has already been drained by another "
@@ -762,6 +784,16 @@ class _CancelQueuedSubmission:
     conversation_id: str
     actor_id: str
     queued_submission_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ResumeQueue:
+    command_id: str
+    workspace_id: str
+    conversation_id: str
+    actor_id: str
+    branch_id: str
+    paused_by_generation_job_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -1789,6 +1821,29 @@ def _decode_reorder(command: Mapping[str, Any]) -> _ReorderQueuedSubmission:
     )
 
 
+def _decode_resume_queue(command: Mapping[str, Any]) -> _ResumeQueue:
+    unknown = sorted(set(command) - _RESUME_QUEUE_FIELDS)
+    if unknown:
+        raise _invalid(unknown[0], "is not a field of this command")
+    protocol_version = command.get("protocolVersion")
+    if not isinstance(protocol_version, str):
+        raise _invalid("protocolVersion", "is not this contract's wire version")
+    try:
+        negotiate_protocol_version(protocol_version)
+    except UnsupportedProtocolVersionError as error:
+        raise _invalid(
+            "protocolVersion", "is not this contract's wire version"
+        ) from error
+    return _ResumeQueue(
+        command_id=_identifier(command, "commandId"),
+        workspace_id=_identifier(command, "workspaceId"),
+        conversation_id=_identifier(command, "conversationId"),
+        actor_id=_identifier(command, "actorId"),
+        branch_id=_identifier(command, "branchId"),
+        paused_by_generation_job_id=_identifier(command, "pausedByGenerationJobId"),
+    )
+
+
 def _decode_cancel_queue(command: Mapping[str, Any]) -> _CancelQueuedSubmission:
     unknown = sorted(set(command) - _CANCEL_QUEUE_FIELDS)
     if unknown:
@@ -2130,6 +2185,18 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
             # names a different branch cannot be this row's drain.
             if request.branch_id is None or request.branch_id != queued_row.branch_id:
                 raise ChatAggregateConflict(_MESSAGE_QUEUE_ROW)
+            # R151.D3: after a failed, stopped or uncertain answer the path's queue
+            # waits for ResumeQueue; a plain send (no queued row) is not advancement.
+            if (
+                read_queue_pause(
+                    writer.connection,
+                    workspace_id=writer.workspace_id,
+                    conversation_id=request.conversation_id,
+                    branch_id=queued_row.branch_id,
+                )
+                is not None
+            ):
+                raise ChatAggregateConflict(_MESSAGE_QUEUE_PAUSED)
             refusal: Exception | None = None
             try:
                 queued_references, queued_contexts = queued_submission_references(
@@ -3732,6 +3799,52 @@ def _cancel_queued_submission(request: _CancelQueuedSubmission) -> ChatCommand:
     return command
 
 
+def _resume_queue(request: _ResumeQueue) -> ChatCommand:
+    """Let a paused path's queue advance again (R151.D3).
+
+    Names the answer whose pause the caller saw (`pausedByGenerationJobId`), so a pause
+    a newer answer set after that view is not lifted unseen: that, an unpaused path,
+    and a branch or conversation that is not this one are the same governed conflict.
+    Closes every open pause on the path and nothing else -- it drains nothing, retries
+    nothing and leaves the failed answer's own Retry where it was.
+    """
+
+    def command(
+        writer: ChatWriter, settlement: MutationSettlementContext
+    ) -> Mapping[str, Any]:
+        conversation = read_conversation(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            conversation_id=request.conversation_id,
+        )
+        branch = read_branch(
+            writer.connection, workspace_id=writer.workspace_id, branch_id=request.branch_id
+        )
+        pause = (
+            None
+            if conversation is None
+            or conversation.state != "active"
+            or branch is None
+            or branch.conversation_id != request.conversation_id
+            else read_queue_pause(
+                writer.connection,
+                workspace_id=writer.workspace_id,
+                conversation_id=request.conversation_id,
+                branch_id=request.branch_id,
+            )
+        )
+        if pause is None or pause.generation_job_id != request.paused_by_generation_job_id:
+            raise ChatAggregateConflict(_MESSAGE_QUEUE_NOT_PAUSED)
+        writer.resume_queue(
+            conversation_id=request.conversation_id,
+            branch_id=request.branch_id,
+            resumed_at_us=settlement.settled_at_us,
+        )
+        return _ack(RESUME_QUEUE_COMMAND, request.command_id, request.conversation_id)
+
+    return command
+
+
 def _stop_generation(request: _StopGeneration) -> ChatCommand:
     def command(
         writer: ChatWriter, settlement: MutationSettlementContext
@@ -5220,6 +5333,13 @@ def resolve_chat_command(
                 "workspaceId", "is not the workspace this request was authorized for"
             )
         return _cancel_queued_submission(cancel_queue)
+    if request.command_name == RESUME_QUEUE_COMMAND:
+        resume_queue = _decode_resume_queue(request.command)
+        if resume_queue.workspace_id != context.workspace_id:
+            raise _invalid(
+                "workspaceId", "is not the workspace this request was authorized for"
+            )
+        return _resume_queue(resume_queue)
     if request.command_name == STOP_GENERATION_COMMAND:
         stop_generation = _decode_stop_generation(request.command)
         if stop_generation.workspace_id != context.workspace_id:

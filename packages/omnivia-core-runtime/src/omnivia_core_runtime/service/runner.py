@@ -75,6 +75,7 @@ from omnivia_core_runtime.storage.backup import (
     InstallationLayout,
     back_up_before_migrating,
 )
+from omnivia_core_runtime.storage.chat import pause_queues_after_uncertain_answers
 from omnivia_core_runtime.storage.connection import (
     OpenMode,
     StorageError,
@@ -659,6 +660,19 @@ class ServiceRunner:
                 "AND NOT EXISTS (SELECT 1 FROM omnivia_job_application_metadata m "
                 "WHERE m.job_id = omnivia_durable_jobs.job_id)",
                 (self.generation,),
+            )
+
+        # R151.D3: a chat job still `running` here belonged to the previous process and
+        # nothing else recovers it, so its answer is uncertain -- pause its path's queue
+        # (once per job, so a later restart cannot undo the person's Resume).
+        with fenced_transaction(
+            connection,
+            self.identity,
+            workspace_id=self.workspace_id,
+            fencing_generation=self.generation,
+        ):
+            pause_queues_after_uncertain_answers(
+                connection, workspace_id=self.workspace_id, now_us=now_us
             )
 
         # Engineering source invalidation (migration 0054): a stream left mid-event

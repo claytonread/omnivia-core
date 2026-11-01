@@ -840,6 +840,18 @@ class QueueOrderProjection:
 
 
 @dataclass(frozen=True, slots=True)
+class QueuePause:
+    """An open pause on one path's queue (0081, R151.D3) and the answer that set it."""
+
+    workspace_id: str
+    conversation_id: str
+    branch_id: str
+    generation_job_id: str
+    cause: str
+    paused_at_us: int
+
+
+@dataclass(frozen=True, slots=True)
 class ActiveQueueEntry:
     """One actor's active (`queued`) submission, joined to its order projection.
 
@@ -961,6 +973,8 @@ class ConversationSnapshotInputs:
     #: site changes.
     tool_calls: tuple[ChatToolCall, ...] = ()
     tool_calls_truncated: bool = False
+    #: R151.D3: the selected path's open queue pause, read in this same window.
+    queue_pause: QueuePause | None = None
 
 
 # --- writer -----------------------------------------------------------------------
@@ -2466,6 +2480,22 @@ class ChatWriter:
             ),
         )
         _require_cas_match(cursor, "queued submission", queued_submission_id)
+
+    def resume_queue(
+        self, *, conversation_id: str, branch_id: str, resumed_at_us: int
+    ) -> int:
+        """Close every open pause on one path (R151.D3); returns how many it closed.
+
+        `MAX` keeps a resume stamped no earlier than its pause even if the clock stepped
+        back, which 0081's CHECK requires.
+        """
+        cursor = self.connection.execute(
+            "UPDATE omnivia_chat_queue_pauses SET resumed_at_us = MAX(?, paused_at_us) "
+            "WHERE workspace_id = ? AND conversation_id = ? AND branch_id = ? "
+            "AND resumed_at_us IS NULL",
+            (resumed_at_us, self.workspace_id, conversation_id, branch_id),
+        )
+        return cursor.rowcount
 
     def update_queued_submission_content(
         self,
@@ -5309,6 +5339,54 @@ def _queue_order_projection_from_row(row: tuple[Any, ...]) -> QueueOrderProjecti
     )
 
 
+def read_queue_pause(
+    connection: sqlite3.Connection, *, workspace_id: str, conversation_id: str, branch_id: str
+) -> QueuePause | None:
+    """The path's latest open pause, or `None` while its queue may advance (R151.D3)."""
+    row = connection.execute(
+        "SELECT workspace_id, conversation_id, branch_id, generation_job_id, cause, "
+        "paused_at_us FROM omnivia_chat_queue_pauses "
+        "WHERE workspace_id = ? AND conversation_id = ? AND branch_id = ? "
+        "AND resumed_at_us IS NULL "
+        "ORDER BY paused_at_us DESC, generation_job_id DESC LIMIT 1",
+        (workspace_id, conversation_id, branch_id),
+    ).fetchone()
+    return None if row is None else QueuePause(*row)
+
+
+def pause_queues_after_uncertain_answers(
+    connection: sqlite3.Connection, *, workspace_id: str, now_us: int
+) -> int:
+    """Pause every path whose job is still `running` at service start (R151.D3).
+
+    Nothing else recovers such a job, so its answer is uncertain. Only a path with a
+    waiting row is paused -- as 0081's trigger does for a failed answer -- and each job
+    at most once: a path the person already resumed past this job stays resumed, so a
+    restart cannot undo a Resume. The caller holds the fenced transaction.
+    """
+    cursor = connection.execute(
+        "INSERT INTO omnivia_chat_queue_pauses (workspace_id, conversation_id, branch_id, "
+        "generation_job_id, cause, paused_at_us) "
+        "SELECT j.workspace_id, j.conversation_id, j.branch_id, j.generation_job_id, "
+        "'outcome_unknown', ? "
+        "FROM omnivia_chat_generation_job_status_projection s "
+        "JOIN omnivia_chat_generation_jobs j ON j.workspace_id = s.workspace_id "
+        "AND j.generation_job_id = s.generation_job_id "
+        "WHERE s.workspace_id = ? AND s.state = 'running' AND EXISTS ("
+        "SELECT 1 FROM omnivia_chat_queued_submissions q "
+        "WHERE q.workspace_id = j.workspace_id AND q.conversation_id = j.conversation_id "
+        "AND q.branch_id = j.branch_id AND q.state = 'queued' AND NOT EXISTS ("
+        "SELECT 1 FROM omnivia_chat_generation_jobs g "
+        "WHERE g.workspace_id = q.workspace_id AND g.conversation_id = q.conversation_id "
+        "AND g.branch_id = q.branch_id AND g.idempotency_key = q.idempotency_key)) "
+        "ON CONFLICT (workspace_id, conversation_id, branch_id, generation_job_id) "
+        "DO UPDATE SET cause = excluded.cause, paused_at_us = excluded.paused_at_us, "
+        "resumed_at_us = NULL WHERE omnivia_chat_queue_pauses.cause <> 'outcome_unknown'",
+        (now_us, workspace_id),
+    )
+    return cursor.rowcount
+
+
 def read_queue_order_projection(
     connection: sqlite3.Connection, *, workspace_id: str, queued_submission_id: str
 ) -> QueueOrderProjection | None:
@@ -5588,6 +5666,16 @@ def read_conversation_snapshot_inputs(
                 generation_job_ids_truncated=len(job_ids) > _BRANCH_JOB_SNAPSHOT_LIMIT,
                 queued_submissions=queue_rows[:_QUEUE_SNAPSHOT_LIMIT],
                 queued_submissions_truncated=len(queue_rows) > _QUEUE_SNAPSHOT_LIMIT,
+                queue_pause=(
+                    None
+                    if branch is None
+                    else read_queue_pause(
+                        connection,
+                        workspace_id=workspace_id,
+                        conversation_id=conversation_id,
+                        branch_id=branch.branch_id,
+                    )
+                ),
                 drafts=read_active_drafts(
                     connection,
                     workspace_id=workspace_id,

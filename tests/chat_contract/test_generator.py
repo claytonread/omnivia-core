@@ -138,7 +138,7 @@ def test_extract_vocabularies_returns_the_governed_counts() -> None:
     vocab = generator.extract_vocabularies()
     # 30 -> 32: C8's ReviewDecision and SubmitHumanInput; 33 adds private
     # actor-scoped message feedback.
-    assert len(vocab["CHAT_COMMAND_NAMES"]) == 33
+    assert len(vocab["CHAT_COMMAND_NAMES"]) == 34  # + ResumeQueue (R151.D3)
     assert len(vocab["ERROR_CODES"]) == 24
     # 18 -> 19: C8's chat.tool_call.state_changed.
     assert len(vocab["CHAT_EVENT_TYPES"]) == 19

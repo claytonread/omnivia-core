@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '2ba538a48a06d1166b8386714f9ed23b329e90f540ed6ecf8d0656c2019dab9f'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '50f4cc3e6825273666eff01a24f5473d198034131a71afcfce731145dbc1c69e'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -181,7 +181,7 @@ BRIDGE_SNAPSHOT_ITEM_KINDS: Final[tuple[str, ...]] = (
     'tool_call',
 )
 
-#: The closed v1 initial Chat command registry (commands.schema.json ChatCommandName), 33 members.
+#: The closed v1 initial Chat command registry (commands.schema.json ChatCommandName), 34 members.
 CHAT_COMMAND_NAMES: Final[tuple[str, ...]] = (
     'CreateConversation',
     'CreateScopedConversation',
@@ -194,6 +194,7 @@ CHAT_COMMAND_NAMES: Final[tuple[str, ...]] = (
     'UpdateQueuedSubmission',
     'ReorderQueuedSubmission',
     'CancelQueuedSubmission',
+    'ResumeQueue',
     'SubmitMessage',
     'StopGeneration',
     'RetryGeneration',

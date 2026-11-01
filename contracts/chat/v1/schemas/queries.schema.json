@@ -342,6 +342,19 @@
         "label": { "type": "string", "minLength": 1, "maxLength": 200, "description": "The visible label for this option." }
       }
     },
+    "QueuePauseProjection": {
+      "title": "QueuePauseProjection",
+      "description": "Why one path's queue is paused (R151.D3): the answer that paused it, its cause, and when. `cause` is `failed` (a failed or retryable answer, a policy denial included -- the job's own document states its error), `stopped` (the answer was stopped or cancelled) or `outcome_unknown` (the job was still running when the service started, so its answer is uncertain). `pausedByGenerationJobId` is what `ResumeQueue` must name. While paused, Core refuses every drain on the path; Resume closes it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["branchId", "cause", "pausedAt", "pausedByGenerationJobId"],
+      "properties": {
+        "branchId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/BranchId" },
+        "pausedByGenerationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationJobId" },
+        "cause": { "enum": ["failed", "stopped", "outcome_unknown"] },
+        "pausedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" }
+      }
+    },
     "QueuedSubmissionProjection": {
       "title": "QueuedSubmissionProjection",
       "description": "The authenticated actor's own active (`queued`) offline-queue submission, joined to its `omnivia_chat_queue_order_projection` row (W5 GB-05). Carries two distinct optimistic tokens on purpose: `version` is the submission's own content token (`UpdateQueuedSubmission.expectedVersion`), `orderVersion` is the order projection's (`ReorderQueuedSubmission.expectedVersion`); they advance independently and neither substitutes for the other. `attachmentReferences`/`contextReferences` are the row's own pinned references in stored order, so a drain can restate them exactly (Core re-resolves each context reference at the drain); `targetReference` is honestly absent for the target subset this build serves. `generationJobId` is the row's own correlated job where one already exists, identity only. Never exposes claim owner, sanitized internal detail or idempotency key -- those are execution-claim internals, not actor-facing queue state.",
@@ -417,6 +430,10 @@
           "description": "The durable MessageBranch record the resolved `path` was taken from (REF-042 §7.5). Optional, so a snapshot a consumer already accepts stays valid; present wherever the answering authority holds the record, because `headVersion` is the optimistic token a later SubmitMessage must state and `path` is a disposable projection that does not carry it (REF-042 §15.4, §21.4). Never a second branch identity: `branchId` here is `path.branchId`, and `currentHeadMessageId` is `path.headMessageId`."
         },
         "viewState": { "$ref": "https://contracts.omnivia.dev/chat/v1/viewstate.schema.json#/$defs/ConversationViewState" },
+        "queuePause": {
+          "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/QueuePauseProjection",
+          "description": "Present while this snapshot's selected path's queue is paused (R151.D3); absent while it may advance. Optional and compatible."
+        },
         "queuedSubmissions": {
           "type": "array",
           "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/QueuedSubmissionProjection" },

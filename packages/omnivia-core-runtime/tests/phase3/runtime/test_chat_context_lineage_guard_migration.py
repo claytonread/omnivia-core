@@ -68,7 +68,7 @@ def test_a_0078_workspace_with_lineage_reaches_0079_and_then_refuses_an_unfenced
             holder.connection.close()
     _external_insert(path, "job-external")  # the gap 0079 closes
 
-    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [79, 80]
+    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [79, 80, 81]
     # Before ownership is taken: an owned connection holds the file's lock.
     with pytest.raises(sqlite3.Error, match="no such function|unguarded INSERT"):
         _external_insert(path, "job-after-external")

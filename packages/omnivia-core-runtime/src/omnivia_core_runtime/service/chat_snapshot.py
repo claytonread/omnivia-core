@@ -898,6 +898,14 @@ def _read_snapshot(
         snapshot["queuedSubmissions"] = [
             _queued_submission(entry) for entry in inputs.queued_submissions
         ]
+    if inputs.queue_pause is not None:
+        # R151.D3: this path's queue waits for ResumeQueue, and this answer is why.
+        snapshot["queuePause"] = {
+            "branchId": inputs.queue_pause.branch_id,
+            "pausedByGenerationJobId": inputs.queue_pause.generation_job_id,
+            "cause": inputs.queue_pause.cause,
+            "pausedAt": _timestamp(inputs.queue_pause.paused_at_us),
+        }
     # The actor's drafts for this conversation, device and principal, read inside
     # the one authoritative read (`read_conversation_snapshot_inputs` now carries
     # them), so a snapshot remains exactly one observation of one revision window.
