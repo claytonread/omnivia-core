@@ -948,7 +948,7 @@ def test_every_stored_job_state_projects_exact_fields_and_the_real_version(
                     current_attempt_id=status_fields.get("current_attempt_id"),
                     result_message_id=status_fields.get("result_message_id"),
                 ),
-                _status(JOB_1, state=stored, version=7, **status_fields, **finished),
+                _status(JOB_1, state=stored, version=7, control_revision=3, **status_fields, **finished),
             )
         }
     )
@@ -965,6 +965,8 @@ def test_every_stored_job_state_projects_exact_fields_and_the_real_version(
         "graphRevisionObserved": 7,
         # The projection's own token: never inferred, never the foundation row's.
         "version": 7,
+        # ... and its own control revision (R151.C2), distinct from the version.
+        "controlRevision": 3,
         "schemaVersion": 1,
         "createdAt": "2052-05-22T14:13:30Z",
         "updatedAt": "2052-05-22T14:13:31.500Z",

@@ -24,13 +24,17 @@
         },
         "promptContextManifest": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/PromptContextManifest" },
         "currentAttemptId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationAttemptId" },
+        "controlRevision": {
+          "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationControlRevision",
+          "description": "The value `SubmitSteeringInput.expectedGenerationVersion` must state to steer this Job (R151.C2). Optional and compatible: an authority that predates it omits it, and a consumer that has never seen it stays valid."
+        },
         "resultMessageId": {
           "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/MessageId",
           "description": "Present only when `state` is `succeeded` (REF-042 §17.3)."
         },
         "version": {
           "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationJobVersion",
-          "description": "The Job's real control token (C6): the owning authority advances it on every durable change to this Job, and a control command (`SubmitSteeringInput.expectedGenerationVersion`) states the value its caller observed. A reader never infers a version it was not given."
+          "description": "The Job's status token (C6): the owning authority advances it on every durable change to this Job, streamed output included. A reader never infers a version it was not given. Steering states `controlRevision`, not this (R151.C2)."
         },
         "schemaVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/SchemaVersion" },
         "createdAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },

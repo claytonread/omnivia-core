@@ -4823,7 +4823,10 @@ def _submit_steering_input(request: _SubmitSteeringInput) -> ChatCommand:
             or status.state != "running"
             or job.current_attempt_id is None
             or status.current_attempt_id != job.current_attempt_id
-            or status.version != request.expected_version
+            # R151.C2: the job's control revision, which only its lifecycle advances.
+            # `version` also moves on every streamed delta and lease renewal, so a
+            # caller that matched it raced the stream it was trying to steer.
+            or status.control_revision != request.expected_version
         ):
             raise ChatAggregateConflict(_STEERING_TARGET)
         attempt_id = job.current_attempt_id
@@ -4956,7 +4959,9 @@ def _submit_steering_input(request: _SubmitSteeringInput) -> ChatCommand:
             )
             writer.update_generation_job_status_projection(
                 generation_job_id=request.job_id,
-                expected_version=request.expected_version,
+                # The version read above, in this same transaction: a delta can't
+                # land in between, and the caller's token is the control revision.
+                expected_version=status.version,
                 state=status.state,
                 updated_at_us=now,
                 current_attempt_id=status.current_attempt_id,

@@ -277,7 +277,7 @@ def test_a_held_stream_leaves_the_service_answering_and_then_settles(
             | {
                 "conversationId": conversation,
                 "targetGenerationJobId": job_id,
-                "expectedGenerationVersion": running["version"],
+                "expectedGenerationVersion": running["controlRevision"],
                 "expectedActiveState": "running",
                 "requestedBoundary": "earliest_safe",
                 "editableParts": [{"type": "text", "payload": {"text": "shorter"}}],

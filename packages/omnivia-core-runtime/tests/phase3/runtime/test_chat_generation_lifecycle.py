@@ -33,6 +33,7 @@ from typing import Any
 
 import pytest
 import test_application_audit_idempotency_migration as m1
+from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.service.chat_generation import (
     MAX_RESPONSE_TEXT_BYTES,
     ClaimedGeneration,
@@ -1312,11 +1313,71 @@ def test_each_durable_job_change_advances_the_version_exactly_once(seeded: m1.Ow
 
     assert seen == [2, 3, 4, 5, 6]
     final = status_of(seeded)
+    # R151.C2: the claim and the finish are the lifecycle; the start, the delta and
+    # the renewal are not, so the control revision moved twice.
+    assert final.control_revision == 3
     assert (final.state, final.result_message_id, final.finished_at_us) == (
         "succeeded",
         RESULT_MESSAGE_ID,
         BASE_US + 33,
     )
+
+
+def test_only_the_lifecycle_advances_the_control_revision(seeded: m1.Owned) -> None:
+    """R151.C2: streamed output and lease renewals advance `version`, never the
+    control revision a steering caller states; the claim and the finish do."""
+    claim(seeded)
+    seen = [status_of(seeded).control_revision]
+    append(seeded, STREAM_START, now_us=BASE_US + 30)
+    for ordinal in range(1, 4):
+        append_text(
+            seeded,
+            delta_wire(ordinal=ordinal, providerEventId=f"provider-event-m4-d{ordinal}"),
+            chunk_ordinal=ordinal - 1,
+            now_us=BASE_US + 30 + ordinal,
+        )
+        seen.append(status_of(seeded).control_revision)
+    renew_generation_lease(
+        seeded.connection,
+        seeded.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+        generation_job_id=JOB_ID,
+        lease_owner=LEASE_OWNER,
+        now_us=BASE_US + 35,
+    )
+    seen.append(status_of(seeded).control_revision)
+    assert status_of(seeded).version == 7
+    commit_result_message(seeded)
+    append(seeded, FINISH, now_us=BASE_US + 36, result_message_id=RESULT_MESSAGE_ID)
+    seen.append(status_of(seeded).control_revision)
+
+    assert seen == [2, 2, 2, 2, 2, 3]
+
+
+def test_the_control_revision_rule_is_enforced_by_the_database(seeded: m1.Owned) -> None:
+    """0080's trigger, not only its writer: a revision step with no lifecycle change,
+    or a lifecycle change with no step, is refused."""
+    claim(seeded)
+    status = status_of(seeded)
+    cases = ((status.control_revision + 1, "running"), (status.control_revision, "failed"))
+    for control_revision, state in cases:
+        with (
+            pytest.raises(sqlite3.IntegrityError, match="control revision"),
+            fenced_transaction(
+                seeded.connection,
+                seeded.identity,
+                workspace_id=WORKSPACE_ID,
+                fencing_generation=seeded.generation,
+            ),
+        ):
+            seeded.connection.execute(
+                "UPDATE omnivia_chat_generation_job_status_projection "
+                "SET control_revision = ?, state = ?, version = version + 1 "
+                "WHERE workspace_id = ? AND generation_job_id = ?",
+                (control_revision, state, WORKSPACE_ID, JOB_ID),
+            )
+    assert status_of(seeded) == status
 
 
 def test_a_same_state_advance_keeps_the_attempt_and_leaves_no_result_or_error(

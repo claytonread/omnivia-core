@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 import test_application_audit_idempotency_migration as m1
+import test_chat_generation_lifecycle as life
 import test_v06_5_s0_mutation_foundation as s0
 from omnivia_core_runtime.ownership.identity import SystemClock
 from omnivia_core_runtime.service import chat_submit
@@ -325,7 +326,8 @@ def test_supersession_is_atomic_and_emits_old_then_new_with_one_status_step(
     second = _ok(
         _send(
             seeded,
-            _steer(job_id, command_id="cmd-c6-second", version=3, supersedesDirectionId=first,
+            # Still control revision 2: steering is not a lifecycle change (R151.C2).
+            _steer(job_id, command_id="cmd-c6-second", version=2, supersedesDirectionId=first,
                    parts=[{"type": "text", "payload": {"text": "Actually, the risks."}}]),
         )
     )
@@ -408,7 +410,7 @@ def test_a_reused_direction_identity_collides_instead_of_inserting_twice(
     chat_submit.steering_direction_id = lambda *_a: first  # type: ignore[assignment]
     try:
         settled = _state(seeded, job_id)
-        response = _send(seeded, _steer(job_id, command_id="cmd-c6-collide", version=3, supersedesDirectionId=first))
+        response = _send(seeded, _steer(job_id, command_id="cmd-c6-collide", version=2, supersedesDirectionId=first))
     finally:
         chat_submit.steering_direction_id = original  # type: ignore[assignment]
     assert _code(response) == "conflict"
@@ -436,6 +438,36 @@ def test_a_stale_expected_version_refuses_and_writes_nothing(seeded: m1.Owned) -
     for version in (1, 3):
         assert _code(_send(seeded, _steer(job_id, command_id=f"cmd-c6-v{version}", version=version))) == "conflict"
     assert _state(seeded, job_id) == settled
+
+
+def test_a_steer_states_the_control_revision_so_streamed_output_cannot_make_it_stale(
+    seeded: m1.Owned,
+) -> None:
+    """R151.C2: every delta advances the status `version`; the control revision a
+    steering caller states moves only with the job's lifecycle."""
+    job_id = _running(seeded)
+    attempt = {"generation_job_id": job_id, "generation_attempt_id": "cmd-c6a.attempt1"}
+    life.append(seeded, life.STREAM_START, now_us=BASE_US + 2_000_010, **attempt)
+    for ordinal in range(1, 4):
+        life.append_text(
+            seeded,
+            life.delta_wire(ordinal=ordinal, providerEventId=f"provider-event-c2-{ordinal}"),
+            chunk_ordinal=ordinal - 1,
+            now_us=BASE_US + 2_000_010 + ordinal,
+            **attempt,
+        )
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.version, status.control_revision) == (6, 2)
+
+    settled = _state(seeded, job_id)
+    # The streamed version a caller read a moment ago is refused, writing nothing ...
+    assert _code(_send(seeded, _steer(job_id, command_id="cmd-c2-by-version", version=6))) == "conflict"
+    assert _state(seeded, job_id) == settled
+    # ... and the control revision it read before the stream began is still good.
+    _ok(_send(seeded, _steer(job_id, command_id="cmd-c2-by-revision", version=2)))
 
 
 def test_a_missing_queued_or_terminal_target_refuses_without_writes(seeded: m1.Owned) -> None:
@@ -539,7 +571,7 @@ def test_supersession_refuses_foreign_terminal_absent_and_other_job_directions(s
     other_job = _running(seeded, "c6b", head=("cmd-c6a.msg", 2, SEEDED_SEQUENCE + 1))
     foreign = _seed_foreign_direction(seeded, other_job)  # a pending Direction on the other job
     first = _direction_id(_ok(_send(seeded, _steer(job_id))))
-    _ok(_send(seeded, _steer(job_id, command_id="cmd-c6-second", version=3, supersedesDirectionId=first)))
+    _ok(_send(seeded, _steer(job_id, command_id="cmd-c6-second", version=2, supersedesDirectionId=first)))
     live = _directions(seeded, job_id)[-1].direction_id
     settled = _state(seeded, job_id) | {"other": _state(seeded, other_job)}
     version = _status_version(seeded, job_id)
@@ -577,7 +609,7 @@ def test_a_cas_or_storage_failure_leaves_neither_half_of_the_mutation(
         raise fault
 
     monkeypatch.setattr(chat.ChatWriter, "update_generation_job_status_projection", fail)
-    command = _steer(job_id, command_id="cmd-c6-fault", version=3, supersedesDirectionId=first)
+    command = _steer(job_id, command_id="cmd-c6-fault", version=2, supersedesDirectionId=first)
     try:
         response = _send(seeded, command)
     except RuntimeError:

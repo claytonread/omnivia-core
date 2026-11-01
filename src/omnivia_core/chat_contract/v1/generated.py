@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = 'ed973968e51523bfd5bc9a40c397658154ac12498a8836d29c69bc9a0b68699d'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '2ba538a48a06d1166b8386714f9ed23b329e90f540ed6ecf8d0656c2019dab9f'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -1148,7 +1148,7 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                     'const': 'running',
                 },
                 'expectedGenerationVersion': {
-                    '$ref': 'common.schema.json#/$defs/GenerationJobVersion',
+                    '$ref': 'common.schema.json#/$defs/GenerationControlRevision',
                 },
                 'protocolVersion': {
                     '$ref': 'common.schema.json#/$defs/ProtocolVersion',
@@ -1430,6 +1430,11 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
         },
         'common.schema.json#/$defs/GenerationAttemptId': {
             '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+        },
+        'common.schema.json#/$defs/GenerationControlRevision': {
+            'maximum': 9007199254740991,
+            'minimum': 1,
+            'type': 'integer',
         },
         'common.schema.json#/$defs/GenerationEventSequence': {
             'maximum': 9007199254740991,

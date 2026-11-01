@@ -274,7 +274,9 @@ def move_status(
     version: int = 2,
     **columns: object,
 ) -> None:
-    """One guarded 0030 projection transition, version advanced by one."""
+    """One guarded 0030 projection transition, version advanced by one, and 0080's
+    control revision advanced by its own rule (one step exactly when a lifecycle
+    column changes), as the runtime's only writer does."""
     assignments = {
         "state": state,
         "current_attempt_id": attempt_id,
@@ -282,13 +284,31 @@ def move_status(
         "updated_at_us": BASE_US + 250,
         **columns,
     }
+    lifecycle = [name for name in _LIFECYCLE_COLUMNS if name in assignments]
     with foundation.guarded(holder):
         holder.connection.execute(
-            f"UPDATE {STATUS} SET "
+            f"UPDATE {STATUS} SET control_revision = control_revision + (CASE WHEN "
+            + " OR ".join(f"{name} IS NOT ?" for name in lifecycle)
+            + " THEN 1 ELSE 0 END), "
             + ", ".join(f"{name} = ?" for name in assignments)
             + " WHERE workspace_id = ? AND generation_job_id = ?",
-            (*assignments.values(), WORKSPACE_ID, job_id),
+            (
+                *(assignments[name] for name in lifecycle),
+                *assignments.values(),
+                WORKSPACE_ID,
+                job_id,
+            ),
         )
+
+
+_LIFECYCLE_COLUMNS = (
+    "state",
+    "current_attempt_id",
+    "result_message_id",
+    "sanitized_error_code",
+    "sanitized_error_detail",
+    "finished_at_us",
+)
 
 
 FAILED = {

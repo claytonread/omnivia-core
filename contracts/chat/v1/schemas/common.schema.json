@@ -312,7 +312,15 @@
     },
     "GenerationJobVersion": {
       "title": "GenerationJobVersion",
-      "description": "The optimistic-concurrency and control token of one Generation Job (C6): a positive integer the owning authority advances on every durable change to the Job, so a control command such as `SubmitSteeringInput.expectedGenerationVersion` states the Job version its caller observed and a stale view is refused rather than applied to a Job that has moved on. Never a graph revision and never a view-state version. The initial authoritative token is `1`, matching the durable Generation Job status projection that initializes `version` at `1` and enforces `version >= 1`; zero is never a valid token.",
+      "description": "The optimistic-concurrency token of one Generation Job's status (C6): a positive integer the owning authority advances on every durable change to the Job -- including each streamed delta, reasoning summary, structured output and lease renewal -- so it orders the Job's observable progress. It is not the steering token: `SubmitSteeringInput.expectedGenerationVersion` states a `GenerationControlRevision` instead (R151.C2), because a version read one delta ago is already stale. Never a graph revision and never a view-state version. The initial authoritative token is `1`, matching the durable Generation Job status projection that initializes `version` at `1` and enforces `version >= 1`; zero is never a valid token.",
+
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "GenerationControlRevision": {
+      "title": "GenerationControlRevision",
+      "description": "The control revision of one Generation Job (R151.C2): a positive integer that starts at `1` and advances by exactly one when, and only when, the Job's lifecycle changes -- its state, current Attempt, result Message, or terminal error or finish. Streamed deltas, reasoning summaries, structured outputs and lease renewals never advance it (they advance `GenerationJobVersion` alone), so a control command such as `SubmitSteeringInput` can name the run its caller saw without racing the stream. The owning authority enforces the rule durably.",
       "type": "integer",
       "minimum": 1,
       "maximum": 9007199254740991

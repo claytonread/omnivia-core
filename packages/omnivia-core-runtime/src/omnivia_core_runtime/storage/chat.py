@@ -605,6 +605,9 @@ class GenerationJobStatusProjection:
     schema_version: int
     updated_at_us: int
     finished_at_us: int | None
+    #: R151.C2 (0080): advances only when the job's lifecycle does -- never on a
+    #: streamed delta or a lease renewal, which advance `version` alone.
+    control_revision: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -2584,13 +2587,25 @@ class ChatWriter:
         sanitized_error_detail: str | None = None,
         finished_at_us: int | None = None,
     ) -> None:
+        # 0080 fixes the control revision's rule in a trigger; this states the same
+        # rule, so it advances only when one of the lifecycle columns changes.
         cursor = self.connection.execute(
-            "UPDATE omnivia_chat_generation_job_status_projection SET state = ?, "
+            "UPDATE omnivia_chat_generation_job_status_projection SET "
+            "control_revision = control_revision + (CASE WHEN state IS NOT ? "
+            "OR current_attempt_id IS NOT ? OR result_message_id IS NOT ? "
+            "OR sanitized_error_code IS NOT ? OR sanitized_error_detail IS NOT ? "
+            "OR finished_at_us IS NOT ? THEN 1 ELSE 0 END), state = ?, "
             "current_attempt_id = ?, result_message_id = ?, sanitized_error_code = ?, "
             "sanitized_error_detail = ?, version = ?, updated_at_us = ?, "
             "finished_at_us = ? "
             "WHERE workspace_id = ? AND generation_job_id = ? AND version = ?",
             (
+                state,
+                current_attempt_id,
+                result_message_id,
+                sanitized_error_code,
+                sanitized_error_detail,
+                finished_at_us,
                 state,
                 current_attempt_id,
                 result_message_id,
@@ -4458,7 +4473,7 @@ def read_generation_events(
 _GENERATION_JOB_STATUS_PROJECTION_COLUMNS = (
     "workspace_id, conversation_id, generation_job_id, state, current_attempt_id, "
     "result_message_id, sanitized_error_code, sanitized_error_detail, version, "
-    "schema_version, updated_at_us, finished_at_us"
+    "schema_version, updated_at_us, finished_at_us, control_revision"
 )
 
 
@@ -4478,6 +4493,7 @@ def _generation_job_status_projection_from_row(
         schema_version=row[9],
         updated_at_us=row[10],
         finished_at_us=row[11],
+        control_revision=row[12],
     )
 
 
