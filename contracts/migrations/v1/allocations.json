@@ -700,6 +700,17 @@
       "sha256": "cd4b4656019659a1a042ec3e77ac80a95dd473d812016c48005fb502345cea00",
       "introduced_commit": "354c0a30bbbe91640564ca7b775ff0cee5e6b317",
       "accepted_commit": null
+    },
+    {
+      "number": 81,
+      "filename": "0081_chat_queue_pause.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 80,
+      "sha256": "d213da736ecf1ef029282d8f06d423c01f0b021cc9202f0fa1c47a67f39257f6",
+      "introduced_commit": "084c74b67b67510238ff34ecb7a05a442289298d",
+      "accepted_commit": null
     }
   ]
 }
