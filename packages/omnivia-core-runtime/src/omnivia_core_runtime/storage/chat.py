@@ -2489,9 +2489,10 @@ class ChatWriter:
         (`read_next_executable_queued_submission`, W5 GB-05). The `NOT EXISTS`
         clause below closes that window in the same `UPDATE` predicate rather than
         in a pre-read: once a job correlated by this row's own
-        `(workspace_id, conversation_id, idempotency_key)` is committed, editing the
-        row's content is the same governed conflict a version mismatch is, decided
-        atomically against the row this statement is already locking.
+        `(workspace_id, conversation_id, branch_id, idempotency_key)` is committed,
+        editing the row's content is the same governed conflict a version mismatch
+        is, decided atomically against the row this statement is already locking. A
+        fork command's job that reuses the key on its fork branch is not this row's.
         """
         cursor = self.connection.execute(
             "UPDATE omnivia_chat_queued_submissions SET editable_parts_json = ?, "
@@ -2502,6 +2503,7 @@ class ChatWriter:
             "SELECT 1 FROM omnivia_chat_generation_jobs g "
             "WHERE g.workspace_id = omnivia_chat_queued_submissions.workspace_id "
             "AND g.conversation_id = omnivia_chat_queued_submissions.conversation_id "
+            "AND g.branch_id = omnivia_chat_queued_submissions.branch_id "
             "AND g.idempotency_key = omnivia_chat_queued_submissions.idempotency_key"
             ")",
             (

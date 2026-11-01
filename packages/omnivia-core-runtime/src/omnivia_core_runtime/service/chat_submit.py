@@ -1948,14 +1948,17 @@ def _generation_job_exists_for_idempotency_key(
 def _queued_row_has_job(connection: sqlite3.Connection, row: QueuedSubmission) -> bool:
     """Whether a `SubmitMessage` already opened this queue row's generation job.
 
-    The pairing `read_next_executable_queued_submission` claims by and
-    `update_queued_submission_content` refuses on: the row's own conversation and
-    idempotency key. The row stays `queued` from that commit until a worker claims it.
+    The row's own conversation, branch and idempotency key, as
+    `update_queued_submission_content` refuses on. The row stays `queued` from that
+    commit until a worker claims it. The branch matters: a fork command that reuses
+    the row's command id opens a job with the same key on its fork branch, which is
+    not this row's job and must not make the row uncancellable.
     """
     found = connection.execute(
         "SELECT 1 FROM omnivia_chat_generation_jobs "
-        "WHERE workspace_id = ? AND conversation_id = ? AND idempotency_key = ?",
-        (row.workspace_id, row.conversation_id, row.idempotency_key),
+        "WHERE workspace_id = ? AND conversation_id = ? AND branch_id = ? "
+        "AND idempotency_key = ?",
+        (row.workspace_id, row.conversation_id, row.branch_id, row.idempotency_key),
     ).fetchone()
     return found is not None
 

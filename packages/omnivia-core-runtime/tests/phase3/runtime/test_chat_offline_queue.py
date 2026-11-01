@@ -707,30 +707,83 @@ def _a_same_keyed_job_elsewhere(holder: m1.Owned) -> int:
     return SEEDED_SEQUENCE
 
 
+def _a_same_keyed_job_on_a_fork(holder: m1.Owned) -> int:
+    """A fork command that reused the pending row's command id: its job carries the
+    row's key on the fork branch, so the claim can never take the row with it."""
+    with chat.chat_writer(
+        holder.connection, holder.identity, workspace_id=WORKSPACE_ID, fencing_generation=holder.generation
+    ) as writer:
+        writer.append_branch(
+            branch_id="branch-gb05-reused",
+            conversation_id=CONVERSATION_ID,
+            origin_kind="explicit_fork",
+            initial_head_message_id=ROOT_MESSAGE_ID,
+            created_by_actor_id=PRINCIPAL,
+            created_at_us=BASE_US + 30,
+            created_conversation_sequence=SEEDED_SEQUENCE,
+            schema_version=1,
+        )
+        writer.append_generation_job(
+            generation_job_id="cmd-gb05-pending.gen",
+            conversation_id=CONVERSATION_ID,
+            branch_id="branch-gb05-reused",
+            trigger_message_id=ROOT_MESSAGE_ID,
+            graph_revision_observed=GRAPH_REVISION,
+            idempotency_key="cmd-gb05-pending",
+            schema_version=1,
+            created_at_us=BASE_US + 31,
+            updated_at_us=BASE_US + 31,
+        )
+    return SEEDED_SEQUENCE
+
+
+@pytest.mark.parametrize("command_name", ["CancelQueuedSubmission", "UpdateQueuedSubmission"])
 @pytest.mark.parametrize(
-    "beside", [_another_rows_job, _a_same_keyed_job_elsewhere], ids=["other-row", "other-conversation"]
+    "beside",
+    [_another_rows_job, _a_same_keyed_job_elsewhere, _a_same_keyed_job_on_a_fork],
+    ids=["other-row", "other-conversation", "fork-branch"],
 )
-def test_a_pending_row_is_cancelled_beside_jobs_that_are_not_its_own(
-    seeded: m1.Owned, beside: Any
+def test_a_pending_row_is_cancelled_or_edited_beside_jobs_that_are_not_its_own(
+    seeded: m1.Owned, beside: Any, command_name: str
 ) -> None:
     _enqueue(seeded, command_id="cmd-gb05-pending", text="not sent yet")
     sequence = beside(seeded)
+    command = (
+        _cancel_command(command_id="cmd-gb05-touch-pending", queued_submission_id="cmd-gb05-pending.sub")
+        if command_name == "CancelQueuedSubmission"
+        else _update_queue_command(
+            command_id="cmd-gb05-touch-pending",
+            queued_submission_id="cmd-gb05-pending.sub",
+            expected_version=1,
+            text="still not sent",
+        )
+    )
 
     response = _dispatcher(seeded).dispatch(
         _request(
-            _cancel_command(command_id="cmd-gb05-cancel-pending", queued_submission_id="cmd-gb05-pending.sub"),
-            command_name="CancelQueuedSubmission",
-            idempotency_key="idem-gb05-cancel-pending",
-            request_id="req-gb05-cancel-pending",
+            command,
+            command_name=command_name,
+            idempotency_key="idem-gb05-touch-pending",
+            request_id="req-gb05-touch-pending",
             expected_sequence=sequence,
         )
     )
     assert isinstance(response, SuccessResponseEnvelope), response
-    cancelled = chat.read_queued_submission(
+    after = chat.read_queued_submission(
         seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-pending.sub"
     )
-    assert cancelled is not None
-    assert cancelled.state == "cancelled"
+    assert after is not None
+    if command_name == "UpdateQueuedSubmission":
+        assert after.version == 2
+        assert after.editable_parts[0]["payload"]["text"] == "still not sent"
+        return
+    assert after.state == "cancelled"
+    # A cancelled row leaves the executable read, so a row the claim could never
+    # take (the fork-branch case) no longer holds the worker up.
+    executable = chat.read_next_executable_queued_submission(
+        seeded.connection, workspace_id=WORKSPACE_ID
+    )
+    assert executable is None or executable.queued_submission_id != "cmd-gb05-pending.sub"
 
 
 # --- 4. Reorder never moves a cross-actor or terminal row ---------------------------
