@@ -18,6 +18,7 @@ import test_application_audit_idempotency_migration as m1
 import test_chat_offline_queue as gb05
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import FakeClock
+from omnivia_core_runtime.service.application import build_chat_application_dispatcher
 from omnivia_core_runtime.service.chat_generation import claim_queued_generation
 from omnivia_core_runtime.service.chat_generation_executor import ChatGenerationExecutor
 from omnivia_core_runtime.service.runner import ServiceRunner, ServiceSettings
@@ -31,6 +32,7 @@ from test_chat_submit_message_resolver import (
     BRANCH_ID,
     CHAT_TABLES,
     CONVERSATION_ID,
+    INSTALLATION_ID,
     PRINCIPAL,
     ROOT_MESSAGE_ID,
     SEEDED_SEQUENCE,
@@ -39,6 +41,7 @@ from test_chat_submit_message_resolver import (
     _counts,
     _dispatcher,
     _executor_config,
+    _fallback,
     _request,
     _retry_generation_command,
     _snapshot_schema_errors,
@@ -332,6 +335,46 @@ def test_retry_neither_drains_nor_resumes(seeded: m1.Owned) -> None:
     )
     assert isinstance(retried, SuccessResponseEnvelope), retried
     assert _pause(seeded, "req-d3-after-retry") == pause
+    _waiting(seeded, "cmd-d3-a")
+
+
+def test_the_same_answer_failing_again_after_a_resume_pauses_the_path_again(seeded: m1.Owned) -> None:
+    _wait(seeded, "cmd-d3-a")
+    _send(seeded)
+    _answer(seeded, _error("provider-unavailable", retryable=True))
+    assert isinstance(_resume(seeded, SENT_JOB, sequence=SEEDED_SEQUENCE + 1), SuccessResponseEnvelope)
+    assert _pause(seeded, "req-d3-resumed-before-retry") is None
+
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=_error("provider-unavailable", retryable=True),
+        config=_executor_config(),
+    )
+    retried = build_chat_application_dispatcher(
+        service=seeded,
+        principal_id=PRINCIPAL,
+        installation_id=INSTALLATION_ID,
+        workspace_id=WORKSPACE_ID,
+        fallback=_fallback(),
+        clock=FakeClock(wall=WALL),
+        execute_generation=executor.execute,
+    ).dispatch(
+        _request(
+            _retry_generation_command(command_id="cmd-d3-retry-again", job_id=SENT_JOB),
+            command_name="RetryGeneration",
+            idempotency_key="idem-d3-retry-again",
+            request_id="req-d3-retry-again",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+    assert isinstance(retried, SuccessResponseEnvelope), retried
+    assert _status(seeded).state == "retryable"
+    pause = _pause(seeded, "req-d3-paused-again")
+    assert pause is not None and pause["pausedByGenerationJobId"] == SENT_JOB
     _waiting(seeded, "cmd-d3-a")
 
 
