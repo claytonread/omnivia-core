@@ -76,7 +76,7 @@
         "conversationId": "conv-0001",
         "actorId": "actor-alice",
         "targetGenerationJobId": "job-0002",
-        "expectedGenerationVersion": 3,
+        "expectedControlRevision": 3,
         "expectedActiveState": "running",
         "requestedBoundary": "earliest_safe",
         "editableParts": [

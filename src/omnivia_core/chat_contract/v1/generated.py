@@ -12,7 +12,7 @@
 #   baseline fixture manifest SHA-256 7936bf32da76a66c7d479217588f56c4af20b0ed01001330dd6bc2a6d1329a54;
 #   effective Architecture release tag architecture-v1.4.0;
 #   effective payload commit eb14159d73c8d9339cfeb347f8de61bd67497974;
-#   current fixture manifest SHA-256 14a203dcae11e3827ee4bc6062e766482018e78561342bfc1ca78454422acaa3.
+#   current fixture manifest SHA-256 8197fc3da5f1beed1f51b76e27b827fbb275979a00193815adf8af4a991f09a4.
 # Generator:
 #   scripts/generate-chat-contract.py
 #
@@ -96,7 +96,7 @@ FIXTURE_MANIFEST_SHA256: Final[str] = '7936bf32da76a66c7d479217588f56c4af20b0ed0
 #: SHA-256 of the CURRENT ``fixtures/FIXTURE-MANIFEST.json`` bytes, computed by the
 #: generator from the checked-in file. It identifies this review candidate's
 #: manifest and claims nothing about approval.
-CURRENT_FIXTURE_MANIFEST_SHA256: Final[str] = '14a203dcae11e3827ee4bc6062e766482018e78561342bfc1ca78454422acaa3'
+CURRENT_FIXTURE_MANIFEST_SHA256: Final[str] = '8197fc3da5f1beed1f51b76e27b827fbb275979a00193815adf8af4a991f09a4'
 #: The Masterdocs Git tag the approved BASELINE was read through.
 EFFECTIVE_ARCHITECTURE_TAG: Final[str] = 'architecture-v1.4.0'
 #: The exact Masterdocs payload commit ``EFFECTIVE_ARCHITECTURE_TAG`` resolves to (baseline).
@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '50f4cc3e6825273666eff01a24f5473d198034131a71afcfce731145dbc1c69e'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '2ebf9b59ff51eadba4bc67b2494618c216542ce61656a35d870eaee1ad92c9da'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -1148,7 +1148,7 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'expectedActiveState': {
                     'const': 'running',
                 },
-                'expectedGenerationVersion': {
+                'expectedControlRevision': {
                     '$ref': 'common.schema.json#/$defs/GenerationControlRevision',
                 },
                 'protocolVersion': {
@@ -1175,7 +1175,7 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'conversationId',
                 'editableParts',
                 'expectedActiveState',
-                'expectedGenerationVersion',
+                'expectedControlRevision',
                 'protocolVersion',
                 'requestedBoundary',
                 'targetGenerationJobId',

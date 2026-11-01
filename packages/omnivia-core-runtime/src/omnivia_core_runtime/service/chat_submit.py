@@ -4841,8 +4841,8 @@ def _draft_attachment_entries(
 
 
 _STEERING_TARGET: Final = (
-    "the generation job is not a running job this command may steer at the version "
-    "the request expects"
+    "the generation job is not a running job this command may steer at the control "
+    "revision the request expects"
 )
 _STEERING_DIRECTION: Final = (
     "the direction this command names cannot be superseded, or an unsuperseded "
@@ -4890,7 +4890,7 @@ def _decode_steering_input(command: Mapping[str, Any]) -> _SubmitSteeringInput:
             conversation_id=plain["conversationId"],
             actor_id=plain["actorId"],
             job_id=plain["targetGenerationJobId"],
-            expected_version=plain["expectedGenerationVersion"],
+            expected_version=plain["expectedControlRevision"],
             parts=tuple(plain["editableParts"]),
             supersedes_direction_id=supersedes,
         )

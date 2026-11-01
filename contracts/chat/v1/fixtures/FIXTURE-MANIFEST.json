@@ -1875,7 +1875,7 @@
     {
       "path": "fixtures/invalid/submit-steering-input-request-missing-expected-version-rejected.json",
       "expect": "invalid",
-      "focus": "expectedGenerationVersion is required: the Job's control token is stated on every steering request, never defaulted.",
+      "focus": "expectedControlRevision is required: the Job's control token is stated on every steering request, never defaulted.",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/SubmitSteeringInputRequest",
       "expected_error_contains": "required"
     },
@@ -2026,7 +2026,7 @@
     {
       "path": "fixtures/valid/generation-job-running-versioned.json",
       "expect": "valid",
-      "focus": "A running GenerationJob exposes its real control token: `version` is the value a later SubmitSteeringInput states as expectedGenerationVersion (C6).",
+      "focus": "A running GenerationJob (C6). Its `version` is the status token; since R151.C2 a SubmitSteeringInput states the Job's `controlRevision` as expectedControlRevision, never this `version`.",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/generation.schema.json#/$defs/GenerationJob"
     },
     {

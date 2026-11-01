@@ -601,7 +601,7 @@ def _generation_job(
         "state": _PUBLIC_JOB_STATE[status.state],
         "graphRevisionObserved": job.graph_revision_observed,
         "version": status.version,
-        # What `SubmitSteeringInput.expectedGenerationVersion` must match (R151.C2).
+        # What `SubmitSteeringInput.expectedControlRevision` must match (R151.C2).
         "controlRevision": status.control_revision,
         "schemaVersion": job.schema_version,
         "createdAt": _timestamp(job.created_at_us),

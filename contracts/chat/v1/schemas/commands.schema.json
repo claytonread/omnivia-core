@@ -659,10 +659,10 @@
     },
     "SubmitSteeringInputRequest": {
       "title": "SubmitSteeringInputRequest",
-      "description": "Submits one text-only Direction (C6) to a running Generation Job. Closed and deliberately narrow: it names the target Job and the Job control revision the caller observed (`expectedGenerationVersion`, a `GenerationControlRevision` -- the Job's `controlRevision`, not its `version`, which every streamed delta advances; R151.C2. The field keeps its wire name.), states that it expects the Job to be exactly `running` and asks for exactly the `earliest_safe` boundary, and carries only bounded authored `editableParts` as closed, text-only `DirectionTextPart`s (canonical authored text; no image, URL or arbitrary payload key). `attachmentReferences` and `contextReferences` are required but may only be empty in C6: there is no reference or target seam on this command. `supersedesDirectionId` is the one optional seam, naming an earlier Direction this one replaces. `commandId` is the sole idempotency key; the Direction identity is server-issued and never stated here.",
+      "description": "Submits one text-only Direction (C6) to a running Generation Job. Closed and deliberately narrow: it names the target Job and the Job control revision the caller observed (`expectedControlRevision`, a `GenerationControlRevision` -- the Job's `controlRevision`, not its `version`, which every streamed delta advances; R151.C2. It replaces `expectedGenerationVersion`, which carried that version and is no longer accepted, so a request built for the version fails closed rather than matching a revision by number.), states that it expects the Job to be exactly `running` and asks for exactly the `earliest_safe` boundary, and carries only bounded authored `editableParts` as closed, text-only `DirectionTextPart`s (canonical authored text; no image, URL or arbitrary payload key). `attachmentReferences` and `contextReferences` are required but may only be empty in C6: there is no reference or target seam on this command. `supersedesDirectionId` is the one optional seam, naming an earlier Direction this one replaces. `commandId` is the sole idempotency key; the Direction identity is server-issued and never stated here.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["actorId", "attachmentReferences", "commandId", "contextReferences", "conversationId", "editableParts", "expectedActiveState", "expectedGenerationVersion", "protocolVersion", "requestedBoundary", "targetGenerationJobId", "workspaceId"],
+      "required": ["actorId", "attachmentReferences", "commandId", "contextReferences", "conversationId", "editableParts", "expectedActiveState", "expectedControlRevision", "protocolVersion", "requestedBoundary", "targetGenerationJobId", "workspaceId"],
       "properties": {
         "protocolVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ProtocolVersion" },
         "commandId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/CommandId" },
@@ -670,7 +670,7 @@
         "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
         "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
         "targetGenerationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationJobId" },
-        "expectedGenerationVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationControlRevision" },
+        "expectedControlRevision": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationControlRevision" },
         "expectedActiveState": { "const": "running" },
         "requestedBoundary": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/RequestedDirectionBoundary" },
         "editableParts": { "type": "array", "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/DirectionTextPart" }, "minItems": 1, "maxItems": 16,

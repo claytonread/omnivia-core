@@ -1219,7 +1219,7 @@ def test_steering_has_a_dedicated_request_and_leaves_the_generic_referenced_work
     assert request["additionalProperties"] is False
     assert set(request["required"]) == {
         "actorId", "attachmentReferences", "commandId", "contextReferences", "conversationId", "editableParts",
-        "expectedActiveState", "expectedGenerationVersion", "protocolVersion", "requestedBoundary",
+        "expectedActiveState", "expectedControlRevision", "protocolVersion", "requestedBoundary",
         "targetGenerationJobId", "workspaceId",
     }
     assert request["properties"]["expectedActiveState"] == {"const": "running"}

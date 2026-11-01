@@ -113,7 +113,7 @@
 #     commands.schema.json -- `SubmitSteeringInput` leaves the generic
 #       `ReferencedWorkCommandRequest` (its `commandName` enum is now seven
 #       members) and gets the dedicated closed `SubmitSteeringInputRequest`
-#       (target job, `expectedGenerationVersion`, `expectedActiveState` exactly
+#       (target job, `expectedControlRevision`, `expectedActiveState` exactly
 #       `running`, `requestedBoundary` exactly `earliest_safe`, bounded
 #       `editableParts`, attachment/context arrays that may only be empty,
 #       optional `supersedesDirectionId`) and its identity-only
@@ -550,7 +550,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "50f4cc3e6825273666eff01a24f5473d198034131a71afcfce731145dbc1c69e"
+    "2ebf9b59ff51eadba4bc67b2494618c216542ce61656a35d870eaee1ad92c9da"
 )
 
 

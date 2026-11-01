@@ -26,7 +26,7 @@
         "currentAttemptId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationAttemptId" },
         "controlRevision": {
           "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationControlRevision",
-          "description": "The value `SubmitSteeringInput.expectedGenerationVersion` must state to steer this Job (R151.C2). Optional and compatible: an authority that predates it omits it, and a consumer that has never seen it stays valid."
+          "description": "The value `SubmitSteeringInput.expectedControlRevision` must state to steer this Job (R151.C2). Optional in the schema, so a document from an authority that predates it stays valid; but `GenerationJob` is closed (`additionalProperties: false`), so a document carrying it is NOT valid to a consumer built on the pre-R151.C2 schema, and such a consumer must add this member before it can read a snapshot from an authority that states it."
         },
         "resultMessageId": {
           "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/MessageId",

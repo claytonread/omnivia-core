@@ -1357,11 +1357,19 @@ def test_only_the_lifecycle_advances_the_control_revision(seeded: m1.Owned) -> N
 
 def test_the_control_revision_rule_is_enforced_by_the_database(seeded: m1.Owned) -> None:
     """0080's trigger, not only its writer: a revision step with no lifecycle change,
-    or a lifecycle change with no step, is refused."""
+    or any one lifecycle column changed with no step, is refused."""
     claim(seeded)
     status = status_of(seeded)
-    cases = ((status.control_revision + 1, "running"), (status.control_revision, "failed"))
-    for control_revision, state in cases:
+    cases: tuple[dict[str, object], ...] = (
+        {"control_revision": status.control_revision + 1},
+        {"state": "failed"},
+        {"current_attempt_id": "generation-attempt-m4-other"},
+        {"result_message_id": RESULT_MESSAGE_ID},
+        {"sanitized_error_code": "invalid-request"},
+        {"sanitized_error_detail": "detail"},
+        {"finished_at_us": BASE_US + 99},
+    )
+    for assignments in cases:
         with (
             pytest.raises(sqlite3.IntegrityError, match="control revision"),
             fenced_transaction(
@@ -1372,10 +1380,10 @@ def test_the_control_revision_rule_is_enforced_by_the_database(seeded: m1.Owned)
             ),
         ):
             seeded.connection.execute(
-                "UPDATE omnivia_chat_generation_job_status_projection "
-                "SET control_revision = ?, state = ?, version = version + 1 "
-                "WHERE workspace_id = ? AND generation_job_id = ?",
-                (control_revision, state, WORKSPACE_ID, JOB_ID),
+                "UPDATE omnivia_chat_generation_job_status_projection SET version = version + 1, "
+                + ", ".join(f"{name} = ?" for name in assignments)
+                + " WHERE workspace_id = ? AND generation_job_id = ?",
+                (*assignments.values(), WORKSPACE_ID, JOB_ID),
             )
     assert status_of(seeded) == status
 

@@ -312,7 +312,7 @@
     },
     "GenerationJobVersion": {
       "title": "GenerationJobVersion",
-      "description": "The optimistic-concurrency token of one Generation Job's status (C6): a positive integer the owning authority advances on every durable change to the Job -- including each streamed delta, reasoning summary, structured output and lease renewal -- so it orders the Job's observable progress. It is not the steering token: `SubmitSteeringInput.expectedGenerationVersion` states a `GenerationControlRevision` instead (R151.C2), because a version read one delta ago is already stale. Never a graph revision and never a view-state version. The initial authoritative token is `1`, matching the durable Generation Job status projection that initializes `version` at `1` and enforces `version >= 1`; zero is never a valid token.",
+      "description": "The optimistic-concurrency token of one Generation Job's status (C6): a positive integer the owning authority advances on every durable change to the Job -- including each streamed delta, reasoning summary, structured output and lease renewal -- so it orders the Job's observable progress. It is not the steering token: `SubmitSteeringInput.expectedControlRevision` states a `GenerationControlRevision` instead (R151.C2), because a version read one delta ago is already stale. Never a graph revision and never a view-state version. The initial authoritative token is `1`, matching the durable Generation Job status projection that initializes `version` at `1` and enforces `version >= 1`; zero is never a valid token.",
 
       "type": "integer",
       "minimum": 1,
