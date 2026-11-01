@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from omnivia_core_runtime.service.runner import ServiceRunner, ServiceSettings
@@ -821,7 +823,7 @@ def test_init_backs_up_an_existing_workspace_before_migrating_it_in_place(
 
 
 class AlteredOnClose(sqlite3.Connection):
-    """A copy that changes after it is written and before it is verified."""
+    """A copy that gains a table after it is written and before it is verified."""
 
     def close(self) -> None:
         self.execute("CREATE TABLE altered_after_copy (x)")
@@ -829,45 +831,192 @@ class AlteredOnClose(sqlite3.Connection):
         super().close()
 
 
+class TriggerDroppedOnClose(sqlite3.Connection):
+    """A copy that loses a guard after it is written: its tables are all intact."""
+
+    def close(self) -> None:
+        self.execute("DROP TRIGGER omnivia_guard_evidence_artifacts_update")
+        self.commit()
+        super().close()
+
+
+class FailsMidCopy(sqlite3.Connection):
+    """A SQLite I/O error part-way through, after the copy's pages are on disk, leaving
+    the hot journal a real one (a file-size limit, say) leaves beside the file."""
+
+    def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+        if sql.startswith("PRAGMA journal_mode"):
+            (database,) = (row[2] for row in super().execute("PRAGMA database_list") if row[1] == "main")
+            Path(database + "-journal").write_bytes(b"\0" * 512)
+            raise sqlite3.OperationalError("disk I/O error")
+        return super().execute(sql, *args)
+
+
+class RowLostOnClose(sqlite3.Connection):
+    """A copy that loses a row after it is written: its schema is put back exactly, so
+    only a comparison of the copy's content with the source can tell."""
+
+    def close(self) -> None:
+        for (table,) in self.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+            "AND sql NOT LIKE '%WITHOUT ROWID%' ORDER BY name"
+        ).fetchall():
+            if self.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]:
+                break
+        triggers = self.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?", (table,)
+        ).fetchall()
+        for name, _ in triggers:
+            self.execute(f"DROP TRIGGER {name}")
+        self.execute(f"DELETE FROM {table} WHERE rowid = (SELECT MAX(rowid) FROM {table})")
+        for _, sql in triggers:
+            self.execute(sql)
+        self.commit()
+        super().close()
+
+
+ATTEMPT = "attempt-00000000-0000-4000-8000-000000000000"
+
+
+def fault(name: str, monkeypatch: pytest.MonkeyPatch, backups: Path) -> None:
+    """Make the backup fail one way. Each is a real fault at the boundary it names."""
+
+    def copies_as(factory: type[sqlite3.Connection]) -> None:
+        monkeypatch.setattr(
+            backup_module,
+            "sqlite3",
+            SimpleNamespace(connect=lambda path: sqlite3.connect(path, factory=factory), Error=sqlite3.Error),
+        )
+
+    if name == "altered":
+        copies_as(AlteredOnClose)
+    elif name == "row_lost":
+        copies_as(RowLostOnClose)
+    elif name == "trigger_dropped":
+        copies_as(TriggerDroppedOnClose)
+    elif name == "sqlite_error":
+        copies_as(FailsMidCopy)
+    elif name == "integrity":
+        monkeypatch.setattr(backup_module, "integrity_check", lambda _: ["page 7: btree is corrupt"])
+    elif name == "rename_fails":
+        rename = Path.replace
+
+        def fails(self: Path, target: Any) -> Path:
+            if Path(target).name == PRE_MIGRATION_BACKUP:
+                raise OSError(5, "Input/output error", str(self))
+            return rename(self, target)
+
+        monkeypatch.setattr(Path, "replace", fails)
+    elif name == "unwritable":
+        backups.mkdir(parents=True, exist_ok=True)
+        backups.chmod(0o500)
+    elif name == "attempt_exists":
+        monkeypatch.setattr(backup_module, "new_attempt_id", lambda: ATTEMPT)
+        (backups / ATTEMPT).mkdir(parents=True)
+        (backups / ATTEMPT / PRE_MIGRATION_BACKUP).write_text("somebody else's file")
+    else:  # pragma: no cover - the parametrisation names every fault
+        raise AssertionError(name)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "altered",
+        "row_lost",
+        "trigger_dropped",
+        "sqlite_error",
+        "integrity",
+        "rename_fails",
+        "unwritable",
+        "attempt_exists",
+    ],
+)
 @pytest.mark.parametrize("path", ["start", "init"])
-def test_a_backup_that_does_not_verify_migrates_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+def test_a_backup_that_cannot_be_made_and_verified_migrates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, kind: str
 ) -> None:
-    """Refusal, not a warning: when the copy is not what the held connection sees, the
-    workspace keeps its older migration set, the start or `init` fails, and no file is
-    left that could be mistaken for a backup. The copy really differs; nothing in the
-    check itself is patched."""
+    """Refusal, not a warning, whatever fails: the workspace keeps its older migration
+    set, the start or `init` fails with a reason that names no path, nothing this call
+    wrote is left behind, and nothing already there is touched."""
+    if kind == "unwritable" and (os.name == "nt" or os.geteuid() == 0):
+        pytest.skip("POSIX permissions do not bind this process")
     workspace, installation, newest = one_migration_behind(tmp_path, monkeypatch)
     database = WorkspaceLayout(root=workspace).database_path
+    workspace_id = read_manifest(WorkspaceLayout(root=workspace)).workspace_id
+    backups = installation / "backups" / workspace_id
     before = at_rest(database)
-    monkeypatch.setattr(
-        backup_module,
-        "sqlite3",
-        SimpleNamespace(
-            connect=lambda path: sqlite3.connect(path, factory=AlteredOnClose),
-            Error=sqlite3.Error,
-        ),
-    )
+    fault(kind, monkeypatch, backups)
 
-    if path == "start":
-        runner = start(workspace, installation)
-        report = runner.start()
-        assert not report.ready
-        assert "backed up" in report.reason
-    else:
-        result = initialise_workspace(
-            workspace_root=workspace,
-            installation_root=installation,
-            core_version=SERVER_VERSION,
-        )
-        assert result.status is WorkspaceInitStatus.REFUSED, result
+    try:
+        if path == "start":
+            report = start(workspace, installation).start()
+            assert not report.ready
+            reason = report.reason
+            assert "backed up" in reason
+        else:
+            result = initialise_workspace(
+                workspace_root=workspace,
+                installation_root=installation,
+                core_version=SERVER_VERSION,
+            )
+            assert result.status is WorkspaceInitStatus.REFUSED, result
+            reason = result.reason
+    finally:
+        if kind == "unwritable":
+            backups.chmod(0o700)
 
+    assert "attempt-" not in reason and str(backups) not in reason
     # A start writes its lease before it gets this far; `init` writes nothing first.
     assert at_rest(database)[0] == before[0]
     if path == "init":
         assert at_rest(database) == before
     assert newest not in before[0]
-    assert published_backups(installation) == []
+    if kind == "attempt_exists":
+        assert sorted(p.name for p in backups.rglob("*")) == [ATTEMPT, PRE_MIGRATION_BACKUP]
+        assert (backups / ATTEMPT / PRE_MIGRATION_BACKUP).read_text() == "somebody else's file"
+    else:
+        assert list(backups.iterdir()) == []
+
+
+class Crash(BaseException):
+    """The process dying, which no `except Exception` sees."""
+
+
+def test_a_copy_is_never_under_the_backup_name_before_it_is_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process that dies between copying and verifying leaves a working file, never
+    one a reader could take for a verified backup."""
+    workspace, installation, _ = one_migration_behind(tmp_path, monkeypatch)
+
+    def dies(*_: Any) -> None:
+        raise Crash
+
+    monkeypatch.setattr(backup_module, "_verified_against", dies)
+    with pytest.raises(Crash):
+        initialise_workspace(
+            workspace_root=workspace, installation_root=installation, core_version=SERVER_VERSION
+        )
+    names = [p.name for p in published_backups(installation)]
+    assert names and PRE_MIGRATION_BACKUP not in names
+
+
+def test_an_existing_workspace_on_a_new_installation_state_is_still_backed_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`init` makes the backup's directories itself, so a workspace one migration behind
+    brought to a fresh installation-state root is backed up there, not refused."""
+    workspace, _, newest = one_migration_behind(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "other-installation-state"
+
+    result = initialise_workspace(
+        workspace_root=workspace, installation_root=elsewhere, core_version=SERVER_VERSION
+    )
+
+    assert result.status is WorkspaceInitStatus.INITIALISED, result
+    (backup,) = published_backups(elsewhere)
+    assert backup.name == PRE_MIGRATION_BACKUP
+    assert newest not in at_rest(backup)[0]
 
 
 def test_nothing_is_backed_up_when_nothing_is_pending(tmp_path: Path) -> None:

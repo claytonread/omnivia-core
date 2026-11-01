@@ -1836,9 +1836,22 @@ def _bootstrap(
                 if not bootstrapped and any(
                     migration.version not in recorded for migration in load_migrations()
                 ):
+                    # The copy's directory, made the way the end of this function
+                    # makes it: on Windows through the guard-aware creator, so each
+                    # component joins this call's pin set before anything is written
+                    # beneath it.
+                    backup_installation = InstallationLayout(root=installation_root)
+                    if _WINDOWS_OWNER_CONTROL:
+                        for directory in (
+                            backup_installation.root / BACKUPS_DIR,
+                            backup_installation.root / BACKUPS_DIR / manifest.workspace_id,
+                        ):
+                            _ensure_workspace_directory(directory)
+                    else:
+                        backup_installation.create(manifest.workspace_id)
                     back_up_before_migrating(
                         connection,
-                        InstallationLayout(root=installation_root),
+                        backup_installation,
                         workspace_id=manifest.workspace_id,
                     )
                 applied = apply_pending_migrations(

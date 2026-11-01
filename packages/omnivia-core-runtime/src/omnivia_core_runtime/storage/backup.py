@@ -20,6 +20,7 @@ import subprocess
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Final
 
 from omnivia_core_runtime.storage.connection import (
     OpenMode,
@@ -476,17 +477,27 @@ def back_up_before_migrating(
     `backup_database` would wait on it forever, and the exclusive WAL keeps no `-shm` a
     read-only open could use. The copy is made self-contained -- a rollback-journal file
     that opens read-only with nothing beside it, which is also what `restore_backup`
-    reads -- and checked against the held connection's own inventory under a working
-    name before it is given `PRE_MIGRATION_BACKUP`. So a file under that name is a
-    verified backup. Any failure removes the working copy and raises `BackupError`, and
-    the caller must then migrate nothing.
+    reads -- and checked against the held connection under a working name: integrity,
+    every table's content, and the schema, `user_version` and `sqlite_sequence` the
+    inventory does not cover. Only then is it renamed to `PRE_MIGRATION_BACKUP` and the
+    directory synced, so a file under that name is a verified backup.
+
+    The caller creates `backups/<workspace-id>` (the runner at start, `init` with its own
+    Windows-aware creator); this makes only the attempt's own directory, and refuses one
+    that already exists rather than adopt or overwrite what is in it. Any failure
+    removes what this call wrote and raises one fixed `BackupError` that names no path,
+    and the caller must then migrate nothing.
     """
     attempt_id = new_attempt_id()
-    installation.create(workspace_id)
     directory = installation.backups_for(workspace_id, attempt_id)
-    _create_owner_private_component(directory)
     working = directory / f".{PRE_MIGRATION_BACKUP}.partial"
+    published = directory / PRE_MIGRATION_BACKUP
+    created = False
     try:
+        if os.path.lexists(directory):
+            raise BackupError("the backup attempt directory already exists")
+        _create_owner_private_component(directory)
+        created = True
         target = sqlite3.connect(str(working))
         try:
             connection.backup(target)
@@ -494,19 +505,61 @@ def back_up_before_migrating(
         finally:
             target.close()
         verified = _verified_against(capture_inventory(connection), working, attempt_id)
-    except (sqlite3.Error, OSError, StorageError) as failure:
-        working.unlink(missing_ok=True)
+        copy = open_database(working, OpenMode.READ_ONLY)
         try:
-            directory.rmdir()
-        except OSError:
-            pass
+            if _schema(copy) != _schema(connection):
+                raise BackupError("backup schema does not match its source")
+        finally:
+            copy.close()
+        working.replace(published)
+        _sync_directory(directory)
+    except (sqlite3.Error, OSError, StorageError) as failure:
+        if created:
+            for leftover in (working, *(working.with_name(working.name + s) for s in _SIDECARS)):
+                leftover.unlink(missing_ok=True)
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
         raise BackupError(
             "the workspace could not be backed up and verified before migrating; "
             "nothing was migrated"
         ) from failure
-    published = directory / PRE_MIGRATION_BACKUP
-    working.replace(published)
     return replace(verified, path=published)
+
+
+#: What SQLite may leave beside a database file it was writing when it failed.
+_SIDECARS: Final = ("-journal", "-wal", "-shm")
+
+
+def _schema(connection: sqlite3.Connection) -> tuple[object, ...]:
+    """What a backup must match that the content inventory does not cover."""
+    sequences: list[object] = []
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+    ).fetchone():
+        sequences = connection.execute(
+            "SELECT name, seq FROM sqlite_sequence ORDER BY name"
+        ).fetchall()
+    return (
+        connection.execute("PRAGMA user_version").fetchone(),
+        connection.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall(),
+        sequences,
+    )
+
+
+def _sync_directory(directory: Path) -> None:
+    """Make the rename that published a backup durable. POSIX only: Windows has no
+    directory handle to flush, and NTFS journals the rename itself."""
+    if _IS_WINDOWS:
+        return
+    handle = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
 
 
 def restore_backup(backup: Path, destination: Path) -> Path:
