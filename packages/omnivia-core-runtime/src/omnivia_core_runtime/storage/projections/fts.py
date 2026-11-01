@@ -93,7 +93,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -1119,6 +1119,19 @@ def _append_documents(
             )
 
 
+def documents_digest(documents: Iterable[tuple[str, str]]) -> str:
+    """The digest of `(evidence_id, search_text)` documents, given in `evidence_id` order.
+
+    The framing a run is validated with, so over every document of a run it is that run's
+    `build_digest`, and over the documents a caller may see it is that caller's version of
+    the same build.
+    """
+    hasher = hashlib.sha256()
+    for evidence_id, search_text in documents:
+        hasher.update(f"{evidence_id}\x1f{search_text}\x1e".encode())
+    return f"sha256:{hasher.hexdigest()}"
+
+
 def _validate_run(
     connection: sqlite3.Connection,
     identity: ServiceInstanceIdentity,
@@ -1146,10 +1159,7 @@ def _validate_run(
             "ORDER BY evidence_id ASC",
             (workspace_id, PROJECTION_ID, run_id),
         ).fetchall()
-    hasher = hashlib.sha256()
-    for evidence_id, search_text in rows:
-        hasher.update(f"{evidence_id}\x1f{search_text}\x1e".encode())
-    digest = f"sha256:{hasher.hexdigest()}"
+    digest = documents_digest(rows)
     count = len(rows)
     report = json.dumps(
         {"accepted": True, "documents": count},
@@ -1353,6 +1363,7 @@ __all__ = [
     "active_build",
     "build_search_projection",
     "current_build",
+    "documents_digest",
     "open_search_projection",
     "require_current",
     "require_fts5",

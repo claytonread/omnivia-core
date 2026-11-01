@@ -1703,6 +1703,137 @@ def test_a_lagging_contributing_projection_is_refused_rather_than_reported(
     assert response.error.message == handler_module._MESSAGE_STALE_PROJECTION
 
 
+# --- 4b. a non-owner is told the freshness of its own label view (T12) ---------
+
+PINNED_NS = 1_800_000_000_123_456_789
+
+
+def as_principal(holder: m2.Owned, principal: str) -> ResponseEnvelope:
+    return production_path(
+        holder, session=production_session(principal=principal), principal=principal
+    ).dispatch(request_for(build_input()))
+
+
+def told(result: ContextPackBuildResult) -> tuple[dict[str, str], dict[str, str]]:
+    """The freshness a pack states: its projection versions and watermarks."""
+    freshness = result.reproducibility.freshness
+    return dict(freshness.projection_versions), dict(freshness.projection_watermarks)
+
+
+def seed_hidden(holder: m2.Owned, evidence_id: str, *, at: int) -> None:
+    """Labelled evidence a non-owner may not see, matching the query so a leak would show."""
+    seed_artifact(
+        holder, evidence_id, locator=f"archive://alpha-{evidence_id}.md", at=at, label=RESTRICTED_LABEL
+    )
+
+
+@pytest.mark.parametrize("principal", [FOREIGN_PRINCIPAL, "mcp-host-0123456789abcdef"])
+def test_evidence_a_non_owner_may_not_see_changes_nothing_it_is_answered(
+    standard: m2.Owned, monkeypatch: pytest.MonkeyPatch, principal: str
+) -> None:
+    """T12. Pairs with one principal, one grant and one visible frontier, in which only
+    evidence carrying a label the grant lacks changes: first written and not yet
+    projected, then projected. Each answer is byte-identical to the first, pack id,
+    projection version and watermark included, and none is a refusal.
+
+    Threat model: a principal other than the local owner (a session or an installed MCP
+    setup) that reads every byte of this operation's answers and refusals. Not claimed:
+    timing, since the snapshot reads every artifact, hidden ones too; and any other
+    operation. Falsifier: the local owner's own statement moves at each step, so the
+    hidden change is a real one.
+    """
+    monkeypatch.setattr(handler_module.time, "time_ns", lambda: PINNED_NS)
+    seed_hidden(standard, "evd-hidden-1", at=BASE_US + 5)
+    project(standard)
+    answer = wire_text(answered(as_principal(standard, principal)))
+    owner = told(pack(as_principal(standard, LOCAL_PRINCIPAL)))
+    assert "evd-hidden" not in answer
+
+    seed_hidden(standard, "evd-hidden-2", at=BASE_US + 800)
+    lagging = refused(as_principal(standard, LOCAL_PRINCIPAL))
+    assert lagging.error.code == ERROR_CODE_STALE_PROJECTION
+    assert wire_text(as_principal(standard, principal)) == answer
+
+    project(standard)
+    assert told(pack(as_principal(standard, LOCAL_PRINCIPAL))) != owner
+    assert wire_text(as_principal(standard, principal)) == answer
+
+
+def test_a_non_owner_is_told_each_change_to_what_it_may_see(
+    standard: m2.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T12's other half: a change the caller may see moves what it is told, and so does
+    losing access. A visible artifact the build lacks refuses the caller's view as stale
+    until it is projected, then moves the version, the watermark to that artifact's
+    instant, and the pack id. A label it lacks, put on that artifact later, revokes its
+    access and returns every statement to what it was before the artifact existed, so the
+    pack built while it could see the artifact is never answered again.
+    """
+    monkeypatch.setattr(handler_module.time, "time_ns", lambda: PINNED_NS)
+    seed_hidden(standard, "evd-hidden-1", at=BASE_US + 5)
+    project(standard)
+    before = pack(as_principal(standard, FOREIGN_PRINCIPAL))
+
+    seed_artifact(standard, "evd-gamma", locator="archive://alpha-gamma.md", at=BASE_US + 900)
+    lagging = refused(as_principal(standard, FOREIGN_PRINCIPAL))
+    assert lagging.error.code == ERROR_CODE_STALE_PROJECTION
+    project(standard)
+    seen = pack(as_principal(standard, FOREIGN_PRINCIPAL))
+    assert "evd-gamma" in {item.evidence_id for item in seen.evidence}
+    versions, watermarks = told(seen)
+    assert versions != told(before)[0]
+    assert watermarks == {CONTEXT_PACK_FRESHNESS_PROJECTION_ID: str(BASE_US + 900)}
+    assert seen.pack_id != before.pack_id
+
+    m2.write(
+        standard,
+        m2.LABELS,
+        label_event_id="lbl-evd-gamma-late",
+        evidence_id="evd-gamma",
+        permission_label=RESTRICTED_LABEL,
+        label_sequence=1,
+    )
+    revoked = pack(as_principal(standard, FOREIGN_PRINCIPAL))
+    assert "evd-gamma" not in {item.evidence_id for item in revoked.evidence}
+    assert revoked.to_wire() == before.to_wire()
+    assert revoked.pack_id != seen.pack_id
+
+
+def test_a_non_owners_version_is_the_build_digest_over_the_documents_it_may_see(
+    standard: m2.Owned,
+) -> None:
+    """One canonicalisation for both views, checked against the build's own documents.
+
+    With no evidence labelled now the two views are one, and so is everything they are told.
+    With some, the owner is told the build digest, which is `documents_digest` over every
+    document of the active run, and a non-owner the same digest over the run's documents
+    for unlabelled evidence: read from the projection's table, not from the candidates the
+    handler hashes.
+    """
+    owner, foreign = (told(pack(as_principal(standard, p))) for p in (LOCAL_PRINCIPAL, FOREIGN_PRINCIPAL))
+    assert foreign == owner
+
+    seed_hidden(standard, "evd-hidden-1", at=BASE_US + 900)
+    project(standard)
+    build = fts.active_build(standard.connection, workspace_id=WORKSPACE_ID)
+    assert build is not None
+    documents = standard.connection.execute(
+        f"SELECT evidence_id, search_text FROM {fts.DOCUMENTS_TABLE} "
+        "WHERE workspace_id = ? AND run_id = ? ORDER BY evidence_id",
+        (WORKSPACE_ID, build.run_id),
+    ).fetchall()
+    labelled = {"evd-hidden-1"}  # `evd-0001`'s label was withdrawn when `owned` tombstoned it
+    assert told(pack(as_principal(standard, LOCAL_PRINCIPAL))) == (
+        {CONTEXT_PACK_FRESHNESS_PROJECTION_ID: fts.documents_digest(documents)},
+        {CONTEXT_PACK_FRESHNESS_PROJECTION_ID: str(BASE_US + 900)},
+    )
+    assert fts.documents_digest(documents) == build.build_digest
+    assert told(pack(as_principal(standard, FOREIGN_PRINCIPAL))) == (
+        {CONTEXT_PACK_FRESHNESS_PROJECTION_ID: fts.documents_digest(d for d in documents if d[0] not in labelled)},
+        foreign[1],
+    )
+
+
 def test_a_frontier_too_wide_to_account_for_is_a_caller_facing_size_refusal(
     standard: m2.Owned, monkeypatch: pytest.MonkeyPatch
 ) -> None:

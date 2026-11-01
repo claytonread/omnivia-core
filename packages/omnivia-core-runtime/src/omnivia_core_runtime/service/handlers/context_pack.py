@@ -132,7 +132,11 @@ from omnivia_core_runtime.storage.context_pack import (
 )
 from omnivia_core_runtime.storage.governed import GovernedRecordValue
 from omnivia_core_runtime.storage.memory import read_authorized_memory_snapshot
-from omnivia_core_runtime.storage.projections.fts import ActiveBuild, active_build
+from omnivia_core_runtime.storage.projections.fts import (
+    ActiveBuild,
+    active_build,
+    documents_digest,
+)
 from omnivia_core_runtime.storage.repository import (
     CONTRIBUTING_PROJECTIONS,
     authoritative_checkpoint,
@@ -263,7 +267,8 @@ def context_pack_build(context: OperationContext) -> Mapping[str, Any]:
             _MESSAGE_PROJECTION_UNAVAILABLE,
             retry_class=RETRY_CLASS_RETRYABLE_AFTER_DELAY,
         )
-    if snapshot.stale:
+    version, watermark, stale = _stated_freshness(snapshot, build, grant)
+    if stale:
         raise OperationError(
             ERROR_CODE_STALE_PROJECTION,
             _MESSAGE_STALE_PROJECTION,
@@ -290,7 +295,9 @@ def context_pack_build(context: OperationContext) -> Mapping[str, Any]:
     frozen = _freeze(
         frontier_candidates=frontier,
         snapshot=snapshot,
-        build=build,
+        version=version,
+        watermark=watermark,
+        stale=stale,
         request=request_input,
         workspace_id=workspace_id,
     )
@@ -301,10 +308,8 @@ def context_pack_build(context: OperationContext) -> Mapping[str, Any]:
         # was given. Built here as an independent statement so the validator's
         # "the pack states one staleness to the envelope and another to the reader" check
         # compares two values that can disagree rather than the pack with itself.
-        projection_versions={CONTEXT_PACK_FRESHNESS_PROJECTION_ID: build.build_digest},
-        projection_watermarks={
-            CONTEXT_PACK_FRESHNESS_PROJECTION_ID: build.source_checkpoint
-        },
+        projection_versions={CONTEXT_PACK_FRESHNESS_PROJECTION_ID: version},
+        projection_watermarks={CONTEXT_PACK_FRESHNESS_PROJECTION_ID: watermark},
         stale=False,
     )
     result = _build(
@@ -521,11 +526,48 @@ def _snapshot(
     )
 
 
+def _stated_freshness(
+    snapshot: _Snapshot, build: ActiveBuild, grant: EvidenceLabelGrant
+) -> tuple[str, str, bool]:
+    """The projection version and watermark this caller is told, and whether it is refused.
+
+    The local owner's grant admits every artifact, so the owner is told the activated
+    build's own digest and checkpoint, and is refused while any artifact is newer than
+    that build. Any other caller is told the same two things over the artifacts its grant
+    admits and nothing else, as `graph.traverse` states its watermark: the build digest's
+    framing over those documents, and their newest instant (T12). A whole-workspace digest
+    or checkpoint moves when an artifact the caller may not see is written, and the pack's
+    identity, which covers both, moves with it; so does a refusal while such an artifact
+    is newer than the build. The caller is refused only while an artifact it does see is
+    newer than the build, which is exactly when the build lacks one of its documents.
+
+    Every artifact the build was level with is one of its documents, labelled or
+    tombstoned alike, so over an admitting grant the label view's digest is the build's.
+    """
+    if grant.all_labels:
+        return build.build_digest, build.source_checkpoint, snapshot.stale
+    admitted = tuple(
+        candidate
+        for candidate in snapshot.evidence
+        if grant.permits(candidate.permission_labels)
+    )
+    newest = max((candidate.recorded_at_us for candidate in admitted), default=0)
+    return (
+        documents_digest(
+            (candidate.evidence_id, candidate.search_text) for candidate in admitted
+        ),
+        str(newest),
+        newest > int(build.source_checkpoint),
+    )
+
+
 def _freeze(
     *,
     frontier_candidates: Any,
     snapshot: _Snapshot,
-    build: ActiveBuild,
+    version: str,
+    watermark: str,
+    stale: bool,
     request: ContextPackBuildInput,
     workspace_id: str,
 ) -> ContextPackFreeze:
@@ -543,9 +585,10 @@ def _freeze(
     governance and temporal narrowing -- and a filter applied at the freeze would be a
     filter applied *at* it rather than before it.
 
-    `build` is the snapshot's own activated run, passed in already narrowed rather than
-    re-read off `snapshot`: the refusal above is what establishes there is one, and
-    threading the value keeps that establishment and this use one statement.
+    `version`, `watermark` and `stale` are the caller's own statement of the snapshot's
+    activated run, from `_stated_freshness`, which the refusal above was decided on: one
+    measurement, used twice, so the freeze cannot be told something the handler did not
+    check, and the reader is told what the freeze was.
 
     The freeze is run through :func:`_mapped` for the same reason the builder is, and it is
     the more important of the two: the ceiling that refuses an over-wide frontier is
@@ -564,16 +607,9 @@ def _freeze(
             records=_selected(snapshot.records, request),
             history=_selected(snapshot.history, request),
             filters_applied=CONTEXT_PACK_FRONTIER_FILTERS,
-            projection_versions={
-                CONTEXT_PACK_FRESHNESS_PROJECTION_ID: build.build_digest
-            },
-            projection_watermarks={
-                CONTEXT_PACK_FRESHNESS_PROJECTION_ID: build.source_checkpoint
-            },
-            # From the same readiness the refusal above was decided on, rather than a
-            # literal: one measurement, used twice, so the freeze cannot be told something
-            # the handler did not check.
-            projection_stale=snapshot.stale,
+            projection_versions={CONTEXT_PACK_FRESHNESS_PROJECTION_ID: version},
+            projection_watermarks={CONTEXT_PACK_FRESHNESS_PROJECTION_ID: watermark},
+            projection_stale=stale,
         )
     )
 
