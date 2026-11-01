@@ -501,6 +501,8 @@ def test_update_queued_submission_after_drain_conflicts_without_writes(
             command_name="UpdateQueuedSubmission",
             idempotency_key="idem-gb05-update-after-drain",
             request_id="req-gb05-update-after-drain",
+            # The drain's own sequence: a stale one is refused before the row is read.
+            expected_sequence=SEEDED_SEQUENCE + 1,
         )
     )
     assert isinstance(response, ErrorResponseEnvelope), response
@@ -513,6 +515,222 @@ def test_update_queued_submission_after_drain_conflicts_without_writes(
     assert after is not None
     assert after.version == before.version
     assert after.editable_parts == before.editable_parts
+
+
+def _opened_by_a_drain(holder: m1.Owned) -> str:
+    """An `EnqueueMessage` row a later `SubmitMessage` drained; returns its actor."""
+    _enqueue(holder, command_id="cmd-gb05-open", text="open job")
+    drain = _dispatcher(holder).dispatch(
+        _request(
+            _submit_command(
+                command_id="cmd-gb05-open-drain",
+                message_id="cmd-gb05-open.msg",
+                actorId=PRINCIPAL,
+                editable_parts=({"type": "text", "payload": {"text": "open job"}},),
+                fromQueuedSubmissionId="cmd-gb05-open.sub",
+            ),
+            idempotency_key="idem-gb05-open-drain",
+            request_id="req-gb05-open-drain",
+        )
+    )
+    assert isinstance(drain, SuccessResponseEnvelope), drain
+    return PRINCIPAL
+
+
+def _opened_by_a_submit(holder: m1.Owned) -> str:
+    """A row `SubmitMessage` wrote in the same commit as its job; returns its actor."""
+    _submit_queued(
+        holder,
+        command_id="cmd-gb05-open",
+        expected_head_message_id=ROOT_MESSAGE_ID,
+        expected_head_version=1,
+        expected_sequence=SEEDED_SEQUENCE,
+    )
+    return ACTOR_ID
+
+
+@pytest.mark.parametrize(
+    ("command_name", "command"),
+    [
+        (
+            "CancelQueuedSubmission",
+            lambda actor_id: _cancel_command(
+                command_id="cmd-gb05-touch-open",
+                queued_submission_id="cmd-gb05-open.sub",
+                actor_id=actor_id,
+            ),
+        ),
+        (
+            "UpdateQueuedSubmission",
+            lambda actor_id: _update_queue_command(
+                command_id="cmd-gb05-touch-open",
+                queued_submission_id="cmd-gb05-open.sub",
+                expected_version=1,
+                actor_id=actor_id,
+            ),
+        ),
+    ],
+    ids=["cancel", "update"],
+)
+@pytest.mark.parametrize(
+    "open_job", [_opened_by_a_drain, _opened_by_a_submit], ids=["drained", "submitted"]
+)
+def test_a_row_whose_job_is_open_is_neither_cancelled_nor_edited_and_stays_claimable(
+    seeded: m1.Owned, open_job: Any, command_name: str, command: Any
+) -> None:
+    """A row stays `queued` from the commit that opens its job until a worker claims
+    it. A cancel in that window would strand the job: the executable read needs the
+    row `queued`, and the fork read skips every job a queue row names.
+    """
+    actor_id = open_job(seeded)
+    before = chat.read_queued_submission(
+        seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-open.sub"
+    )
+    assert before is not None
+    assert before.state == "queued"
+    before_counts = _counts(seeded)
+
+    response = _dispatcher(seeded).dispatch(
+        _request(
+            command(actor_id),
+            command_name=command_name,
+            idempotency_key="idem-gb05-touch-open",
+            request_id="req-gb05-touch-open",
+            # Current after the send, so only the open job can refuse this command.
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "conflict"
+    assert _counts(seeded) == before_counts
+    assert (
+        chat.read_queued_submission(
+            seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-open.sub"
+        )
+        == before
+    )
+
+    executable = chat.read_next_executable_queued_submission(
+        seeded.connection, workspace_id=WORKSPACE_ID
+    )
+    assert executable is not None
+    assert executable.queued_submission_id == "cmd-gb05-open.sub"
+    claim_queued_generation(
+        seeded.connection,
+        seeded.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+        queued_submission_id="cmd-gb05-open.sub",
+        generation_job_id="cmd-gb05-open.gen",
+        generation_attempt_id="cmd-gb05-open.attempt1",
+        trigger_message_id="cmd-gb05-open.msg",
+        lease_owner="runner-gb05",
+        now_us=BASE_US + 2_000_000,
+    )
+    claimed = chat.read_queued_submission(
+        seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-open.sub"
+    )
+    assert claimed is not None
+    assert claimed.state == "submitted"
+    assert claimed.submitted_generation_job_id == "cmd-gb05-open.gen"
+
+
+def _another_rows_job(holder: m1.Owned) -> int:
+    """A sent message's job beside the pending row; returns the conversation sequence."""
+    _submit_queued(
+        holder,
+        command_id="cmd-gb05-sent",
+        expected_head_message_id=ROOT_MESSAGE_ID,
+        expected_head_version=1,
+        expected_sequence=SEEDED_SEQUENCE,
+    )
+    return SEEDED_SEQUENCE + 1
+
+
+def _a_same_keyed_job_elsewhere(holder: m1.Owned) -> int:
+    """A job in another conversation carrying the pending row's key: not its job."""
+    other = "conv-gb05-other"
+    with chat.chat_writer(
+        holder.connection, holder.identity, workspace_id=WORKSPACE_ID, fencing_generation=holder.generation
+    ) as writer:
+        writer.append_conversation(
+            conversation_id=other,
+            state="active",
+            graph_revision=GRAPH_REVISION,
+            latest_conversation_sequence=1,
+            schema_version=1,
+            created_by_actor_id=PRINCIPAL,
+            created_at_us=BASE_US + 20,
+            updated_at_us=BASE_US + 20,
+        )
+        writer.append_message(
+            message_id="msg-gb05-other-root",
+            conversation_id=other,
+            role="user",
+            author_type="human",
+            author_id=PRINCIPAL,
+            conversation_sequence=1,
+            schema_version=1,
+            content_hash="sha256:" + "c" * 64,
+            completion_status="complete",
+            visibility="standard",
+            created_at_us=BASE_US + 21,
+            committed_at_us=BASE_US + 21,
+        )
+        writer.append_branch(
+            branch_id="branch-gb05-other",
+            conversation_id=other,
+            origin_kind="original",
+            initial_head_message_id="msg-gb05-other-root",
+            created_by_actor_id=PRINCIPAL,
+            created_at_us=BASE_US + 22,
+            created_conversation_sequence=1,
+            schema_version=1,
+        )
+        writer.append_generation_job(
+            generation_job_id="job-gb05-other",
+            conversation_id=other,
+            branch_id="branch-gb05-other",
+            trigger_message_id="msg-gb05-other-root",
+            graph_revision_observed=GRAPH_REVISION,
+            idempotency_key="cmd-gb05-pending",
+            schema_version=1,
+            created_at_us=BASE_US + 23,
+            updated_at_us=BASE_US + 23,
+        )
+        writer.insert_generation_job_status_projection(
+            generation_job_id="job-gb05-other",
+            conversation_id=other,
+            state="queued",
+            updated_at_us=BASE_US + 23,
+        )
+    return SEEDED_SEQUENCE
+
+
+@pytest.mark.parametrize(
+    "beside", [_another_rows_job, _a_same_keyed_job_elsewhere], ids=["other-row", "other-conversation"]
+)
+def test_a_pending_row_is_cancelled_beside_jobs_that_are_not_its_own(
+    seeded: m1.Owned, beside: Any
+) -> None:
+    _enqueue(seeded, command_id="cmd-gb05-pending", text="not sent yet")
+    sequence = beside(seeded)
+
+    response = _dispatcher(seeded).dispatch(
+        _request(
+            _cancel_command(command_id="cmd-gb05-cancel-pending", queued_submission_id="cmd-gb05-pending.sub"),
+            command_name="CancelQueuedSubmission",
+            idempotency_key="idem-gb05-cancel-pending",
+            request_id="req-gb05-cancel-pending",
+            expected_sequence=sequence,
+        )
+    )
+    assert isinstance(response, SuccessResponseEnvelope), response
+    cancelled = chat.read_queued_submission(
+        seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-pending.sub"
+    )
+    assert cancelled is not None
+    assert cancelled.state == "cancelled"
 
 
 # --- 4. Reorder never moves a cross-actor or terminal row ---------------------------

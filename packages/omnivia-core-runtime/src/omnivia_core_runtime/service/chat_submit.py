@@ -1945,6 +1945,21 @@ def _generation_job_exists_for_idempotency_key(
     return row is not None
 
 
+def _queued_row_has_job(connection: sqlite3.Connection, row: QueuedSubmission) -> bool:
+    """Whether a `SubmitMessage` already opened this queue row's generation job.
+
+    The pairing `read_next_executable_queued_submission` claims by and
+    `update_queued_submission_content` refuses on: the row's own conversation and
+    idempotency key. The row stays `queued` from that commit until a worker claims it.
+    """
+    found = connection.execute(
+        "SELECT 1 FROM omnivia_chat_generation_jobs "
+        "WHERE workspace_id = ? AND conversation_id = ? AND idempotency_key = ?",
+        (row.workspace_id, row.conversation_id, row.idempotency_key),
+    ).fetchone()
+    return found is not None
+
+
 def _generation_event_id(generation_job_id: str, sequence: int) -> str:
     candidate = f"{generation_job_id}.e{sequence}"
     if len(candidate) <= 128:
@@ -3670,6 +3685,9 @@ def _cancel_queued_submission(request: _CancelQueuedSubmission) -> ChatCommand:
             or submission.conversation_id != request.conversation_id
             or submission.actor_id != request.actor_id
             or submission.state != "queued"
+            # Sent, not yet claimed: cancelling it now would strand a job no claim
+            # can reach, since the claim needs the row `queued`.
+            or _queued_row_has_job(writer.connection, submission)
         ):
             raise ChatAggregateConflict("the queued submission is not cancellable")
         writer.update_queued_submission(

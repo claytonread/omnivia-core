@@ -825,24 +825,38 @@ def test_cancel_queued_submission_marks_only_a_pending_submission_cancelled(
     seeded: m1.Owned,
 ) -> None:
     command_id = "c" * 128
-    _submit_queued(
-        seeded,
-        command_id="cmd-gb01-cancellable",
-        expected_head_message_id=ROOT_MESSAGE_ID,
-        expected_head_version=1,
-        expected_sequence=SEEDED_SEQUENCE,
+    # Enqueued, not submitted: a `SubmitMessage` row already has its job, so it is
+    # not pending and cancelling it is refused (test_chat_offline_queue.py).
+    enqueued = _dispatcher(seeded).dispatch(
+        _request(
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "commandId": "cmd-gb01-cancellable",
+                "workspaceId": WORKSPACE_ID,
+                "conversationId": CONVERSATION_ID,
+                "branchId": BRANCH_ID,
+                "actorId": PRINCIPAL,
+                "editableParts": [{"type": "text", "payload": {"text": "not sent yet"}}],
+                "attachmentReferences": [],
+                "contextReferences": [],
+            },
+            command_name="EnqueueMessage",
+            idempotency_key="idem-gb01-enqueue-cancellable",
+            request_id="req-gb01-enqueue-cancellable",
+        )
     )
+    assert isinstance(enqueued, SuccessResponseEnvelope), enqueued
 
     response = _dispatcher(seeded).dispatch(
         _request(
             _cancel_queue_command(
                 command_id=command_id,
                 queued_submission_id="cmd-gb01-cancellable.sub",
+                actor_id=PRINCIPAL,
             ),
             command_name="CancelQueuedSubmission",
             idempotency_key="idem-gb01-cancel-cancellable",
             request_id="req-gb01-cancel-cancellable",
-            expected_sequence=SEEDED_SEQUENCE + 1,
         )
     )
 
