@@ -136,6 +136,7 @@ from omnivia_core_runtime.storage.projections.fts import (
     ActiveBuild,
     active_build,
     documents_digest,
+    run_documents,
 )
 from omnivia_core_runtime.storage.repository import (
     CONTRIBUTING_PROJECTIONS,
@@ -420,19 +421,21 @@ def _input(context: OperationContext) -> ContextPackBuildInput:
 
 
 class _Snapshot:
-    """One coherent authoritative read, as the six facts it produced.
+    """One coherent authoritative read, as the facts it produced.
 
     A plain object rather than a value with behaviour: it exists so the read transaction
     is one statement in the handler and so nothing below it can reach the connection. It
-    carries no handle, no cursor and no id to resolve.
+    carries no handle, no cursor and no id to resolve. `documents` are the active run's,
+    read only for a caller whose grant does not hold every label.
     """
 
-    __slots__ = ("build", "evidence", "history", "missing", "records", "stale")
+    __slots__ = ("build", "documents", "evidence", "history", "missing", "records", "stale")
 
     def __init__(
         self,
         *,
         build: ActiveBuild | None,
+        documents: tuple[tuple[str, str], ...],
         evidence: tuple[Any, ...],
         records: tuple[GovernedRecordValue, ...],
         history: tuple[GovernedRecordValue, ...],
@@ -440,6 +443,7 @@ class _Snapshot:
         stale: bool,
     ) -> None:
         self.build = build
+        self.documents = documents
         self.evidence = evidence
         self.records = records
         self.history = history
@@ -488,6 +492,11 @@ def _snapshot(
             contributing=CONTRIBUTING_PROJECTIONS,
         )
         build = active_build(connection, workspace_id=workspace_id)
+        documents = (
+            run_documents(connection, workspace_id=workspace_id, run_id=build.run_id)
+            if build is not None and not label_grant.all_labels
+            else ()
+        )
         evidence = read_evidence_candidates(connection, workspace_id=workspace_id)
         authorized_views = (
             LOCAL_OWNER_VIEW_GRANT if label_grant.all_labels else frozenset()
@@ -518,6 +527,7 @@ def _snapshot(
     connection.execute("COMMIT")
     return _Snapshot(
         build=build,
+        documents=documents,
         evidence=evidence,
         records=records,
         history=history,
@@ -532,32 +542,32 @@ def _stated_freshness(
     """The projection version and watermark this caller is told, and whether it is refused.
 
     The local owner's grant admits every artifact, so the owner is told the activated
-    build's own digest and checkpoint, and is refused while any artifact is newer than
-    that build. Any other caller is told the same two things over the artifacts its grant
-    admits and nothing else, as `graph.traverse` states its watermark: the build digest's
-    framing over those documents, and their newest instant (T12). A whole-workspace digest
-    or checkpoint moves when an artifact the caller may not see is written, and the pack's
-    identity, which covers both, moves with it; so does a refusal while such an artifact
-    is newer than the build. The caller is refused only while an artifact it does see is
-    newer than the build, which is exactly when the build lacks one of its documents.
+    build's own digest and checkpoint, and is refused while the workspace's newest
+    artifact is newer than that build. Any other caller is told the same two things over
+    the artifacts its grant admits and nothing else, as `graph.traverse` states its
+    watermark (T12): the build digest's framing over the build's own documents for those
+    artifacts, and their newest instant. A whole-workspace digest or checkpoint moves when
+    an artifact the caller may not see is written, and the pack's identity, which covers
+    both, moves with it.
 
-    Every artifact the build was level with is one of its documents, labelled or
-    tombstoned alike, so over an admitting grant the label view's digest is the build's.
+    That caller is refused while the build lacks a document for any artifact it admits,
+    labelled or tombstoned alike, and for no other reason. Membership rather than instants:
+    an artifact need not be stamped after the build's checkpoint to be missing from it, and
+    comparing its instant with that checkpoint, the newest over every artifact, would let an
+    artifact the caller may not see decide the answer.
     """
     if grant.all_labels:
         return build.build_digest, build.source_checkpoint, snapshot.stale
-    admitted = tuple(
-        candidate
+    admitted = {
+        candidate.evidence_id: candidate.recorded_at_us
         for candidate in snapshot.evidence
         if grant.permits(candidate.permission_labels)
-    )
-    newest = max((candidate.recorded_at_us for candidate in admitted), default=0)
+    }
+    held = tuple(document for document in snapshot.documents if document[0] in admitted)
     return (
-        documents_digest(
-            (candidate.evidence_id, candidate.search_text) for candidate in admitted
-        ),
-        str(newest),
-        newest > int(build.source_checkpoint),
+        documents_digest(held),
+        str(max(admitted.values(), default=0)),
+        len(held) != len(admitted),
     )
 
 

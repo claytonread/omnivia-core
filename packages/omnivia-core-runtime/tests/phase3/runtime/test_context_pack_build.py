@@ -1799,6 +1799,48 @@ def test_a_non_owner_is_told_each_change_to_what_it_may_see(
     assert revoked.pack_id != seen.pack_id
 
 
+@pytest.mark.parametrize(
+    ("at", "tombstoned", "owner_refused"),
+    [
+        (BASE_US + 900, False, True),
+        (BASE_US + 900, True, True),
+        (PINNED_NS // 1000 + 1, False, True),  # after the pack's resolution instant
+        (BASE_US + 700, False, False),  # at the build's checkpoint, the hidden artifact's instant
+        (BASE_US + 500, False, False),  # below it
+    ],
+)
+def test_a_non_owner_is_refused_while_the_build_lacks_any_artifact_it_may_see(
+    standard: m2.Owned, monkeypatch: pytest.MonkeyPatch, at: int, tombstoned: bool, owner_refused: bool
+) -> None:
+    """Membership, not instants: a visible artifact written after the build is missing from
+    it whatever its stamp, tombstone or place against the resolution instant, and the
+    non-owner is refused until the build holds it. The build's checkpoint is a hidden
+    artifact's instant here, so a rule comparing instants would let that hidden artifact
+    decide: the last two rows were answered, with a version for documents no build held.
+
+    The local owner's rule is unchanged by T12: refused only when the workspace's newest
+    instant moves, and otherwise told the stored build's own values even where that build
+    lacks an artifact (pre-existing; an artifact stamped at or below the newest is not
+    projected until a later-stamped one is).
+    """
+    monkeypatch.setattr(handler_module.time, "time_ns", lambda: PINNED_NS)
+    seed_hidden(standard, "evd-hidden-1", at=BASE_US + 700)
+    project(standard)
+    seed_artifact(standard, "evd-late", locator="archive://alpha-late.md", at=at, tombstoned=tombstoned)
+
+    assert refused(as_principal(standard, FOREIGN_PRINCIPAL)).error.code == ERROR_CODE_STALE_PROJECTION
+    owner = as_principal(standard, LOCAL_PRINCIPAL)
+    if owner_refused:
+        assert refused(owner).error.code == ERROR_CODE_STALE_PROJECTION
+    else:
+        build = fts.active_build(standard.connection, workspace_id=WORKSPACE_ID)
+        assert build is not None
+        assert told(pack(owner)) == (
+            {CONTEXT_PACK_FRESHNESS_PROJECTION_ID: build.build_digest},
+            {CONTEXT_PACK_FRESHNESS_PROJECTION_ID: build.source_checkpoint},
+        )
+
+
 def test_a_non_owners_version_is_the_build_digest_over_the_documents_it_may_see(
     standard: m2.Owned,
 ) -> None:

@@ -1119,6 +1119,22 @@ def _append_documents(
             )
 
 
+def run_documents(
+    connection: sqlite3.Connection, *, workspace_id: str, run_id: str
+) -> tuple[tuple[str, str], ...]:
+    """One run's `(evidence_id, search_text)` documents, in `evidence_id` order."""
+    with authorised(connection, mutations=False, ddl=False) as fenced:
+        return tuple(
+            (str(evidence_id), str(search_text))
+            for evidence_id, search_text in fenced.execute(
+                f"SELECT evidence_id, search_text FROM {DOCUMENTS_TABLE} "
+                "WHERE workspace_id = ? AND projection_id = ? AND run_id = ? "
+                "ORDER BY evidence_id ASC",
+                (workspace_id, PROJECTION_ID, run_id),
+            )
+        )
+
+
 def documents_digest(documents: Iterable[tuple[str, str]]) -> str:
     """The digest of `(evidence_id, search_text)` documents, given in `evidence_id` order.
 
@@ -1152,13 +1168,7 @@ def _validate_run(
     interrupted-and-resumed build attests to exactly what an uninterrupted one would.
     """
     workspace_id, generation = fence
-    with authorised(connection, mutations=False, ddl=False) as fenced:
-        rows = fenced.execute(
-            f"SELECT evidence_id, search_text FROM {DOCUMENTS_TABLE} "
-            "WHERE workspace_id = ? AND projection_id = ? AND run_id = ? "
-            "ORDER BY evidence_id ASC",
-            (workspace_id, PROJECTION_ID, run_id),
-        ).fetchall()
+    rows = run_documents(connection, workspace_id=workspace_id, run_id=run_id)
     digest = documents_digest(rows)
     count = len(rows)
     report = json.dumps(
@@ -1367,5 +1377,6 @@ __all__ = [
     "open_search_projection",
     "require_current",
     "require_fts5",
+    "run_documents",
     "session_search_projection",
 ]
