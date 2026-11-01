@@ -689,6 +689,17 @@
       "sha256": "ae6b5f44a09de0335b9920a4b540fddf3c7c8d94605ede2444235363e2bdd303",
       "introduced_commit": "b92b8c01bb4633e9b3678414f5573960ce144c83",
       "accepted_commit": null
+    },
+    {
+      "number": 80,
+      "filename": "0080_chat_generation_control_revision.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 79,
+      "sha256": "cd4b4656019659a1a042ec3e77ac80a95dd473d812016c48005fb502345cea00",
+      "introduced_commit": "354c0a30bbbe91640564ca7b775ff0cee5e6b317",
+      "accepted_commit": null
     }
   ]
 }
