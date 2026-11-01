@@ -57,6 +57,11 @@ authoritative `search_text`. Falling back would answer a caller successfully fro
 ordering this build does not claim to serve, which is worse than the retryable refusal
 it replaces.
 
+**A non-owner's freshness is its own view's.** The grant is built first, and for any
+principal but the local owner the candidates are read before step 2, so the read point,
+both stale gates and the continuation token's `t` are computed over the artifacts its
+grant admits rather than over the workspace. `_projected` says how.
+
 **The workspace is the authorized one.** `context.workspace_id` comes from the session
 grant and the endpoint binding after the seam refused every workspace they disagreed
 on. `EvidenceSearchInput` carries no workspace field by contract, and none is read.
@@ -156,6 +161,7 @@ from omnivia_core_runtime.storage.repository import (
 )
 from omnivia_core_runtime.storage.retrieval import (
     AuthorizedFrontier,
+    EvidenceCandidate,
     ProjectedFrontier,
     authorized_frontier,
     first_query_token,
@@ -232,6 +238,40 @@ def evidence_search(context: OperationContext) -> Mapping[str, Any]:
 
     workspace_id = context.workspace_id
 
+    # The ACL stage's input: an explicit effective grant, evaluated per candidate by
+    # the filter chain below. Not an absent check, not a bypass, not a default for an
+    # unknown principal -- packet §20.3 forbids all three by name.
+    #
+    # `configured_principal` is left at its default, which is the constant in
+    # `storage/retrieval.py` rather than anything reachable from this request. Passing
+    # `context.principal` for both sides would compare a value with itself and admit
+    # every principal, which is the bypass that decision names. A session for any other
+    # principal reaches here and gets the empty grant.
+    grant = local_owner_label_grant(
+        principal_id=context.principal,
+        workspace_id=workspace_id,
+        granted_workspace=workspace_id,
+    )
+    # The local owner's read point and stale gates are the workspace's. Anyone else's
+    # are its own view's -- the artifacts its grant admits, tombstoned ones included --
+    # as `context_pack.build` states a non-owner's freshness, so evidence it may not see
+    # moves nothing it is answered or refused. That includes the token's `t`, which is
+    # signed, not encrypted. So a non-owner's candidates are read first.
+    candidates = (
+        None
+        if grant.all_labels
+        else read_evidence_candidates(connection, workspace_id=workspace_id)
+    )
+    view = (
+        None
+        if candidates is None
+        else tuple(
+            candidate
+            for candidate in candidates
+            if grant.permits(candidate.permission_labels)
+        )
+    )
+
     # Freshness, before any read that would answer the caller. Packet §20.7's clause
     # resolves to *refuse* rather than report for this operation, because
     # `EvidenceSearchResult` has no freshness field to report in and succeeding
@@ -267,8 +307,10 @@ def evidence_search(context: OperationContext) -> Mapping[str, Any]:
         if type(read_point) is not int or read_point <= 0:
             raise OperationError(ERROR_CODE_INVALID_REQUEST, _MESSAGE_INVALID_INPUT)
         checkpoint = str(read_point)
-    else:
+    elif view is None:
         checkpoint = authoritative_checkpoint(connection, workspace_id=workspace_id)
+    else:
+        checkpoint = _view_point(view)
     readiness = projection_readiness(
         connection,
         workspace_id=workspace_id,
@@ -281,29 +323,18 @@ def evidence_search(context: OperationContext) -> Mapping[str, Any]:
             _MESSAGE_PROJECTION_UNAVAILABLE,
             retry_class=RETRY_CLASS_RETRYABLE_AFTER_DELAY,
         )
-    if readiness.stale:
+    # A non-owner's next page is stale once its view has moved past the page's read
+    # point, as the owner's is once the workspace has. Whether the material holds the
+    # view is `_projected`'s, below.
+    if readiness.stale if view is None else checkpoint != _view_point(view):
         raise OperationError(
             ERROR_CODE_STALE_PROJECTION,
             _MESSAGE_STALE_PROJECTION,
             retry_class=RETRY_CLASS_RETRYABLE_AFTER_DELAY,
         )
 
-    candidates = read_evidence_candidates(connection, workspace_id=workspace_id)
-
-    # The ACL stage's input: an explicit effective grant, evaluated per candidate by
-    # the filter chain below. Not an absent check, not a bypass, not a default for an
-    # unknown principal -- packet §20.3 forbids all three by name.
-    #
-    # `configured_principal` is left at its default, which is the constant in
-    # `storage/retrieval.py` rather than anything reachable from this request. Passing
-    # `context.principal` for both sides would compare a value with itself and admit
-    # every principal, which is the bypass that decision names. A session for any other
-    # principal reaches here and gets the empty grant.
-    grant = local_owner_label_grant(
-        principal_id=context.principal,
-        workspace_id=workspace_id,
-        granted_workspace=workspace_id,
-    )
+    if candidates is None:
+        candidates = read_evidence_candidates(connection, workspace_id=workspace_id)
 
     # The freeze. Everything below this call sees a frozen value and nothing else.
     frontier = authorized_frontier(
@@ -336,7 +367,7 @@ def evidence_search(context: OperationContext) -> Mapping[str, Any]:
     # pure ranker then computes every score and every statistic from that value alone.
     # Neither half can be handed the corpus: the first is given the frontier, and the
     # second is given only what the first returned.
-    projected = _projected(connection, projection, frontier)
+    projected = _projected(connection, projection, frontier, view)
     ranked = rank_projected(
         projected, request_input.query, limit=len(projected.candidates)
     )
@@ -395,6 +426,7 @@ def _projected(
     connection: Any,
     projection: SearchProjection,
     frontier: AuthorizedFrontier,
+    view: tuple[EvidenceCandidate, ...] | None = None,
 ) -> ProjectedFrontier:
     """The frozen frontier with its projection material, or the same two refusals.
 
@@ -410,6 +442,14 @@ def _projected(
     artifact's authoritative `search_text` would answer the request from outside the
     projection this build claims to serve.
 
+    A non-owner's `view` stands in for `require_current`, whose run and checkpoint move
+    with writes it may not see: the material must hold a document for every artifact in
+    the view, or the view is stale. Membership rather than instants, as for a non-owner's
+    context pack, since a back-dated artifact sits below any checkpoint. Which run the
+    material came from does not matter to the view: artifacts are append-only and each
+    document is composed from its own row and its own digest-addressed content, so a
+    document for one is the same in every run that holds it.
+
     The sentinel-then-raise shape is this tree's convention and it is load-bearing:
     raising inside the `except` would leave the projection's own message -- which names
     run ids and checkpoints -- reachable through `__context__` on the error a caller
@@ -417,7 +457,10 @@ def _projected(
     """
     refused: str | None = None
     try:
-        require_current(connection, projection)
+        if view is None:
+            require_current(connection, projection)
+        elif any(item.evidence_id not in projection.material for item in view):
+            raise StaleProjection(_MESSAGE_STALE_PROJECTION)
         return projection.project(frontier)
     except ProjectionUnavailable:
         refused = ERROR_CODE_PROJECTION_UNAVAILABLE
@@ -434,6 +477,12 @@ def _projected(
         _MESSAGE_PROJECTION_UNAVAILABLE,
         retry_class=RETRY_CLASS_RETRYABLE_AFTER_DELAY,
     )
+
+
+def _view_point(view: tuple[EvidenceCandidate, ...]) -> str:
+    """A non-owner's read point: the newest instant its view holds, rendered as the
+    workspace's checkpoint is, so an empty view is `"0"`."""
+    return str(max((item.recorded_at_us for item in view), default=0))
 
 
 def _limit(request_input: EvidenceSearchInput) -> int:

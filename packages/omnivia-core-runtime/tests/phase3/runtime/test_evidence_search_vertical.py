@@ -87,6 +87,7 @@ from omnivia_core_runtime.service.operations import (
     server_capability_snapshot,
 )
 from omnivia_core_runtime.service.ovc1 import decode_frame, encode_frame
+from omnivia_core_runtime.service.pagination import PROCESS_CONTINUATION_TOKENS
 from omnivia_core_runtime.service.workspace_init import (
     WorkspaceInitStatus,
     initialise_workspace,
@@ -461,7 +462,7 @@ def production_path(owned: Owned, *, session: Any = None) -> ApplicationDispatch
         transport=LOCAL_TRANSPORT_ADAPTER,
         probe=Dispatcher.for_service_operations(
             Grant(
-                principal=LOCAL_PRINCIPAL,
+                principal=LOCAL_PRINCIPAL if session is None else session.principal_id,
                 workspaces=frozenset({WORKSPACE_ID}),
                 operations=frozenset(SERVICE_OPERATIONS),
             ),
@@ -1845,3 +1846,194 @@ def test_the_tombstone_status_is_the_last_non_null_observation(owned: Owned) -> 
 
     assert candidates[0].tombstoned is True
     assert len(candidates[0].artifact.provenance_history) == 3
+
+
+# --- a non-owner is searched over its own label view (T12's sibling) ----------
+
+#: Two principals other than the local owner: a session, and an installed MCP setup.
+STRANGERS = ("other-user", "mcp-host-0123456789abcdef")
+
+
+def searched_as(owned: Owned, principal: str, **payload: Any) -> ResponseEnvelope:
+    """One page of `doc`, a result long, through the production path as `principal`."""
+    session = local_owner_session(
+        principal_id=principal,
+        installation_id=INSTALLATION_ID,
+        workspace_id=WORKSPACE_ID,
+        operations=PRODUCTION_OPERATIONS,
+    )
+    return production_path(owned, session=session).dispatch(
+        request_for(input={"query": "doc", "limit": 1, **payload})
+    )
+
+
+def wire(response: ResponseEnvelope) -> str:
+    return json.dumps(encode_response(response), sort_keys=True)
+
+
+def token_of(response: ResponseEnvelope) -> str:
+    token = EvidenceSearchResult.from_wire(answered(response).result).page.continuation_token
+    assert token is not None
+    return token
+
+
+def read_point(token: str) -> int:
+    """The `t` a token carries. Signed, not encrypted: any holder can read it."""
+    return int(PROCESS_CONTINUATION_TOKENS.decode(token)["t"])
+
+
+def hidden_row(evidence_id: str, *, at: int, checksum: str = DIGEST_C) -> tuple[dict[str, Any], tuple[str, dict[str, Any]]]:
+    """Evidence carrying a label no stranger holds, matching `doc` so a leak would show."""
+    row = artifact_row(evidence_id, native_id=f"doc-{evidence_id}", checksum=checksum, recorded_at_us=at)
+    return row, (LABELS, label_row(evidence_id, "restricted"))
+
+
+def seed_two_visible_and_one_hidden(owned: Owned) -> None:
+    hidden, label = hidden_row("evd-hidden-1", at=BASE_US + 5)
+    seed(
+        owned,
+        artifact_row("evd-1", recorded_at_us=BASE_US),
+        artifact_row("evd-2", native_id="doc-2", checksum=DIGEST_B, recorded_at_us=BASE_US + 10),
+        hidden,
+        extra=(label,),
+    )
+    project(owned)
+
+
+@pytest.mark.parametrize("principal", STRANGERS)
+def test_evidence_a_non_owner_may_not_see_changes_nothing_it_is_searched(
+    owned: Owned, principal: str
+) -> None:
+    """One principal, one grant, one visible frontier; only labelled evidence it may not
+    see changes, newer than everything it may see: first written and not yet projected,
+    then projected. Both pages, continuation token included, are byte-identical each
+    time, and neither is a refusal.
+
+    Threat model: a principal other than the local owner (a session or an installed MCP
+    setup) that reads every byte of this operation's answers and refusals, and can read
+    a continuation token's payload, which is signed and not encrypted. Not claimed:
+    timing, since every artifact is read, hidden ones too; any other operation.
+    Falsifier: the owner is refused while the hidden write is unprojected, and its token
+    moves once it is projected, so the hidden change is a real one.
+    """
+    seed_two_visible_and_one_hidden(owned)
+    first = searched_as(owned, principal)
+    token = token_of(first)
+    answers = (wire(first), wire(searched_as(owned, principal, page={"continuation_token": token})))
+    owner_token = token_of(searched_as(owned, LOCAL_PRINCIPAL))
+    assert "evd-hidden" not in "".join(answers)
+
+    hidden, label = hidden_row("evd-hidden-2", at=BASE_US + 800, checksum=DIGEST_D)
+    seed_more(owned, hidden, extra=(label,))
+    assert refusal(searched_as(owned, LOCAL_PRINCIPAL)).error.code == ERROR_CODE_STALE_PROJECTION
+    again = (
+        wire(searched_as(owned, principal)),
+        wire(searched_as(owned, principal, page={"continuation_token": token})),
+    )
+    assert again == answers
+
+    project(owned)
+    assert read_point(token_of(searched_as(owned, LOCAL_PRINCIPAL))) != read_point(owner_token)
+    again = (
+        wire(searched_as(owned, principal)),
+        wire(searched_as(owned, principal, page={"continuation_token": token})),
+    )
+    assert again == answers
+
+
+def test_a_non_owner_is_searched_over_each_change_it_may_see(owned: Owned) -> None:
+    """The other half: a change the stranger may see moves what it is told, and losing
+    access returns it to exactly what it was told before.
+
+    A visible artifact the material lacks refuses both pages as stale; projected, it
+    heads the first page and moves the read point to its instant, and the earlier
+    ranking's next page is still refused because the view moved past its read point. A
+    label the stranger lacks, put on that artifact later, returns both pages to their
+    earlier bytes.
+    """
+    seed_two_visible_and_one_hidden(owned)
+    first = searched_as(owned, STRANGERS[0])
+    token = token_of(first)
+    before = (wire(first), wire(searched_as(owned, STRANGERS[0], page={"continuation_token": token})))
+
+    seed_more(owned, artifact_row("evd-3", native_id="doc-3", checksum=DIGEST_D, recorded_at_us=BASE_US + 900))
+    for page in ({}, {"page": {"continuation_token": token}}):
+        lagging = refusal(searched_as(owned, STRANGERS[0], **page))
+        assert lagging.error.code == ERROR_CODE_STALE_PROJECTION
+        assert lagging.error.retry_class == RETRY_CLASS_RETRYABLE_AFTER_DELAY
+
+    project(owned)
+    seen = searched_as(owned, STRANGERS[0])
+    assert returned_ids(seen) == ("evd-3",)
+    assert read_point(token_of(seen)) == BASE_US + 900
+    moved = refusal(searched_as(owned, STRANGERS[0], page={"continuation_token": token}))
+    assert moved.error.code == ERROR_CODE_STALE_PROJECTION
+
+    seed_more(owned, extra=((LABELS, label_row("evd-3", "restricted")),))
+    revoked = (
+        wire(searched_as(owned, STRANGERS[0])),
+        wire(searched_as(owned, STRANGERS[0], page={"continuation_token": token})),
+    )
+    assert revoked == before
+
+
+@pytest.mark.parametrize(
+    ("at", "tombstoned", "owner_code"),
+    [
+        (BASE_US + 900, False, ERROR_CODE_STALE_PROJECTION),
+        (BASE_US + 900, True, ERROR_CODE_STALE_PROJECTION),
+        # Back-dated: the workspace checkpoint does not move, so the builder plans no
+        # run and the material never gains it until a later-stamped write is built.
+        (BASE_US + 7, False, ERROR_CODE_PROJECTION_UNAVAILABLE),
+        (BASE_US + 7, True, None),
+    ],
+)
+def test_a_non_owner_is_refused_while_the_material_lacks_any_artifact_it_may_see(
+    owned: Owned, at: int, tombstoned: bool, owner_code: str | None
+) -> None:
+    """Membership, not instants. A visible artifact the session's material has no
+    document for refuses the stranger as stale wherever its instant falls and whether
+    or not this request's filters would return it, because the stranger may ask for it
+    (`include_tombstoned`). The same artifact under a label the stranger lacks changes
+    nothing it is told. The owner keeps its own rule.
+    """
+    seed_two_visible_and_one_hidden(owned)
+    before = wire(searched_as(owned, STRANGERS[0]))
+    tombstone = ((PROVENANCE, provenance_row("evd-late", sequence=2, tombstoned=1, native_id="doc-late")),)
+    late = artifact_row("evd-late", native_id="doc-late", checksum=DIGEST_D, recorded_at_us=at)
+    seed_more(owned, late, extra=tombstone if tombstoned else ())
+
+    stranger = refusal(searched_as(owned, STRANGERS[0]))
+    assert stranger.error.code == ERROR_CODE_STALE_PROJECTION
+    owner = searched_as(owned, LOCAL_PRINCIPAL)
+    if owner_code is None:
+        answered(owner)
+    else:
+        assert refusal(owner).error.code == owner_code
+
+    seed_more(owned, extra=((LABELS, label_row("evd-late", "restricted")),))
+    assert wire(searched_as(owned, STRANGERS[0])) == before
+
+
+def test_a_non_owners_read_point_is_its_newest_admitted_instant_wherever_that_is(
+    owned: Owned,
+) -> None:
+    """The token's `t` is the newest instant the stranger may see, even when that
+    artifact is tombstoned and this request does not return it, and never a hidden one's.
+    The owner's stays the workspace's newest.
+    """
+    hidden, label = hidden_row("evd-hidden-1", at=BASE_US + 90)
+    seed(
+        owned,
+        artifact_row("evd-1", recorded_at_us=BASE_US),
+        artifact_row("evd-2", native_id="doc-2", checksum=DIGEST_B, recorded_at_us=BASE_US + 10),
+        artifact_row("evd-buried", native_id="doc-buried", checksum=DIGEST_D, recorded_at_us=BASE_US + 50),
+        hidden,
+        extra=(label, (PROVENANCE, provenance_row("evd-buried", sequence=2, tombstoned=1, native_id="doc-buried"))),
+    )
+    project(owned)
+
+    stranger = searched_as(owned, STRANGERS[1])
+    assert returned_ids(stranger) == ("evd-2",)
+    assert read_point(token_of(stranger)) == BASE_US + 50
+    assert read_point(token_of(searched_as(owned, LOCAL_PRINCIPAL))) == BASE_US + 90
