@@ -129,31 +129,17 @@ from omnivia_core_runtime.service.chat_memory_context import (
     resolve_context_references,
 )
 from omnivia_core_runtime.service.chat_part_registry import (
-    ACTIVITY_SERIES_PART_TYPE,
-    AGENT_PLAN_PART_TYPE,
-    CHART_PART_TYPE,
-    CODE_DIFF_PART_TYPE,
-    COMPARISON_MATRIX_PART_TYPE,
     CONTEXT_REFERENCE_MAX,
     CONTEXT_REFERENCE_PART_TYPE,
     CORE_REPORT_PART_TYPE,
-    DIAGRAM_FLOW_PART_TYPE,
-    FILE_TREE_PART_TYPE,
     GENERATIVE_UI_PART_TYPE,
-    JOB_PROGRESS_PART_TYPE,
-    MATH_STEPS_PART_TYPE,
     MEMORY_REQUEST_PART_TYPE,
-    METRIC_NUMBER_PART_TYPE,
     PLAN_REQUEST_PART_TYPE,
-    PRESENTATION_ONLY_PART_TYPES,
+    REGISTERED_PART_TYPES,
     RESEARCH_REQUEST_PART_TYPE,
     RESPONSE_FORMAT_PART_TYPE,
-    RICH_PROSE_PART_TYPE,
-    SCORE_BREAKDOWN_PART_TYPE,
     SERVER_PANEL_PART_TYPE,
-    SPEC_SHEET_PART_TYPE,
-    TIMELINE_PART_TYPE,
-    TODO_LIST_PART_TYPE,
+    TEXT_PART_TYPE,
     PartPayloadInvalid,
     validate_registered_payload,
 )
@@ -280,32 +266,25 @@ _TARGET_KINDS: Final = frozenset({"app", "workflow", "agent"})
 _DERIVED_IDENTIFIER_MAX: Final = 122
 #: 0029's own bound on `omnivia_chat_message_parts.payload_json`.
 _MAX_PART_PAYLOAD_BYTES: Final = 262_144
-#: Every registered family only Core writes: the presentation-only families, the
-#: provider plan's views and Core's own charts, the validated structured outputs, and
-#: `attachment`, which submit writes itself from the pinned `attachmentReferences`.
-#: Each other registered family is one a client writes; a test holds the registry to
-#: that partition, so a new family is refused until someone says otherwise.
-_CORE_ONLY_PART_TYPES: Final = PRESENTATION_ONLY_PART_TYPES | frozenset(
+#: The registered families a client may write, each admitted below with its own rules:
+#: the composer's text, the five internal directives, and `server.panel`, the App
+#: Shell's read-only Dev MCP observation.
+_CLIENT_WRITTEN_PART_TYPES: Final = frozenset(
     {
-        ATTACHMENT_PART_TYPE,
-        GENERATIVE_UI_PART_TYPE,
-        AGENT_PLAN_PART_TYPE,
-        TODO_LIST_PART_TYPE,
-        JOB_PROGRESS_PART_TYPE,
-        RICH_PROSE_PART_TYPE,
-        METRIC_NUMBER_PART_TYPE,
-        CHART_PART_TYPE,
-        DIAGRAM_FLOW_PART_TYPE,
-        ACTIVITY_SERIES_PART_TYPE,
-        MATH_STEPS_PART_TYPE,
-        SPEC_SHEET_PART_TYPE,
-        COMPARISON_MATRIX_PART_TYPE,
-        TIMELINE_PART_TYPE,
-        SCORE_BREAKDOWN_PART_TYPE,
-        CODE_DIFF_PART_TYPE,
-        FILE_TREE_PART_TYPE,
+        TEXT_PART_TYPE,
+        RESPONSE_FORMAT_PART_TYPE,
+        CORE_REPORT_PART_TYPE,
+        PLAN_REQUEST_PART_TYPE,
+        RESEARCH_REQUEST_PART_TYPE,
+        MEMORY_REQUEST_PART_TYPE,
+        SERVER_PANEL_PART_TYPE,
     }
 )
+#: Every other registered family is one only Core writes -- presentation-only parts,
+#: the provider plan's views, Core's charts, validated structured outputs, and the
+#: `attachment` parts submit writes itself from the pinned `attachmentReferences` --
+#: so a family registered later is refused from a client until it is named above.
+_CORE_ONLY_PART_TYPES: Final = frozenset(REGISTERED_PART_TYPES) - _CLIENT_WRITTEN_PART_TYPES
 _MAX_REFERENCE_COUNT: Final = 64
 _MAX_PARTS: Final = 4096
 #: `commands.schema.json#/$defs/CreateConversationRequest.title`. 0029 bounds the

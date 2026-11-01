@@ -117,9 +117,11 @@ CLIENT_WRITTEN = frozenset(
 
 
 def test_every_registered_family_is_client_written_or_refused() -> None:
-    """The partition that keeps a new Core family from being forgeable by default: a
-    family registered later fails here until it is named in one set or the other."""
+    """Default deny: the refused set is the registry less the families a client writes,
+    so a family registered later is refused until it is deliberately named here and in
+    submit's own list."""
     refused = chat_submit._CORE_ONLY_PART_TYPES
+    assert chat_submit._CLIENT_WRITTEN_PART_TYPES == CLIENT_WRITTEN
     assert not CLIENT_WRITTEN & refused
     assert set(REGISTERED_PART_TYPES) == CLIENT_WRITTEN | refused
     assert {part_type for part_type, _ in WELL_FORMED} == set(refused) - {
@@ -156,7 +158,7 @@ def test_a_research_request_is_internal_and_at_most_one(seeded: Any, editable: t
 
 
 @pytest.mark.parametrize(("part_type", "payload"), WELL_FORMED)
-@pytest.mark.parametrize("visibility", ["standard", "internal"])
+@pytest.mark.parametrize("visibility", ["standard", "internal", "user_only"])
 def test_a_client_written_core_only_part_is_refused(
     seeded: Any, part_type: str, payload: dict[str, Any], visibility: str
 ) -> None:
