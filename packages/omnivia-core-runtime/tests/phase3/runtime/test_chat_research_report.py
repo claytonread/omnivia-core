@@ -311,9 +311,10 @@ _SHAPES: dict[str, Callable[[int], str]] = {
     "a backslash run": lambda n: _HEADED + "\\" * (n - 5),
     "space before a title": lambda n: _HEADED + "[a](u" + " " * (n - 11) + "x",
     "space before a definition's title": lambda n: _HEADED + "[a]: u" + " " * (n - 12) + "x",
-    # NFC's own worst cases: a run of marks out of class order, and Tibetan vowel signs,
-    # starters that decompose into such a run.
-    "combining marks out of class order": lambda n: _HEADED + "a" + "\u0301" * ((n - 6) // 4) + "\u0316" * ((n - 6) // 4),
+    # NFC's own worst cases: runs of marks out of class order, inside the text and at its
+    # end, and Tibetan vowel signs, starters that decompose into such a run.
+    "combining marks out of class order": lambda n: _HEADED + "a" + "\u0301" * ((n - 7) // 4) + "\u0316" * ((n - 7) // 4) + "z",
+    "low-class marks out of order": lambda n: _HEADED + "a" + "\u05b1" * ((n - 7) // 4) + "\u05b0" * ((n - 7) // 4) + "z",
     "a heading of combining marks out of order": lambda n: "## a" + "\u0301" * ((n - 9) // 4) + "\u0316" * ((n - 9) // 4) + "\nbody",
     "Tibetan vowel signs": lambda n: _HEADED + "\u0f73\u0f71" * ((n - 5) // 6),
 }
@@ -426,6 +427,8 @@ def test_the_linear_scans_commit_exactly_what_the_quadratic_ones_did(quadratic: 
         *"[]()!#\t\n<>:*`\\xa ",
         *("](", "![", "##", "## ", " #", "    ", "    ##", "\u00a0", "\x0b", "\u00e9", "e\u0301"),
         *("\u0301", "\u0316", "\u0344", "\u0f73", "\u0f71", "\u1100\u1161", "[a](u)", "[r]: u"),
+        *("((", "))", "(y)", "][", "[[", "]:", "\n[", "\n]", ": ", ". ", ", ", "; "),
+        *("\n- ", "\n> ", "\n1. ", "<b>", "</b>", "https://u.example/p ", "www.w.example "),
     )
     rng = random.Random(20261101)
     fuzzed = ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 48))) for _ in range(3_000)]
@@ -436,8 +439,18 @@ def test_the_linear_scans_commit_exactly_what_the_quadratic_ones_did(quadratic: 
         for text in ("", "a", "C#", "a b", "#", "a #", "a\\#")
         for close in ("", " ##", "\t#", "##", " # ", " #a")
     ]
+    edges = [
+        "[a](x((y)))",
+        "[a][\nb]",
+        "[[a](u)]: u",
+        "x" * 240,  # exactly a preview's bound
+        "<b>- x\n<i>> y",  # a tag is removed before a list or quote marker is
+        *(f"{'ab' + mark + ' '}" * 80 for mark in (":", ".", ",", ";")),  # clipped after punctuation
+    ]
     texts = [
         _ordinary(_ORACLE_SIZE),
+        "## " + "y" * 160 + "\nbody",  # exactly a heading's bound
+        *(_HEADED + edge for edge in edges),
         *(shape(_ORACLE_SIZE) for shape in _SHAPES.values()),
         *headings,
         *fuzzed,
@@ -451,18 +464,22 @@ def test_the_linear_scans_commit_exactly_what_the_quadratic_ones_did(quadratic: 
 
 
 def test_nfc_is_cpythons_nfc() -> None:
-    alphabet = (*"ae ", "\u00e9", "\u1e09", "\u0301", "\u0316", "\u0323", "\u0302", "\u0344", "\u05b0", "\u05bc", "\u093c")
-    alphabet += ("\u0958", "\u0f71", "\u0f72", "\u0f73", "\u0f74", "\u0f75", "\u0f80", "\u0f81", "\u1100", "\u1161", "\u11a8", "\uac00")
+    alphabet = (*"ae ", "\u00e9", "\u1e09", "\u0301", "\u0316", "\u0323", "\u0302", "\u0344", "\u0345", "\u034f")
+    alphabet += ("\u05b0", "\u05b1", "\u05bc", "\u093c", "\u0958", "\u0b47", "\u0b3e", "\u0b57", "\u0cc6", "\u0cd5", "\u0dd9", "\u0dcf")
+    alphabet += ("\u0f71", "\u0f72", "\u0f73", "\u0f74", "\u0f75", "\u0f77", "\u0f79", "\u0f80", "\u0f81")
+    alphabet += ("\u1100", "\u1161", "\u1176", "\u11a7", "\u11a8", "\uac00")
     rng = random.Random(20261101)
-    for _ in range(20_000):
-        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24)))
+    texts = ["a\u0301\u034f\u0316", "\u0b47\u0301\u0b3e", "\u0f77", "\u0f79"]
+    texts += ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24))) for _ in range(30_000)]
+    for text in texts:
         assert executor_module._nfc(text) == unicodedata.normalize("NFC", text), ascii(text)
 
 
 def test_only_the_tibetan_signs_lead_with_a_mark_and_no_mark_decomposes_across_classes() -> None:
-    """What keeps `_nfc` linear, over this Python's whole Unicode database. Its output is
-    CPython's NFC whatever this finds, since every step keeps the text canonically
-    equivalent, so a Unicode version that broke either fact would cost time, not answers.
+    """What `_nfc` rests on, over this Python's whole Unicode database. A starter whose
+    decomposition leads with a mark and is not in `_MARK_STARTERS` would cost time only.
+    A mark decomposing across classes could change answers: sorting by the mark's own
+    class could then reorder two parts of one class.
     """
     leading, across = set(), set()
     for code in range(0x110000):
@@ -476,6 +493,7 @@ def test_only_the_tibetan_signs_lead_with_a_mark_and_no_mark_decomposes_across_c
         if mark and any(unicodedata.combining(part) != mark for part in decomposed):
             across.add(character)
     assert leading == set("\u0f73\u0f75\u0f81") and not across
+    assert executor_module._MARK_STARTERS == str.maketrans({c: unicodedata.normalize("NFD", c) for c in leading})
 
 
 def test_the_commit_scans_a_maximal_adversarial_answer_in_linear_time_under_a_watchdog(

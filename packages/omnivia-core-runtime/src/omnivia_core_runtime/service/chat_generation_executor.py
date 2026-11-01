@@ -1143,13 +1143,13 @@ _MARK_STARTERS: Final = str.maketrans({c: unicodedata.normalize("NFD", c) for c 
 
 
 def _nfc(text: str) -> str:
-    """`unicodedata.normalize("NFC", text)`, in linear time.
+    """`unicodedata.normalize("NFC", text)`, without CPython's quadratic reordering.
 
     CPython puts each run of combining marks in canonical order by insertion sort, which
     is quadratic in a run whose marks are out of order. Each run is first sorted stably by
-    combining class here, which swaps only adjacent marks of different classes: the text
-    stays canonically equivalent, so its NFC is the same, and a run already in order costs
-    CPython one pass.
+    combining class here (n log n), which swaps only adjacent marks of different classes:
+    the text stays canonically equivalent, so its NFC is the same. CPython then moves a
+    mark only past the few marks a precomposed starter before its run decomposes into.
     """
     if text.isascii():
         return text
