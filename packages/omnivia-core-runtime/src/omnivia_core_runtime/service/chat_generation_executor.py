@@ -1119,14 +1119,20 @@ def _trigger_requested_research(connection: sqlite3.Connection, *, workspace_id:
     )
 
 
-#: CommonMark ATX level-2 heading: up to three spaces, `##`, then space/tab and
-#: text (or nothing), with an optional closing `#` run that needs a space before it.
-_REPORT_HEADING: Final = re.compile(r"^ {0,3}##(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+#: The opener of a CommonMark ATX level-2 heading: up to three spaces, `##`, then a
+#: space, a tab or the line's end. `_report_heading` reads the rest.
+_REPORT_HEADING: Final = re.compile(r" {0,3}##(?![^ \t])")
 #: A CommonMark fence opener or closer: up to three spaces, then 3+ ``` or ~~~.
 _FENCE: Final = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 #: The start of a CommonMark HTML comment block (type 2).
 _HTML_COMMENT_BLOCK: Final = re.compile(r" {0,3}<!--")
-_MARKDOWN_LINK: Final = re.compile(r"!?\[([^\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])")
+#: A link or image, whose text group 1 keeps, or else a `[` that opens none, passed over
+#: whole to the `]` or line end its text stopped at: every `[` before that stop fails the
+#: same way, so substituting is linear. No quantifier here can give back what a match
+#: needs, so the possessive ones match exactly what greedy ones would.
+_MARKDOWN_LINK: Final = re.compile(
+    r"!?\[([^\]\n]*+)\](?:\((?:[^()\n]++|\([^()\n]*+\))*+\)|\[[^\]\n]*+\])|!?\[[^\]\n]*+"
+)
 _LINK_DEFINITION: Final = re.compile(r"^ {0,3}\[[^\]\n]+\]:.*$", re.MULTILINE)
 _URL_OR_TAG: Final = re.compile(r"<[^<>\n]*>|\b(?:https?|ftp)://\S+|\bwww\.\S+")
 #: C0/C1 controls and U+FEFF, which Python's strip keeps and JavaScript's trim removes.
@@ -1136,7 +1142,7 @@ _REPORT_CONTROL: Final = re.compile("[\\u0000-\\u001f\\u007f-\\u009f\\ufeff]")
 def _report_plain(text: str, maximum: int) -> str:
     """Plain display text: link text only, no URL, HTML, markup or controls; NFC; clipped at a word."""
     text = _LINK_DEFINITION.sub(" ", text)
-    text = _MARKDOWN_LINK.sub(lambda match: match.group(1), text)
+    text = _MARKDOWN_LINK.sub(lambda match: match[0] if match[1] is None else match[1], text)
     text = _URL_OR_TAG.sub(" ", text)
     text = re.sub(r"^\s{0,3}(?:[#>]+|[-*+]|\d+[.)])\s+", "", text, flags=re.MULTILINE)
     text = unicodedata.normalize("NFC", " ".join(_REPORT_CONTROL.sub(" ", text.replace("*", "").replace("`", "")).split()))
@@ -1182,13 +1188,27 @@ def _prose_lines(text: str) -> list[str]:
     return lines
 
 
+def _report_heading(line: str) -> str | None:
+    """A level-2 ATX heading's text, empty for a bare `##`, or None for any other line.
+
+    The optional closing `#` run needs a space or tab before it, so `## C#` keeps its `#`.
+    String operations rather than a lazy regex, which tried every end of the text against
+    a closing run and so rescanned a heading's spaces at each character.
+    """
+    if (opener := _REPORT_HEADING.match(line)) is None:
+        return None
+    text = line[opener.end() :].strip(" \t")
+    unclosed = text.rstrip("#")
+    return unclosed.rstrip(" \t") if unclosed[-1:] in (" ", "\t") else text
+
+
 def _report_sections(text: str) -> list[tuple[str, list[str]]]:
     """Level-2 ATX headings outside fenced code and HTML comments, each with its prose lines."""
     found: list[tuple[str, list[str]]] = []
     for line in _prose_lines(text):
-        match = _REPORT_HEADING.match(line)
-        if match is not None:
-            found.append((match.group(1) or "", []))
+        heading = _report_heading(line)
+        if heading is not None:
+            found.append((heading, []))
         elif found:
             found[-1][1].append(line)
     return found

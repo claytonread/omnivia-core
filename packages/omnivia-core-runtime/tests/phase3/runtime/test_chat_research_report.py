@@ -11,14 +11,23 @@ prompt.
 from __future__ import annotations
 
 import hashlib
+import json
+import random
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Callable
 from typing import Any
 
 import omnivia_core_runtime.service.chat_generation_executor as executor_module
 import pytest
 import test_chat_request_manifest as base
 from omnivia_core_runtime.service.chat_generation_executor import (
+    MAX_RESPONSE_TEXT_BYTES,
     RESEARCH_REQUEST_INSTRUCTION,
     research_report_part,
+    source_preview_parts,
 )
 from omnivia_core_runtime.service.chat_part_registry import (
     RESEARCH_REPORT_PART_TYPE,
@@ -265,3 +274,156 @@ def test_clipping_a_very_long_section_is_linear() -> None:
     sections = _sections("## Long\n" + "é" * 1_000_000)
     assert sections is not None and len(sections[0]["preview"].encode()) <= 240
     assert time.monotonic() - started < 2.0
+
+
+#: The report scan before T11, kept only as the oracle for short text. Both regexes are
+#: quadratic in a line: the lazy heading rescanned its spaces at every character, and
+#: every `[` rescanned to its line's `]`. A 64 KiB answer took over 20 s at commit.
+_QUADRATIC_HEADING = re.compile(r"^ {0,3}##(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+_QUADRATIC_LINK = re.compile(r"!?\[([^\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])")
+_SEARCH = (
+    WEB_SEARCH_PART_TYPE,
+    {"query": "q", "state": "complete", "sources": [{**source, "cited": True} for source in SOURCES]},
+)
+_HEADED = "## S\n"
+#: Answers no larger than `n` bytes. The first two are the shapes found on 31 Oct; the
+#: last eight are the citation scanner's own worst cases.
+_SHAPES: dict[str, Callable[[int], str]] = {
+    "a `[` run": lambda n: _HEADED + "[" * (n - 5),
+    "a heading with a space run": lambda n: "## a" + " " * (n - 11) + "b\nbody",
+    "a heading with a tab run": lambda n: "## a" + "\t" * (n - 11) + "b\nbody",
+    "a heading closed after a space run": lambda n: "## a" + " " * (n - 11) + "#\nbody",
+    "a heading of `[`": lambda n: "## " + "[" * (n - 8) + "\nbody",
+    "an `![` run": lambda n: _HEADED + "![" * ((n - 5) // 2),
+    "unclosed references": lambda n: _HEADED + "[a][" + "[" * (n - 9),
+    "unclosed destinations": lambda n: _HEADED + "[a](" * ((n - 5) // 4),
+    "links inside an unclosed destination": lambda n: _HEADED + "[](" + "[](x)" * ((n - 8) // 5),
+    "`](` runs": lambda n: _HEADED + "[" * ((n - 5) // 3) + "](" * ((n - 5) // 3),
+    "unclosed titles": lambda n: _HEADED + "[a](x (" * ((n - 5) // 7),
+    "`]` runs": lambda n: _HEADED + "[" * ((n - 5) // 2) + "]" * ((n - 5) // 2),
+    "unclosed comments": lambda n: _HEADED + "<!--" * ((n - 5) // 4),
+    "inline comments": lambda n: _HEADED + "x" + "<!--" * ((n - 9) // 4) + "-->",
+    "a backslash run": lambda n: _HEADED + "\\" * (n - 5),
+    "space before a title": lambda n: _HEADED + "[a](u" + " " * (n - 11) + "x",
+    "space before a definition's title": lambda n: _HEADED + "[a]: u" + " " * (n - 12) + "x",
+}
+#: Short enough for the quadratic oracle; long enough that every preview and heading here
+#: is clipped, so each size up to the maximal answer commits the same parts.
+_ORACLE_SIZE = 2_048
+_SIZES = (16_384, 65_536, MAX_RESPONSE_TEXT_BYTES)
+#: A scan's budget, as a multiple of the same scans of an ordinary research answer of the
+#: same size, both measured in one child. On the development Mac the slowest linear shape
+#: measured 29x (unclosed destinations walk micromark's 32-paren cap), and the quadratic
+#: scan of a 64 KiB `[` run 1,400x.
+_BUDGET_RATIO = 300
+#: A linear scan grows about 16x from 16 KiB to 256 KiB; a quadratic one about 256x.
+_GROWTH_LIMIT = 64
+#: The budget for the child's start: its imports and the ordinary answers' timing. It is
+#: no part of any scan's budget.
+_CHILD_START_ALLOWANCE_SECONDS = 120
+#: The scans run in a process of their own, each under a faulthandler watchdog: a C
+#: thread that needs no GIL, so it stops a regex stuck in C. Past its budget the child
+#: prints every thread's stack and exits, failing the test rather than hanging the suite.
+_TIMING_CHILD = r"""
+import faulthandler, json, sys, time
+
+job = json.load(sys.stdin)
+faulthandler.dump_traceback_later(job["start"], exit=True)
+from omnivia_core_runtime.service.chat_generation_executor import research_report_part, source_preview_parts
+
+def scans(text, budget):
+    best = float("inf")
+    for _ in range(job["reps"]):
+        if budget is not None:
+            faulthandler.dump_traceback_later(budget, exit=True)
+        started = time.perf_counter()
+        parts = [("text", {"text": text}), tuple(job["search"])]
+        report = research_report_part(text, parts)
+        previews = source_preview_parts([*parts, *([report] if report else [])], text)
+        best = min(best, time.perf_counter() - started)
+        if budget is not None:
+            faulthandler.cancel_dump_traceback_later()
+    return best, [report, previews]
+
+ordinary = [scans(text, None)[0] for text in job["ordinary"]]
+faulthandler.cancel_dump_traceback_later()
+shapes = {
+    name: [scans(text, job["ratio"] * ordinary[size]) for size, text in enumerate(texts)]
+    for name, texts in job["shapes"].items()
+}
+print(json.dumps({"ordinary": ordinary, "shapes": shapes}))
+"""
+
+
+def _ordinary(n: int) -> str:
+    """A valid research answer, repeated to at most `n` bytes."""
+    return (ANSWER + "\n\n") * (n // (len(ANSWER) + 2))
+
+
+def _committed_scans(text: str) -> Any:
+    """What the commit derives from an answer's text: its report, then its previews."""
+    parts = [("text", {"text": text}), _SEARCH]
+    report = research_report_part(text, parts)
+    return json.loads(json.dumps([report, source_preview_parts([*parts, *([report] if report else [])], text)]))
+
+
+def _quadratic_heading(line: str) -> str | None:
+    match = _QUADRATIC_HEADING.match(line)
+    return None if match is None else match.group(1) or ""
+
+
+@pytest.fixture
+def quadratic(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], Any]:
+    """The commit's scans of a text as they ran before T11."""
+
+    def scans(text: str) -> Any:
+        with monkeypatch.context() as patched:
+            patched.setattr(executor_module, "_report_heading", _quadratic_heading)
+            patched.setattr(executor_module, "_MARKDOWN_LINK", _QUADRATIC_LINK)
+            return _committed_scans(text)
+
+    return scans
+
+
+def test_the_linear_scans_commit_exactly_what_the_quadratic_ones_did(quadratic: Callable[[str], Any]) -> None:
+    alphabet = (*"[]()!#\t\n<>:*`\\xa ", "](", "![", "##", "## ", " #", " ", "\x0b", "é")
+    rng = random.Random(20261101)
+    fuzzed = ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 48))) for _ in range(3_000)]
+    texts = [_ordinary(_ORACLE_SIZE), *(shape(_ORACLE_SIZE) for shape in _SHAPES.values()), *fuzzed, *(_HEADED + text for text in fuzzed)]
+    assert sum(_committed_scans(text)[0] is not None for text in texts) > 3_000  # most build a report
+    for text in texts:
+        assert _committed_scans(text) == quadratic(text), text
+        for line in text.split("\n"):
+            assert executor_module._report_heading(line) == _quadratic_heading(line), line
+
+
+def test_the_commit_scans_a_maximal_adversarial_answer_in_linear_time_under_a_watchdog(
+    quadratic: Callable[[str], Any],
+) -> None:
+    job = {
+        "search": list(_SEARCH),
+        "reps": 3,
+        "ratio": _BUDGET_RATIO,
+        "start": _CHILD_START_ALLOWANCE_SECONDS,
+        "ordinary": [_ordinary(n) for n in _SIZES],
+        "shapes": {name: [shape(n) for n in _SIZES] for name, shape in _SHAPES.items()},
+    }
+    assert all(len(text.encode()) <= MAX_RESPONSE_TEXT_BYTES for texts in job["shapes"].values() for text in texts)
+    started = time.perf_counter()
+    _committed_scans(job["ordinary"][-1])
+    runs = job["reps"] * len(_SIZES) * (len(_SHAPES) + 1)
+    backstop = _CHILD_START_ALLOWANCE_SECONDS + runs * _BUDGET_RATIO * (time.perf_counter() - started)
+    child = subprocess.run(
+        [sys.executable, "-c", _TIMING_CHILD], input=json.dumps(job), capture_output=True, text=True, timeout=backstop, check=False
+    )
+    assert child.returncode == 0, f"a scan overran its measured budget:\n{child.stderr[-4000:]}"
+    measured = json.loads(child.stdout)
+    report, previews = _committed_scans(job["ordinary"][-1])
+    assert len(report[1]["sections"]) == 12 and [part[0] for part in previews] == ["link.preview"] * 4 + ["web.preview"]
+    for name, shape in _SHAPES.items():
+        seconds = [best for best, _ in measured["shapes"][name]]
+        assert seconds[-1] <= _GROWTH_LIMIT * seconds[0], (name, seconds)
+        # Every size commits what the quadratic scan committed for the shortest.
+        expected = quadratic(shape(_ORACLE_SIZE))
+        assert expected[0] is not None, name
+        assert all(output == expected for _, output in measured["shapes"][name]), name
