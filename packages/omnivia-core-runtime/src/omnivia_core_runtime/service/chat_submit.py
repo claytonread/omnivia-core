@@ -129,25 +129,31 @@ from omnivia_core_runtime.service.chat_memory_context import (
     resolve_context_references,
 )
 from omnivia_core_runtime.service.chat_part_registry import (
+    ACTIVITY_SERIES_PART_TYPE,
     AGENT_PLAN_PART_TYPE,
+    CHART_PART_TYPE,
+    CODE_DIFF_PART_TYPE,
+    COMPARISON_MATRIX_PART_TYPE,
     CONTEXT_REFERENCE_MAX,
     CONTEXT_REFERENCE_PART_TYPE,
     CORE_REPORT_PART_TYPE,
+    DIAGRAM_FLOW_PART_TYPE,
+    FILE_TREE_PART_TYPE,
     GENERATIVE_UI_PART_TYPE,
-    IMAGE_ASSET_PART_TYPE,
-    IMAGE_GENERATION_PART_TYPE,
     JOB_PROGRESS_PART_TYPE,
-    LINK_PREVIEW_PART_TYPE,
-    MEMORY_REFERENCE_PART_TYPE,
+    MATH_STEPS_PART_TYPE,
     MEMORY_REQUEST_PART_TYPE,
+    METRIC_NUMBER_PART_TYPE,
     PLAN_REQUEST_PART_TYPE,
-    RESEARCH_REPORT_PART_TYPE,
+    PRESENTATION_ONLY_PART_TYPES,
     RESEARCH_REQUEST_PART_TYPE,
     RESPONSE_FORMAT_PART_TYPE,
-    RETRIEVAL_CHUNKS_PART_TYPE,
+    RICH_PROSE_PART_TYPE,
+    SCORE_BREAKDOWN_PART_TYPE,
     SERVER_PANEL_PART_TYPE,
+    SPEC_SHEET_PART_TYPE,
+    TIMELINE_PART_TYPE,
     TODO_LIST_PART_TYPE,
-    WEB_PREVIEW_PART_TYPE,
     PartPayloadInvalid,
     validate_registered_payload,
 )
@@ -274,20 +280,30 @@ _TARGET_KINDS: Final = frozenset({"app", "workflow", "agent"})
 _DERIVED_IDENTIFIER_MAX: Final = 122
 #: 0029's own bound on `omnivia_chat_message_parts.payload_json`.
 _MAX_PART_PAYLOAD_BYTES: Final = 262_144
-_CORE_ONLY_PART_TYPES: Final = frozenset(
+#: Every registered family only Core writes: the presentation-only families, the
+#: provider plan's views and Core's own charts, the validated structured outputs, and
+#: `attachment`, which submit writes itself from the pinned `attachmentReferences`.
+#: Each other registered family is one a client writes; a test holds the registry to
+#: that partition, so a new family is refused until someone says otherwise.
+_CORE_ONLY_PART_TYPES: Final = PRESENTATION_ONLY_PART_TYPES | frozenset(
     {
+        ATTACHMENT_PART_TYPE,
         GENERATIVE_UI_PART_TYPE,
         AGENT_PLAN_PART_TYPE,
         TODO_LIST_PART_TYPE,
         JOB_PROGRESS_PART_TYPE,
-        LINK_PREVIEW_PART_TYPE,
-        WEB_PREVIEW_PART_TYPE,
-        IMAGE_GENERATION_PART_TYPE,
-        IMAGE_ASSET_PART_TYPE,
-        RESEARCH_REPORT_PART_TYPE,
-        MEMORY_REFERENCE_PART_TYPE,
-        RETRIEVAL_CHUNKS_PART_TYPE,
-        CONTEXT_REFERENCE_PART_TYPE,
+        RICH_PROSE_PART_TYPE,
+        METRIC_NUMBER_PART_TYPE,
+        CHART_PART_TYPE,
+        DIAGRAM_FLOW_PART_TYPE,
+        ACTIVITY_SERIES_PART_TYPE,
+        MATH_STEPS_PART_TYPE,
+        SPEC_SHEET_PART_TYPE,
+        COMPARISON_MATRIX_PART_TYPE,
+        TIMELINE_PART_TYPE,
+        SCORE_BREAKDOWN_PART_TYPE,
+        CODE_DIFF_PART_TYPE,
+        FILE_TREE_PART_TYPE,
     }
 )
 _MAX_REFERENCE_COUNT: Final = 64
@@ -863,9 +879,8 @@ def _part(item: object, index: int) -> tuple[_Part, str]:
     if part_type == RESEARCH_REQUEST_PART_TYPE and visibility != "internal":
         raise _invalid(f"{field}.visibility", "must be internal for a research request")
     if part_type in _CORE_ONLY_PART_TYPES:
-        # Only Core produces these (Core reports; the provider's own reported plan;
-        # previews of committed sources; App Shell-stored provider images): a client
-        # that could submit one could present anything as any of them.
+        # Only Core produces these (see `_CORE_ONLY_PART_TYPES`): a client that could
+        # submit one could present anything as any of them.
         raise _invalid(f"{field}.type", "is produced only by Core")
     if "payload" not in item:
         raise _invalid(f"{field}.payload", "is required")

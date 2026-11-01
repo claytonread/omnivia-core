@@ -1,11 +1,15 @@
-"""D5, E8 and D2 §3.2 parts come only from Core: a client write of one is refused, even well-formed."""
+"""Parts only Core produces: a client write of one is refused, even well-formed."""
 
 from __future__ import annotations
 
 from typing import Any
 
 import pytest
-from omnivia_core_runtime.service.chat_part_registry import validate_registered_payload
+from omnivia_core_runtime.service import chat_submit
+from omnivia_core_runtime.service.chat_part_registry import (
+    REGISTERED_PART_TYPES,
+    validate_registered_payload,
+)
 from test_chat_submit_message_resolver import (
     ErrorResponseEnvelope,
     _counts,
@@ -50,7 +54,81 @@ WELL_FORMED: list[tuple[str, dict[str, Any]]] = [
             "sourcesRead": 0,
         },
     ),
+    # The provider-reported families, each materialised by the executor from Core's
+    # own record of the turn.
+    ("tool.call", {"name": "web_search", "state": "succeeded"}),
+    ("reasoning.summary", {"title": "Reasoning summary", "detail": "Compared the two routes."}),
+    ("web.search", {"query": "site:a.example official homepage", "state": "complete"}),
+    (
+        "guardrail.notice",
+        {"reasonCode": "content-filter", "safeMessage": "The provider filtered some or all of this response."},
+    ),
+    # Validated structured outputs, materialised by the executor from a provider
+    # answer to a `response.format` the client asked for.
+    ("rich.prose", {"blocks": [{"kind": "table", "cols": ["Name", "Value"], "rows": [["alpha", "1"]]}]}),
+    ("metric.number", {"label": "Monthly active users", "value": 12_500, "unit": "users"}),
+    ("chart", {"title": "Latency", "chart": "line", "series": [{"name": "Core", "points": [{"label": "p50", "value": 8}]}]}),
+    (
+        "diagram.flow",
+        {
+            "title": "Release flow",
+            "nodes": [
+                {"id": "plan", "label": "Plan", "column": 0, "row": 0, "state": "done"},
+                {"id": "ship", "label": "Ship", "column": 1, "row": 0, "state": "active"},
+            ],
+            "edges": [{"from": "plan", "to": "ship"}],
+        },
+    ),
+    ("activity.series", {"title": "Quiet", "start": "2024-01-01", "end": "2024-01-01", "total": 0, "points": []}),
+    ("math.steps", {"steps": [{"tokens": [{"kind": "text", "text": "1 + 1 = 2"}]}]}),
+    ("spec.sheet", {"title": "Runtime", "items": [{"label": "Provider", "value": "OpenAI"}]}),
+    ("comparison.matrix", {"title": "Plans", "columns": ["Standard", "Pro"], "items": [{"label": "Price", "values": ["$10", "$20"]}]}),
+    ("timeline", {"title": "Release", "items": [{"label": "GA", "value": "2026-10-01", "state": "now"}]}),
+    (
+        "score.breakdown",
+        {
+            "verdict": "Strong fit",
+            "total": 7.5,
+            "outOf": 10,
+            "criteria": [{"label": "Fit", "score": 8, "weightBps": 5_000}, {"label": "Cost", "score": 7, "weightBps": 5_000}],
+        },
+    ),
+    ("code.diff", {"file": "src/app.py", "hunks": [{"lines": [{"change": "add", "text": "x = 2"}]}]}),
+    ("file.tree", {"title": "Changes", "items": [{"path": "README.md", "name": "README.md", "depth": 0, "kind": "file"}]}),
+    # Written by submit itself from the pinned `attachmentReferences`, never sent as a part.
+    ("attachment", {"attachmentReference": {"referenceId": "file-a", "sourceRevision": "sha256:" + "a" * 64}}),
 ]
+
+#: The registered families a client may write, each with the path that admits it:
+#: the composer's own text; the internal directives (`response.format`, `core.report`,
+#: `plan.request`, `research.request`, `memory.request`), each with its own rules
+#: above; and `server.panel`, the App Shell's read-only Dev MCP observation.
+CLIENT_WRITTEN = frozenset(
+    {
+        "text",
+        "response.format",
+        "core.report",
+        "plan.request",
+        "research.request",
+        "memory.request",
+        "server.panel",
+    }
+)
+
+
+def test_every_registered_family_is_client_written_or_refused() -> None:
+    """The partition that keeps a new Core family from being forgeable by default: a
+    family registered later fails here until it is named in one set or the other."""
+    refused = chat_submit._CORE_ONLY_PART_TYPES
+    assert not CLIENT_WRITTEN & refused
+    assert set(REGISTERED_PART_TYPES) == CLIENT_WRITTEN | refused
+    assert {part_type for part_type, _ in WELL_FORMED} == set(refused) - {
+        "generative.ui",
+        "agent.plan",
+        "todo.list",
+        "job.progress",
+        "context.reference",
+    }
 
 
 @pytest.mark.parametrize(
