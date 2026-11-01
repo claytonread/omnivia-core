@@ -243,6 +243,7 @@
     },
     "EnqueueMessageRequest": {
       "title": "EnqueueMessageRequest",
+      "description": "Queue a message on the branch it names, to be sent later (W5 GB-05). Dispatch policy (R151.C4): the row belongs to that branch for its whole life, and nothing retargets it. Core never dispatches a waiting row on its own: a row is dispatched only by a `SubmitMessage` that names it in `fromQueuedSubmissionId` with the row's own `branchId`, which commits its message and opens its generation job in one transaction. Once dispatched, Core's worker runs that job whatever path any device has selected, and `CancelQueuedSubmission` then answers `status: \"conflict\"` with `resultRef: \"generation:<job id>\"` instead of cancelling (R151.C3). A view change -- selecting another path or conversation -- dispatches, retargets and deletes nothing: rows on a path no device has selected keep waiting with their content, references and position, and a snapshot shows only its own path's rows.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "attachmentReferences", "branchId", "commandId", "contextReferences", "conversationId", "editableParts", "protocolVersion", "workspaceId"],

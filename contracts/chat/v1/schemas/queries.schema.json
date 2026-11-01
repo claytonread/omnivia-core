@@ -421,7 +421,7 @@
           "type": "array",
           "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/QueuedSubmissionProjection" },
           "maxItems": 200,
-          "description": "The authenticated actor's own active queued submissions, ordered by `position` then `queuedSubmissionId` (W5 GB-05). Optional and compatible: an existing snapshot consumer that has never seen this field stays valid, and its absence here means the actor's active queue is empty, not that it was skipped. The answering authority MUST either state the actor's complete active queue or fail the whole snapshot closed (`size_limit_exceeded`) rather than publish a partial one bounded by this array's own `maxItems`."
+          "description": "The authenticated actor's own active queued submissions on this snapshot's selected path -- the branch `path` was read from -- ordered by `position` then `queuedSubmissionId` (W5 GB-05, R151.C4). Every row here names that branch. The actor's rows on other branches are omitted, not deleted: they keep their content, references and position, and appear in a snapshot taken on their own path. `position` is conversation-wide, so the positions here may have gaps. Optional and compatible: an existing snapshot consumer that has never seen this field stays valid, and its absence here means the actor's active queue on this path is empty, not that it was skipped. The answering authority MUST either state the actor's complete active queue on this path or fail the whole snapshot closed (`size_limit_exceeded`) rather than publish a partial one bounded by this array's own `maxItems`; the bound applies to this path's rows only."
         },
         "composerDrafts": {
           "type": "array",

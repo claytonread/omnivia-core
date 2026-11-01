@@ -1590,6 +1590,131 @@ def test_snapshot_fails_closed_when_the_active_queue_overflows_the_bound(seeded:
     assert excinfo.value.code == "size_limit_exceeded"
 
 
+# --- 9a. R151.C4: a snapshot shows its selected path's queue, and only that ---------
+
+ALT_BRANCH_ID = "branch-gb05-alt"
+
+
+def _open_alt_path(holder: m1.Owned) -> None:
+    with chat.chat_writer(
+        holder.connection, holder.identity, workspace_id=WORKSPACE_ID, fencing_generation=holder.generation
+    ) as writer:
+        writer.append_branch(
+            branch_id=ALT_BRANCH_ID,
+            conversation_id=CONVERSATION_ID,
+            origin_kind="explicit_fork",
+            initial_head_message_id=ROOT_MESSAGE_ID,
+            created_by_actor_id=PRINCIPAL,
+            created_at_us=BASE_US + 40,
+            created_conversation_sequence=SEEDED_SEQUENCE,
+            schema_version=1,
+        )
+
+
+def _select_path(holder: m1.Owned, branch_id: str, *, expected_version: int) -> None:
+    with chat.chat_writer(
+        holder.connection, holder.identity, workspace_id=WORKSPACE_ID, fencing_generation=holder.generation
+    ) as writer:
+        writer.update_view_state(
+            conversation_id=CONVERSATION_ID,
+            actor_id=PRINCIPAL,
+            expected_version=expected_version,
+            active_branch_id=branch_id,
+            last_seen_graph_revision=GRAPH_REVISION,
+            updated_at_us=BASE_US + 50 + expected_version,
+        )
+
+
+def _queue_ids(snapshot: Mapping[str, Any]) -> list[str]:
+    return [row["queuedSubmissionId"] for row in snapshot.get("queuedSubmissions", [])]
+
+
+def test_a_snapshot_shows_only_its_selected_paths_queue_and_a_switch_loses_nothing(
+    seeded: m1.Owned,
+) -> None:
+    _give_principal_a_view_state(seeded)
+    _open_alt_path(seeded)
+    _enqueue(seeded, command_id="cmd-gb05-main-1", text="main one")
+    alt = _dispatcher(seeded).dispatch(
+        _request(
+            _enqueue_command(command_id="cmd-gb05-alt-1", branch_id=ALT_BRANCH_ID, text="alt one"),
+            command_name="EnqueueMessage",
+            idempotency_key="idem-cmd-gb05-alt-1",
+            request_id="req-cmd-gb05-alt-1",
+        )
+    )
+    assert isinstance(alt, SuccessResponseEnvelope), alt
+    _enqueue(seeded, command_id="cmd-gb05-main-2", text="main two")
+    ids = ("cmd-gb05-main-1.sub", "cmd-gb05-alt-1.sub", "cmd-gb05-main-2.sub")
+    stored = {
+        row: chat.read_queued_submission(seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id=row)
+        for row in ids
+    }
+
+    on_main = _snapshot(seeded, request_id="req-gb05-path-main")
+    assert _queue_ids(on_main) == ["cmd-gb05-main-1.sub", "cmd-gb05-main-2.sub"]
+    assert [row["position"] for row in on_main["queuedSubmissions"]] == [1, 3]  # conversation-wide
+    assert {row["branchId"] for row in on_main["queuedSubmissions"]} == {BRANCH_ID}
+    assert _snapshot_schema_errors(on_main) == []
+
+    _select_path(seeded, ALT_BRANCH_ID, expected_version=1)
+    on_alt = _snapshot(seeded, request_id="req-gb05-path-alt")
+    assert _queue_ids(on_alt) == ["cmd-gb05-alt-1.sub"]
+    assert on_alt["queuedSubmissions"][0]["branchId"] == ALT_BRANCH_ID
+    assert on_alt["queuedSubmissions"][0]["editableParts"][0]["payload"]["text"] == "alt one"
+
+    _select_path(seeded, BRANCH_ID, expected_version=2)
+    back = _snapshot(seeded, request_id="req-gb05-path-back")
+    assert back["queuedSubmissions"] == on_main["queuedSubmissions"]
+    for row in ids:
+        assert (
+            chat.read_queued_submission(seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id=row)
+            == stored[row]
+        )
+
+
+def test_the_queue_bound_applies_to_the_selected_path_only(seeded: m1.Owned) -> None:
+    _give_principal_a_view_state(seeded)
+    _open_alt_path(seeded)
+    _enqueue(seeded, command_id="cmd-gb05-main-only", text="main only")
+    with chat.chat_writer(
+        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation
+    ) as writer:
+        for index in range(2, 203):
+            queued_submission_id = f"cmd-gb05-alt-overflow-{index}.sub"
+            writer.append_queued_submission(
+                queued_submission_id=queued_submission_id,
+                conversation_id=CONVERSATION_ID,
+                actor_id=PRINCIPAL,
+                queue_sequence=index,
+                branch_id=ALT_BRANCH_ID,
+                editable_parts=({"type": "text", "visibility": "standard", "payload": {"text": "x"}},),
+                references=(),
+                idempotency_key=f"cmd-gb05-alt-overflow-{index}",
+                created_at_us=BASE_US + 100 + index,
+                updated_at_us=BASE_US + 100 + index,
+            )
+            writer.insert_queue_order_projection(
+                queued_submission_id=queued_submission_id,
+                conversation_id=CONVERSATION_ID,
+                queue_position=index,
+                updated_by_actor_id=PRINCIPAL,
+                updated_at_us=BASE_US + 100 + index,
+            )
+
+    # 201 waiting rows on the other path do not overflow this one's snapshot.
+    assert _queue_ids(_snapshot(seeded, request_id="req-gb05-bound-main")) == ["cmd-gb05-main-only.sub"]
+
+    _select_path(seeded, ALT_BRANCH_ID, expected_version=1)
+    with pytest.raises(OperationError) as excinfo:
+        resolve_chat_snapshot(
+            seeded.connection,
+            _snapshot_input("req-gb05-bound-alt"),
+            _snapshot_context("req-gb05-bound-alt"),
+        )
+    assert excinfo.value.code == "size_limit_exceeded"
+
+
 # --- 9b. The queued projection carries its created job correlation ------------------
 
 

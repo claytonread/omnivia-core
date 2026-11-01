@@ -4243,8 +4243,14 @@ def read_active_queue_for_actor(
     conversation_id: str,
     actor_id: str,
     limit: int = 200,
+    branch_id: str | None = None,
 ) -> tuple[ActiveQueueEntry, ...]:
     """One actor's active (`queued`) queue rows in one conversation, in order.
+
+    `branch_id` narrows the read to one path's rows (R151.C4: the snapshot shows
+    only its selected path's queue). Omitted, it is every branch's rows, which the
+    reorder command needs because queue positions are conversation-wide. Rows the
+    narrowed read leaves out are untouched, never deleted.
 
     Joins `omnivia_chat_queued_submissions` to `omnivia_chat_queue_order_projection`
     and returns both optimistic tokens together (freeze W5 GB-05): the submission's
@@ -4289,10 +4295,10 @@ def read_active_queue_for_actor(
         "AND g.generation_job_id = "
         "substr(q.queued_submission_id, 1, length(q.queued_submission_id) - 4) || '.gen' "
         "WHERE q.workspace_id = ? AND q.conversation_id = ? AND q.actor_id = ? "
-        "AND q.state = 'queued' "
+        "AND q.state = 'queued' AND (? IS NULL OR q.branch_id = ?) "
         "ORDER BY p.queue_position, q.queued_submission_id "
         "LIMIT ?",
-        (workspace_id, conversation_id, actor_id, limit),
+        (workspace_id, conversation_id, actor_id, branch_id, branch_id, limit),
     ).fetchall()
     entries = []
     for row in rows:
@@ -5537,12 +5543,19 @@ def read_conversation_snapshot_inputs(
                 )
             )
 
-            queue_rows = read_active_queue_for_actor(
-                connection,
-                workspace_id=workspace_id,
-                conversation_id=conversation_id,
-                actor_id=actor_id,
-                limit=_QUEUE_SNAPSHOT_LIMIT + 1,
+            # The selected path's rows only, bounded on that scope (R151.C4). Every
+            # queued row names an open branch, so a branchless conversation has none.
+            queue_rows = (
+                ()
+                if branch is None
+                else read_active_queue_for_actor(
+                    connection,
+                    workspace_id=workspace_id,
+                    conversation_id=conversation_id,
+                    actor_id=actor_id,
+                    limit=_QUEUE_SNAPSHOT_LIMIT + 1,
+                    branch_id=branch.branch_id,
+                )
             )
 
             # C8's tool calls, read INSIDE this window like every other member.
