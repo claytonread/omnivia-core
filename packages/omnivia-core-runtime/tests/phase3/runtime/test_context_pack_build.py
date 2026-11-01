@@ -1841,6 +1841,34 @@ def test_a_non_owner_is_refused_while_the_build_lacks_any_artifact_it_may_see(
         )
 
 
+def test_a_non_owners_watermark_is_its_newest_admitted_instant_wherever_that_is(
+    standard: m2.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even one recorded after the pack's resolution instant, which the build holds; and
+    `"0"`, the empty workspace's checkpoint, once the grant admits nothing at all."""
+    monkeypatch.setattr(handler_module.time, "time_ns", lambda: PINNED_NS)
+    future = PINNED_NS // 1000 + 1
+    seed_artifact(standard, "evd-future", locator="archive://beta-future.md", at=future)
+    project(standard)
+    assert told(pack(as_principal(standard, FOREIGN_PRINCIPAL)))[1] == {
+        CONTEXT_PACK_FRESHNESS_PROJECTION_ID: str(future)
+    }
+
+    for evidence_id, sequence in (("evd-0001", 3), ("evd-alpha", 1), ("evd-beta", 1), ("evd-future", 1)):
+        m2.write(
+            standard,
+            m2.LABELS,
+            label_event_id=f"lbl-{evidence_id}-closed",
+            evidence_id=evidence_id,
+            permission_label=RESTRICTED_LABEL,
+            label_sequence=sequence,
+        )
+    assert told(pack(as_principal(standard, FOREIGN_PRINCIPAL))) == (
+        {CONTEXT_PACK_FRESHNESS_PROJECTION_ID: fts.documents_digest(())},
+        {CONTEXT_PACK_FRESHNESS_PROJECTION_ID: "0"},
+    )
+
+
 def test_a_non_owners_version_is_the_build_digest_over_the_documents_it_may_see(
     standard: m2.Owned,
 ) -> None:
