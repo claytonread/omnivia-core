@@ -575,12 +575,13 @@ def _opened_by_a_submit(holder: m1.Owned) -> str:
 @pytest.mark.parametrize(
     "open_job", [_opened_by_a_drain, _opened_by_a_submit], ids=["drained", "submitted"]
 )
-def test_a_row_whose_job_is_open_is_neither_cancelled_nor_edited_and_stays_claimable(
+def test_a_dispatched_row_is_neither_cancelled_nor_edited_and_stays_claimable(
     seeded: m1.Owned, open_job: Any, command_name: str, command: Any
 ) -> None:
     """A row stays `queued` from the commit that opens its job until a worker claims
     it. A cancel in that window would strand the job: the executable read needs the
-    row `queued`, and the fork read skips every job a queue row names.
+    row `queued`, and the fork read skips every job a queue row names. So dispatch
+    has won: the cancel answers that, naming the job, and the edit is refused.
     """
     actor_id = open_job(seeded)
     before = chat.read_queued_submission(
@@ -600,9 +601,20 @@ def test_a_row_whose_job_is_open_is_neither_cancelled_nor_edited_and_stays_claim
             expected_sequence=SEEDED_SEQUENCE + 1,
         )
     )
-    assert isinstance(response, ErrorResponseEnvelope), response
-    assert response.error.code == "conflict"
-    assert _counts(seeded) == before_counts
+    if command_name == "CancelQueuedSubmission":
+        assert isinstance(response, SuccessResponseEnvelope), response
+        assert response.result["command_result"] == {
+            "commandId": "cmd-gb05-touch-open",
+            "status": "conflict",
+            "resultRef": "generation:cmd-gb05-open.gen",
+        }
+        # Settled, so the seam keeps its own audit and idempotency rows; no chat row.
+        after_counts = _counts(seeded)
+        assert {t: after_counts[t] for t in CHAT_TABLES} == {t: before_counts[t] for t in CHAT_TABLES}
+    else:
+        assert isinstance(response, ErrorResponseEnvelope), response
+        assert response.error.code == "conflict"
+        assert _counts(seeded) == before_counts
     assert (
         chat.read_queued_submission(
             seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-open.sub"
@@ -633,6 +645,124 @@ def test_a_row_whose_job_is_open_is_neither_cancelled_nor_edited_and_stays_claim
     assert claimed is not None
     assert claimed.state == "submitted"
     assert claimed.submitted_generation_job_id == "cmd-gb05-open.gen"
+
+
+def _cancel(holder: m1.Owned, row: str, command_id: str, *, sequence: int) -> Any:
+    return _dispatcher(holder).dispatch(
+        _request(
+            _cancel_command(command_id=command_id, queued_submission_id=row),
+            command_name="CancelQueuedSubmission",
+            idempotency_key=f"idem-{command_id}",
+            request_id=f"req-{command_id}",
+            expected_sequence=sequence,
+        )
+    )
+
+
+def test_cancel_and_dispatch_race_either_way_and_the_answer_survives_a_restart(
+    tmp_path,
+) -> None:
+    """Cancel first: the row is cancelled and a later drain opens no job. Dispatch
+    first: the cancel writes nothing and names the job, before and after a restart
+    and after the claim, and the job stays claimable throughout."""
+    path = tmp_path / "gb05-cancel-race.sqlite"
+    materialise_phase0_baseline(path)
+    m1.bootstrap_and_migrate(path)
+    holder = m1.take_ownership(path)
+    try:
+        _seed_restart_workspace(holder)
+        _enqueue(holder, command_id="cmd-gb05-race-cancelled", text="cancel wins")
+        _enqueue(holder, command_id="cmd-gb05-race-sent", text="dispatch wins")
+
+        cancelled = _cancel(holder, "cmd-gb05-race-cancelled.sub", "cmd-gb05-race-c1", sequence=SEEDED_SEQUENCE)
+        assert isinstance(cancelled, SuccessResponseEnvelope), cancelled
+        assert cancelled.result["command_result"]["status"] == "completed"
+        late = _dispatcher(holder).dispatch(
+            _request(
+                _submit_command(
+                    command_id="cmd-gb05-race-late-drain",
+                    message_id="cmd-gb05-race-late-drain.msg",
+                    actorId=PRINCIPAL,
+                    editable_parts=({"type": "text", "payload": {"text": "cancel wins"}},),
+                    fromQueuedSubmissionId="cmd-gb05-race-cancelled.sub",
+                ),
+                idempotency_key="idem-gb05-race-late-drain",
+                request_id="req-gb05-race-late-drain",
+            )
+        )
+        assert isinstance(late, ErrorResponseEnvelope), late
+        assert late.error.code == "conflict"
+        assert (
+            holder.connection.execute(
+                "SELECT count(*) FROM omnivia_chat_generation_jobs WHERE idempotency_key = ?",
+                ("cmd-gb05-race-cancelled",),
+            ).fetchone()[0]
+            == 0
+        )
+
+        drain = _dispatcher(holder).dispatch(
+            _request(
+                _submit_command(
+                    command_id="cmd-gb05-race-drain",
+                    message_id="cmd-gb05-race-sent.msg",
+                    actorId=PRINCIPAL,
+                    editable_parts=({"type": "text", "payload": {"text": "dispatch wins"}},),
+                    fromQueuedSubmissionId="cmd-gb05-race-sent.sub",
+                ),
+                idempotency_key="idem-gb05-race-drain",
+                request_id="req-gb05-race-drain",
+            )
+        )
+        assert isinstance(drain, SuccessResponseEnvelope), drain
+    finally:
+        holder.connection.close()
+
+    reopened = m1.take_ownership(path)
+    try:
+        before = chat.read_queued_submission(
+            reopened.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-race-sent.sub"
+        )
+        answer = _cancel(reopened, "cmd-gb05-race-sent.sub", "cmd-gb05-race-c2", sequence=SEEDED_SEQUENCE + 1)
+        assert isinstance(answer, SuccessResponseEnvelope), answer
+        assert answer.result["command_result"] == {
+            "commandId": "cmd-gb05-race-c2",
+            "status": "conflict",
+            "resultRef": "generation:cmd-gb05-race-sent.gen",
+        }
+        assert (
+            chat.read_queued_submission(
+                reopened.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-race-sent.sub"
+            )
+            == before
+        )
+
+        claim_queued_generation(
+            reopened.connection,
+            reopened.identity,
+            workspace_id=WORKSPACE_ID,
+            fencing_generation=reopened.generation,
+            queued_submission_id="cmd-gb05-race-sent.sub",
+            generation_job_id="cmd-gb05-race-sent.gen",
+            generation_attempt_id="cmd-gb05-race-sent.attempt1",
+            trigger_message_id="cmd-gb05-race-sent.msg",
+            lease_owner="runner-gb05",
+            now_us=BASE_US + 3_000_000,
+        )
+        after_claim = _cancel(reopened, "cmd-gb05-race-sent.sub", "cmd-gb05-race-c3", sequence=SEEDED_SEQUENCE + 1)
+        assert isinstance(after_claim, SuccessResponseEnvelope), after_claim
+        assert after_claim.result["command_result"]["resultRef"] == "generation:cmd-gb05-race-sent.gen"
+        assert after_claim.result["command_result"]["status"] == "conflict"
+        submitted = chat.read_queued_submission(
+            reopened.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-race-sent.sub"
+        )
+        assert submitted is not None
+        assert submitted.state == "submitted"
+
+        again = _cancel(reopened, "cmd-gb05-race-cancelled.sub", "cmd-gb05-race-c4", sequence=SEEDED_SEQUENCE + 1)
+        assert isinstance(again, ErrorResponseEnvelope), again
+        assert again.error.code == "conflict"
+    finally:
+        reopened.connection.close()
 
 
 def _another_rows_job(holder: m1.Owned) -> int:

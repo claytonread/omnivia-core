@@ -882,7 +882,7 @@ def test_cancel_queued_submission_marks_only_a_pending_submission_cancelled(
     assert seeded.connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-def test_cancel_queued_submission_conflicts_after_submission_claim(
+def test_cancel_queued_submission_after_its_claim_answers_already_dispatched(
     seeded: m1.Owned,
 ) -> None:
     _submit_queued(
@@ -919,9 +919,15 @@ def test_cancel_queued_submission_conflicts_after_submission_claim(
         )
     )
 
-    assert isinstance(response, ErrorResponseEnvelope), response
-    assert response.error.code == "conflict"
-    assert _counts(seeded) == before
+    # Nothing is cancelled; the answer names the job that now owns the outcome.
+    assert isinstance(response, SuccessResponseEnvelope), response
+    assert response.result["command_result"] == {
+        "commandId": "cmd-gb01-cancel-submitted",
+        "status": "conflict",
+        "resultRef": "generation:cmd-gb01-submitted-cancel.gen",
+    }
+    after = _counts(seeded)
+    assert {t: after[t] for t in CHAT_TABLES} == {t: before[t] for t in CHAT_TABLES}
     queued = chat.read_queued_submission(
         seeded.connection,
         workspace_id=WORKSPACE_ID,

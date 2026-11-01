@@ -1945,8 +1945,8 @@ def _generation_job_exists_for_idempotency_key(
     return row is not None
 
 
-def _queued_row_has_job(connection: sqlite3.Connection, row: QueuedSubmission) -> bool:
-    """Whether a `SubmitMessage` already opened this queue row's generation job.
+def _queued_row_job_id(connection: sqlite3.Connection, row: QueuedSubmission) -> str | None:
+    """The generation job a `SubmitMessage` already opened for this queue row, if any.
 
     The row's own conversation, branch and idempotency key, as
     `update_queued_submission_content` refuses on. The row stays `queued` from that
@@ -1955,12 +1955,12 @@ def _queued_row_has_job(connection: sqlite3.Connection, row: QueuedSubmission) -
     not this row's job and must not make the row uncancellable.
     """
     found = connection.execute(
-        "SELECT 1 FROM omnivia_chat_generation_jobs "
+        "SELECT generation_job_id FROM omnivia_chat_generation_jobs "
         "WHERE workspace_id = ? AND conversation_id = ? AND branch_id = ? "
         "AND idempotency_key = ?",
         (row.workspace_id, row.conversation_id, row.branch_id, row.idempotency_key),
     ).fetchone()
-    return found is not None
+    return None if found is None else str(found[0])
 
 
 def _generation_event_id(generation_job_id: str, sequence: int) -> str:
@@ -3675,6 +3675,17 @@ def _move_queue_projection(
 
 
 def _cancel_queued_submission(request: _CancelQueuedSubmission) -> ChatCommand:
+    """Cancel a waiting row, or say it was already dispatched and name its job.
+
+    A row stays `queued` from the commit that opens its job until a worker claims
+    it, and cancelling it in that window would strand a job no claim can reach (the
+    claim needs the row `queued`). So once dispatch has won -- the row has its own
+    job, or a claim already submitted it -- the cancel writes nothing and settles as
+    `status: "conflict"` with `resultRef: "generation:<job id>"`, the job whose
+    truthful outcome the caller then reads. A row this actor cannot cancel for any
+    other reason (unknown, foreign, already cancelled) stays the plain conflict.
+    """
+
     def command(
         writer: ChatWriter, settlement: MutationSettlementContext
     ) -> Mapping[str, Any]:
@@ -3687,11 +3698,24 @@ def _cancel_queued_submission(request: _CancelQueuedSubmission) -> ChatCommand:
             submission is None
             or submission.conversation_id != request.conversation_id
             or submission.actor_id != request.actor_id
-            or submission.state != "queued"
-            # Sent, not yet claimed: cancelling it now would strand a job no claim
-            # can reach, since the claim needs the row `queued`.
-            or _queued_row_has_job(writer.connection, submission)
         ):
+            raise ChatAggregateConflict("the queued submission is not cancellable")
+        dispatched = (
+            submission.submitted_generation_job_id
+            if submission.state == "submitted"
+            else _queued_row_job_id(writer.connection, submission)
+            if submission.state in ("queued", "claimed")
+            else None
+        )
+        if dispatched is not None:
+            return _ack(
+                CANCEL_QUEUED_SUBMISSION_COMMAND,
+                request.command_id,
+                request.conversation_id,
+                status="conflict",
+                result_ref=f"generation:{dispatched}",
+            )
+        if submission.state != "queued":
             raise ChatAggregateConflict("the queued submission is not cancellable")
         writer.update_queued_submission(
             queued_submission_id=request.queued_submission_id,
