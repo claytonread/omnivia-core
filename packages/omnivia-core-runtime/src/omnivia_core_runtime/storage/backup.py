@@ -515,7 +515,11 @@ def back_up_before_migrating(
         _sync_directory(directory)
     except (sqlite3.Error, OSError, StorageError) as failure:
         if created:
-            for leftover in (working, *(working.with_name(working.name + s) for s in _SIDECARS)):
+            for leftover in (
+                working,
+                *(working.with_name(working.name + s) for s in _SIDECARS),
+                published,
+            ):
                 leftover.unlink(missing_ok=True)
             try:
                 directory.rmdir()

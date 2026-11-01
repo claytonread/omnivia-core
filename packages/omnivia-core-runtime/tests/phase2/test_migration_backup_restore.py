@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -787,6 +788,8 @@ def test_a_service_start_backs_up_a_workspace_before_migrating_it_in_place(
     (backup,) = published_backups(installation)
     assert backup.name == PRE_MIGRATION_BACKUP
     assert backup.parent.parent.name == runner.workspace_id
+    if os.name != "nt":
+        assert stat.S_IMODE(backup.parent.stat().st_mode) == 0o700
     assert at_rest(backup)[0] == applied_before
     assert at_rest(database)[0] == applied_before | {newest}
     copy = open_database(backup, OpenMode.READ_ONLY)
@@ -836,6 +839,40 @@ class TriggerDroppedOnClose(sqlite3.Connection):
 
     def close(self) -> None:
         self.execute("DROP TRIGGER omnivia_guard_evidence_artifacts_update")
+        self.commit()
+        super().close()
+
+
+class UserVersionChangedOnClose(sqlite3.Connection):
+    """A copy whose `user_version` differs; tables, rows and schema text all match."""
+
+    def close(self) -> None:
+        self.execute("PRAGMA user_version = 1")
+        self.commit()
+        super().close()
+
+
+class SequenceChangedOnClose(sqlite3.Connection):
+    """A copy whose AUTOINCREMENT high-water marks differ; nothing else does."""
+
+    def close(self) -> None:
+        if self.execute("UPDATE sqlite_sequence SET seq = seq + 1000").rowcount == 0:
+            (table,) = self.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE '%AUTOINCREMENT%' LIMIT 1"
+            ).fetchone()
+            self.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?, 1000)", (table,))
+        self.commit()
+        super().close()
+
+
+class TriggerBodyChangedOnClose(sqlite3.Connection):
+    """A copy whose guard keeps its name and table but not its body."""
+
+    def close(self) -> None:
+        name = "omnivia_guard_evidence_artifacts_update"
+        (sql,) = self.execute("SELECT sql FROM sqlite_master WHERE name = ?", (name,)).fetchone()
+        self.execute(f"DROP TRIGGER {name}")
+        self.execute(sql.replace("UPDATE is never permitted", "UPDATE is permitted"))
         self.commit()
         super().close()
 
@@ -894,6 +931,21 @@ def fault(name: str, monkeypatch: pytest.MonkeyPatch, backups: Path) -> None:
         copies_as(RowLostOnClose)
     elif name == "trigger_dropped":
         copies_as(TriggerDroppedOnClose)
+    elif name == "trigger_body_changed":
+        copies_as(TriggerBodyChangedOnClose)
+    elif name == "user_version_changed":
+        copies_as(UserVersionChangedOnClose)
+    elif name == "sequence_changed":
+        copies_as(SequenceChangedOnClose)
+    elif name == "sync_fails":
+        sync = os.fsync
+
+        def fails(handle: int) -> None:
+            if stat.S_ISDIR(os.fstat(handle).st_mode):
+                raise OSError(5, "Input/output error")
+            sync(handle)
+
+        monkeypatch.setattr(backup_module.os, "fsync", fails)
     elif name == "sqlite_error":
         copies_as(FailsMidCopy)
     elif name == "integrity":
@@ -914,6 +966,7 @@ def fault(name: str, monkeypatch: pytest.MonkeyPatch, backups: Path) -> None:
         monkeypatch.setattr(backup_module, "new_attempt_id", lambda: ATTEMPT)
         (backups / ATTEMPT).mkdir(parents=True)
         (backups / ATTEMPT / PRE_MIGRATION_BACKUP).write_text("somebody else's file")
+        (backups / ATTEMPT / f".{PRE_MIGRATION_BACKUP}.partial").write_text("and another")
     else:  # pragma: no cover - the parametrisation names every fault
         raise AssertionError(name)
 
@@ -924,6 +977,10 @@ def fault(name: str, monkeypatch: pytest.MonkeyPatch, backups: Path) -> None:
         "altered",
         "row_lost",
         "trigger_dropped",
+        "trigger_body_changed",
+        "user_version_changed",
+        "sequence_changed",
+        "sync_fails",
         "sqlite_error",
         "integrity",
         "rename_fails",
@@ -972,8 +1029,11 @@ def test_a_backup_that_cannot_be_made_and_verified_migrates_nothing(
         assert at_rest(database) == before
     assert newest not in before[0]
     if kind == "attempt_exists":
-        assert sorted(p.name for p in backups.rglob("*")) == [ATTEMPT, PRE_MIGRATION_BACKUP]
+        assert sorted(p.name for p in backups.rglob("*")) == sorted(
+            [ATTEMPT, PRE_MIGRATION_BACKUP, f".{PRE_MIGRATION_BACKUP}.partial"]
+        )
         assert (backups / ATTEMPT / PRE_MIGRATION_BACKUP).read_text() == "somebody else's file"
+        assert (backups / ATTEMPT / f".{PRE_MIGRATION_BACKUP}.partial").read_text() == "and another"
     else:
         assert list(backups.iterdir()) == []
 

@@ -97,6 +97,24 @@ WELL_FORMED: list[tuple[str, dict[str, Any]]] = [
     ("file.tree", {"title": "Changes", "items": [{"path": "README.md", "name": "README.md", "depth": 0, "kind": "file"}]}),
     # Written by submit itself from the pinned `attachmentReferences`, never sent as a part.
     ("attachment", {"attachmentReference": {"referenceId": "file-a", "sourceRevision": "sha256:" + "a" * 64}}),
+    # Core's own charts, the provider plan's three views, and resolved context references.
+    (
+        "generative.ui",
+        {
+            "variant": "chart-line",
+            "title": "Fake",
+            "xLabel": "x",
+            "yLabel": "y",
+            "points": [{"label": "a", "value": 1}, {"label": "b", "value": 2}],
+        },
+    ),
+    ("agent.plan", {"title": "Plan", "steps": [{"label": "one"}], "activeIndex": 0}),
+    ("todo.list", {"title": "Todo", "items": [{"text": "one", "status": "pending"}]}),
+    ("job.progress", {"title": "Job", "stages": [{"name": "a", "weight": 1}], "stageIndex": 0, "stageProgress": 0}),
+    (
+        "context.reference",
+        {"references": [{"id": "ref-1", "referenceId": "rec-1", "sourceRevision": "v1", "label": "L"}]},
+    ),
 ]
 
 #: The registered families a client may write, each with the path that admits it:
@@ -124,13 +142,7 @@ def test_every_registered_family_is_client_written_or_refused() -> None:
     assert chat_submit._CLIENT_WRITTEN_PART_TYPES == CLIENT_WRITTEN
     assert not CLIENT_WRITTEN & refused
     assert set(REGISTERED_PART_TYPES) == CLIENT_WRITTEN | refused
-    assert {part_type for part_type, _ in WELL_FORMED} == set(refused) - {
-        "generative.ui",
-        "agent.plan",
-        "todo.list",
-        "job.progress",
-        "context.reference",
-    }
+    assert {part_type for part_type, _ in WELL_FORMED} == set(refused)
 
 
 @pytest.mark.parametrize(
@@ -158,20 +170,21 @@ def test_a_research_request_is_internal_and_at_most_one(seeded: Any, editable: t
 
 
 @pytest.mark.parametrize(("part_type", "payload"), WELL_FORMED)
-@pytest.mark.parametrize("visibility", ["standard", "internal", "user_only"])
+@pytest.mark.parametrize("visibility", ["standard", "internal", "user_only", None])
+@pytest.mark.parametrize("placement", ["after_text", "first", "alone"])
 def test_a_client_written_core_only_part_is_refused(
-    seeded: Any, part_type: str, payload: dict[str, Any], visibility: str
+    seeded: Any, part_type: str, payload: dict[str, Any], visibility: str | None, placement: str
 ) -> None:
     validate_registered_payload(part_type, payload)  # refused for who wrote it, not its shape
+    forged: dict[str, Any] = {"type": part_type, "payload": payload}
+    if visibility is not None:
+        forged["visibility"] = visibility
+    text = {"type": "text", "payload": {"text": "x"}}
+    parts = {"after_text": (text, forged), "first": (forged, text), "alone": (forged,)}[placement]
     before = _counts(seeded)
     response = _dispatcher(seeded).dispatch(
         _request(
-            _submit_command(
-                editable_parts=(
-                    {"type": "text", "payload": {"text": "x"}},
-                    {"type": part_type, "visibility": visibility, "payload": payload},
-                )
-            ),
+            _submit_command(editable_parts=parts),
             idempotency_key="idem-forged",
             request_id="req-forged",
         )
