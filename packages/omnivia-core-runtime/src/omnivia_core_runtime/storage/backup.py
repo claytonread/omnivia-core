@@ -18,7 +18,7 @@ import sqlite3
 import stat
 import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from omnivia_core_runtime.storage.connection import (
@@ -46,6 +46,10 @@ CATALOGUE_DIR = "catalogue"
 #: workspace, which is the failure the separation exists to prevent.
 INSTALLATION_DATABASE = "installation.sqlite"
 INSTALLATION_LOCK = "installation.lock"
+
+#: The name `back_up_before_migrating` publishes a verified backup under, inside its
+#: attempt's directory. Nothing else in that directory is a backup.
+PRE_MIGRATION_BACKUP = "pre-migration.sqlite"
 
 _IS_WINDOWS = os.name == "nt"
 
@@ -412,7 +416,13 @@ def verify_backup(source: Path, backup: Path, attempt_id: str) -> VerifiedBackup
         source_inventory = capture_inventory(source_connection)
     finally:
         source_connection.close()
+    return _verified_against(source_inventory, backup, attempt_id)
 
+
+def _verified_against(
+    source_inventory: DatabaseInventory, backup: Path, attempt_id: str
+) -> VerifiedBackup:
+    """Integrity-check a backup and compare its contents against a source inventory."""
     backup_connection = open_database(backup, OpenMode.READ_ONLY)
     try:
         problems = integrity_check(backup_connection)
@@ -451,6 +461,52 @@ def create_verified_backup(
     destination = directory / name
     backup_database(source, destination)
     return verify_backup(source, destination, attempt_id)
+
+
+def back_up_before_migrating(
+    connection: sqlite3.Connection,
+    installation: InstallationLayout,
+    *,
+    workspace_id: str,
+) -> VerifiedBackup:
+    """Back up the database `connection` holds, verified, before it is migrated in place.
+
+    Through that connection, because whoever migrates a workspace in place holds its
+    exclusive WAL connection: a second connection finds the database locked, so
+    `backup_database` would wait on it forever, and the exclusive WAL keeps no `-shm` a
+    read-only open could use. The copy is made self-contained -- a rollback-journal file
+    that opens read-only with nothing beside it, which is also what `restore_backup`
+    reads -- and checked against the held connection's own inventory under a working
+    name before it is given `PRE_MIGRATION_BACKUP`. So a file under that name is a
+    verified backup. Any failure removes the working copy and raises `BackupError`, and
+    the caller must then migrate nothing.
+    """
+    attempt_id = new_attempt_id()
+    installation.create(workspace_id)
+    directory = installation.backups_for(workspace_id, attempt_id)
+    _create_owner_private_component(directory)
+    working = directory / f".{PRE_MIGRATION_BACKUP}.partial"
+    try:
+        target = sqlite3.connect(str(working))
+        try:
+            connection.backup(target)
+            target.execute("PRAGMA journal_mode = DELETE")
+        finally:
+            target.close()
+        verified = _verified_against(capture_inventory(connection), working, attempt_id)
+    except (sqlite3.Error, OSError, StorageError) as failure:
+        working.unlink(missing_ok=True)
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+        raise BackupError(
+            "the workspace could not be backed up and verified before migrating; "
+            "nothing was migrated"
+        ) from failure
+    published = directory / PRE_MIGRATION_BACKUP
+    working.replace(published)
+    return replace(verified, path=published)
 
 
 def restore_backup(backup: Path, destination: Path) -> Path:
@@ -495,10 +551,12 @@ __all__ = [
     "CATALOGUE_DIR",
     "INSTALLATION_DATABASE",
     "INSTALLATION_LOCK",
+    "PRE_MIGRATION_BACKUP",
     "RUNTIME_DIR",
     "BackupError",
     "InstallationLayout",
     "VerifiedBackup",
+    "back_up_before_migrating",
     "backup_database",
     "create_verified_backup",
     "new_attempt_id",

@@ -71,7 +71,10 @@ from omnivia_core_runtime.service.versions import (
 )
 from omnivia_core_runtime.service.workflow_runtime import workflow_runtime_scheduler
 from omnivia_core_runtime.storage import engineering_invalidation
-from omnivia_core_runtime.storage.backup import InstallationLayout
+from omnivia_core_runtime.storage.backup import (
+    InstallationLayout,
+    back_up_before_migrating,
+)
 from omnivia_core_runtime.storage.connection import (
     OpenMode,
     StorageError,
@@ -336,6 +339,11 @@ class ServiceRunner:
         ]
         if pending:
             self.lifecycle.transition_to(ServiceState.MIGRATING)
+            # Never in place without a way back: a verified copy of the workspace as
+            # it is, taken through this connection, or no migration and no start.
+            back_up_before_migrating(
+                connection, self.installation, workspace_id=manifest.workspace_id
+            )
             apply_pending_migrations(
                 connection,
                 mode=OpenMode.SERVICE_OWNED,

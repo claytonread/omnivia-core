@@ -5,14 +5,25 @@ from __future__ import annotations
 import shutil
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from omnivia_core_runtime.service.runner import ServiceRunner, ServiceSettings
+from omnivia_core_runtime.service.versions import SERVER_VERSION
+from omnivia_core_runtime.service.workspace_init import (
+    WorkspaceInitStatus,
+    initialise_workspace,
+)
+from omnivia_core_runtime.storage import backup as backup_module
+from omnivia_core_runtime.storage import migrations as migrations_module
 from omnivia_core_runtime.storage.backup import (
+    PRE_MIGRATION_BACKUP,
     BackupError,
     InstallationLayout,
     backup_database,
     create_verified_backup,
     new_attempt_id,
+    restore_backup,
     verify_backup,
 )
 from omnivia_core_runtime.storage.connection import (
@@ -700,3 +711,182 @@ def test_sb04_pending_migrations_apply_on_a_governed_service_connection(
         assert outcomes == {"succeeded"}, outcomes
     finally:
         service.close()
+
+
+# --- an existing workspace is never migrated in place without a verified backup ---
+
+
+def one_migration_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, int]:
+    """A real workspace initialised by a build whose newest migration is the one before
+    this build's: the state a runtime upgrade starts from. Returns the workspace root,
+    the installation-state root and the version left pending."""
+    workspace, installation = tmp_path / "workspace", tmp_path / "installation-state"
+    every = migrations_module.load_migrations()
+    with monkeypatch.context() as older_build:
+        older_build.setattr(migrations_module, "load_migrations", lambda: every[:-1])
+        result = initialise_workspace(
+            workspace_root=workspace,
+            installation_root=installation,
+            core_version=SERVER_VERSION,
+        )
+    assert result.status is WorkspaceInitStatus.INITIALISED
+    return workspace, installation, every[-1].version
+
+
+def at_rest(database: Path) -> tuple[frozenset[int], str]:
+    """A closed database's applied migrations and content checksum, read without a lock,
+    a `-wal` or a `-shm`, and without writing anything beside it."""
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?immutable=1", uri=True)
+    try:
+        return (
+            frozenset(applied_migrations(connection)),
+            capture_inventory(connection).content_checksum,
+        )
+    finally:
+        connection.close()
+
+
+def published_backups(installation: Path) -> list[Path]:
+    return sorted((installation / "backups").rglob("*.sqlite*"))
+
+
+def start(workspace: Path, installation: Path) -> ServiceRunner:
+    return ServiceRunner(
+        ServiceSettings(
+            workspace_root=workspace,
+            installation_root=installation,
+            core_version=SERVER_VERSION,
+            endpoint=None,
+        )
+    )
+
+
+def test_a_service_start_backs_up_a_workspace_before_migrating_it_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime-upgrade path a launcher that skips `init` takes: the service opens a
+    workspace one migration behind, takes a verified backup through the connection it
+    holds, then migrates. The backup is the workspace as it was -- the older migration
+    set -- a self-contained file that opens read-only with nothing beside it.
+    """
+    workspace, installation, newest = one_migration_behind(tmp_path, monkeypatch)
+    database = WorkspaceLayout(root=workspace).database_path
+    applied_before, _ = at_rest(database)
+    assert newest not in applied_before
+
+    runner = start(workspace, installation)
+    try:
+        assert runner.start().ready
+    finally:
+        runner.stop()
+
+    (backup,) = published_backups(installation)
+    assert backup.name == PRE_MIGRATION_BACKUP
+    assert backup.parent.parent.name == runner.workspace_id
+    assert at_rest(backup)[0] == applied_before
+    assert at_rest(database)[0] == applied_before | {newest}
+    copy = open_database(backup, OpenMode.READ_ONLY)
+    try:
+        assert integrity_check(copy) == []
+        assert copy.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    finally:
+        copy.close()
+
+
+def test_init_backs_up_an_existing_workspace_before_migrating_it_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The path a launcher that runs `init` before every start takes, which migrates
+    before the service ever sees a pending migration. The backup is byte-for-byte the
+    workspace's content before that `init`."""
+    workspace, installation, newest = one_migration_behind(tmp_path, monkeypatch)
+    database = WorkspaceLayout(root=workspace).database_path
+    before = at_rest(database)
+
+    result = initialise_workspace(
+        workspace_root=workspace, installation_root=installation, core_version=SERVER_VERSION
+    )
+
+    assert result.status is WorkspaceInitStatus.INITIALISED, result
+    (backup,) = published_backups(installation)
+    assert backup.name == PRE_MIGRATION_BACKUP
+    assert at_rest(backup) == before
+    assert at_rest(database)[0] == before[0] | {newest}
+
+    # And it is a way back: restored, it is the workspace as it was.
+    restored = restore_backup(backup, tmp_path / "restored.sqlite")
+    assert at_rest(restored) == before
+
+
+class AlteredOnClose(sqlite3.Connection):
+    """A copy that changes after it is written and before it is verified."""
+
+    def close(self) -> None:
+        self.execute("CREATE TABLE altered_after_copy (x)")
+        self.commit()
+        super().close()
+
+
+@pytest.mark.parametrize("path", ["start", "init"])
+def test_a_backup_that_does_not_verify_migrates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """Refusal, not a warning: when the copy is not what the held connection sees, the
+    workspace keeps its older migration set, the start or `init` fails, and no file is
+    left that could be mistaken for a backup. The copy really differs; nothing in the
+    check itself is patched."""
+    workspace, installation, newest = one_migration_behind(tmp_path, monkeypatch)
+    database = WorkspaceLayout(root=workspace).database_path
+    before = at_rest(database)
+    monkeypatch.setattr(
+        backup_module,
+        "sqlite3",
+        SimpleNamespace(
+            connect=lambda path: sqlite3.connect(path, factory=AlteredOnClose),
+            Error=sqlite3.Error,
+        ),
+    )
+
+    if path == "start":
+        runner = start(workspace, installation)
+        report = runner.start()
+        assert not report.ready
+        assert "backed up" in report.reason
+    else:
+        result = initialise_workspace(
+            workspace_root=workspace,
+            installation_root=installation,
+            core_version=SERVER_VERSION,
+        )
+        assert result.status is WorkspaceInitStatus.REFUSED, result
+
+    # A start writes its lease before it gets this far; `init` writes nothing first.
+    assert at_rest(database)[0] == before[0]
+    if path == "init":
+        assert at_rest(database) == before
+    assert newest not in before[0]
+    assert published_backups(installation) == []
+
+
+def test_nothing_is_backed_up_when_nothing_is_pending(tmp_path: Path) -> None:
+    """A backup per migration, not per start: a current workspace started and
+    re-initialised takes none, so starts cannot fill the disk with copies."""
+    workspace, installation = tmp_path / "workspace", tmp_path / "installation-state"
+    for _ in range(2):
+        result = initialise_workspace(
+            workspace_root=workspace,
+            installation_root=installation,
+            core_version=SERVER_VERSION,
+        )
+        assert result.status in (
+            WorkspaceInitStatus.INITIALISED,
+            WorkspaceInitStatus.ALREADY_INITIALISED,
+        )
+    runner = start(workspace, installation)
+    try:
+        assert runner.start().ready
+    finally:
+        runner.stop()
+    assert published_backups(installation) == []

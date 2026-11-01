@@ -139,6 +139,7 @@ from omnivia_core_runtime.storage.backup import (
     INSTALLATION_LOCK,
     RUNTIME_DIR,
     InstallationLayout,
+    back_up_before_migrating,
 )
 from omnivia_core_runtime.storage.connection import (
     OpenMode,
@@ -147,8 +148,10 @@ from omnivia_core_runtime.storage.connection import (
     open_database,
 )
 from omnivia_core_runtime.storage.migrations import (
+    applied_migrations,
     apply_pending_migrations,
     bootstrap_generation_one,
+    load_migrations,
     read_workspace_state,
 )
 from omnivia_core_runtime.workspace.layout import WorkspaceLayout
@@ -1826,6 +1829,18 @@ def _bootstrap(
                     mode=OpenMode.EXCLUSIVE_MAINTENANCE,
                     expect_phase0_baseline=False,
                 )
+                # An existing workspace is never migrated in place without a verified
+                # copy of it as it was; a fresh one has nothing to lose. A launcher that
+                # runs `init` before every start migrates here, not in the runner.
+                recorded = applied_migrations(connection)
+                if not bootstrapped and any(
+                    migration.version not in recorded for migration in load_migrations()
+                ):
+                    back_up_before_migrating(
+                        connection,
+                        InstallationLayout(root=installation_root),
+                        workspace_id=manifest.workspace_id,
+                    )
                 applied = apply_pending_migrations(
                     connection,
                     mode=OpenMode.EXCLUSIVE_MAINTENANCE,
