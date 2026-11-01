@@ -37,7 +37,11 @@ from omnivia_core_runtime.service.chat_attachment_authority import (
 )
 from omnivia_core_runtime.service.chat_generation_executor import ChatGenerationExecutor
 from omnivia_core_runtime.storage import chat
-from omnivia_core_runtime.storage.chat_attachments import AttachmentEvidence
+from omnivia_core_runtime.storage.chat_attachments import (
+    AttachmentEvidence,
+    read_staged_attachment,
+    transition_staged_attachment,
+)
 from omnivia_core_runtime.workspace.blob_publication import blob_path
 from test_chat_attachments import (
     CONTENT,
@@ -639,6 +643,31 @@ def test_enqueue_stores_the_pinned_references_and_the_drain_must_restate_them_ex
     )
 
 
+def test_a_file_a_queued_row_holds_is_not_released_until_the_row_lets_go(svc: Any) -> None:
+    """Since R151.C4 a snapshot shows only its own path's rows, so a client must not be
+    able to release a file an off-path row still needs: the row could never be sent."""
+    revision = _staged(svc, "file-held")
+    _staged(svc, "file-free", OTHER)
+    assert isinstance(_enqueue(svc, [_ref("file-held", revision)]), SuccessResponseEnvelope)
+    before = _counts(svc)
+
+    held = _remove(svc, "file-held", command_id="cmd-c4-remove-held")
+    _refused(held, "conflict")
+    assert "cmd-c7a-enqueue.sub" in held.error.message
+    assert _counts(svc) == before
+
+    # A file no row holds is released as before.
+    assert isinstance(_remove(svc, "file-free", command_id="cmd-c4-remove-free"), SuccessResponseEnvelope)
+
+    cancelled = _run(
+        svc,
+        "CancelQueuedSubmission",
+        gb05._cancel_command(command_id="cmd-c4-cancel-holder", queued_submission_id="cmd-c7a-enqueue.sub"),
+    )
+    assert isinstance(cancelled, SuccessResponseEnvelope), cancelled
+    assert isinstance(_remove(svc, "file-held", command_id="cmd-c4-remove-after"), SuccessResponseEnvelope)
+
+
 def test_a_drain_with_references_for_a_row_that_has_none_is_the_content_conflict(svc: Any) -> None:
     revision = _staged(svc, "file-a")
     assert isinstance(_enqueue(svc, [], command_id="cmd-c7a-plain-enqueue"), SuccessResponseEnvelope)
@@ -650,10 +679,37 @@ def test_a_drain_with_references_for_a_row_that_has_none_is_the_content_conflict
     assert _counts(svc) == before
 
 
+def _withdraw_held(service: Any, reference_id: str) -> None:
+    """Withdraw a stage a queued row still holds. The command refuses (the row needs it),
+    so it is moved to `removed` underneath, as a stage removed before that guard
+    existed would be -- the case a drain or a claim must still fail closed on."""
+    _refused(_remove(service, reference_id, command_id=f"cmd-remove-{reference_id}"), "conflict")
+    row = read_staged_attachment(
+        service.connection,
+        workspace_id=WORKSPACE_ID,
+        conversation_id=CONVERSATION_ID,
+        actor_id=PRINCIPAL,
+        attachment_reference_id=reference_id,
+    )
+    assert row is not None
+    with _fenced(service):
+        assert transition_staged_attachment(
+            service.connection,
+            workspace_id=WORKSPACE_ID,
+            conversation_id=CONVERSATION_ID,
+            actor_id=PRINCIPAL,
+            attachment_reference_id=reference_id,
+            expected_version=row.version,
+            state="removed",
+            draft_id=row.draft_id,
+            updated_at_us=row.updated_at_us + 1,
+        )
+
+
 def test_a_drain_revalidates_what_the_enqueue_accepted(svc: Any) -> None:
     revision = _staged(svc, "file-a")
     assert isinstance(_enqueue(svc, [_ref("file-a", revision)]), SuccessResponseEnvelope)
-    assert isinstance(_remove(svc, "file-a", command_id="cmd-remove-a"), SuccessResponseEnvelope)
+    _withdraw_held(svc, "file-a")
     before = _counts(svc)
     _refused(_drain(svc, [_ref("file-a", revision)]), "conflict")
     assert _counts(svc) == before
@@ -842,7 +898,7 @@ _REVOCATIONS = ("removed", "tombstoned", "integrity-failed", "blob-missing", "bl
 def _revoke(service: Any, case: str) -> None:
     digest = _digest(OTHER)
     if case == "removed":
-        assert isinstance(_remove(service, "file-b", command_id="cmd-remove-b"), SuccessResponseEnvelope)
+        _withdraw_held(service, "file-b")
     elif case == "tombstoned":
         _tombstone(service, "file-b")
     elif case == "integrity-failed":

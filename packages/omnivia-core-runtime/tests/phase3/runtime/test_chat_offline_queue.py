@@ -1673,6 +1673,50 @@ def test_a_snapshot_shows_only_its_selected_paths_queue_and_a_switch_loses_nothi
         )
 
 
+def test_a_reorder_on_one_path_moves_past_another_paths_row_without_losing_it(
+    seeded: m1.Owned,
+) -> None:
+    """A client sees only its path's rows (gapped positions) and targets a visible
+    neighbour's position. The move crosses the other path's row: that row is
+    renumbered, never lost, and the visible order is the one the client asked for."""
+    _give_principal_a_view_state(seeded)
+    _open_alt_path(seeded)
+    _enqueue(seeded, command_id="cmd-gb05-main-1", text="main one")
+    alt = _dispatcher(seeded).dispatch(
+        _request(
+            _enqueue_command(command_id="cmd-gb05-alt-1", branch_id=ALT_BRANCH_ID, text="alt one"),
+            command_name="EnqueueMessage",
+            idempotency_key="idem-cmd-gb05-alt-1",
+            request_id="req-cmd-gb05-alt-1",
+        )
+    )
+    assert isinstance(alt, SuccessResponseEnvelope), alt
+    _enqueue(seeded, command_id="cmd-gb05-main-2", text="main two")
+    visible = _snapshot(seeded, request_id="req-gb05-reorder-before")["queuedSubmissions"]
+    assert [row["position"] for row in visible] == [1, 3]
+
+    moved = _dispatcher(seeded).dispatch(
+        _request(
+            _reorder_command(
+                command_id="cmd-gb05-reorder-across",
+                queued_submission_id="cmd-gb05-main-2.sub",
+                target_position=visible[0]["position"],
+                expected_version=visible[1]["orderVersion"],
+            ),
+            command_name="ReorderQueuedSubmission",
+            idempotency_key="idem-gb05-reorder-across",
+            request_id="req-gb05-reorder-across",
+        )
+    )
+    assert isinstance(moved, SuccessResponseEnvelope), moved
+    assert _queue_ids(_snapshot(seeded, request_id="req-gb05-reorder-after")) == [
+        "cmd-gb05-main-2.sub",
+        "cmd-gb05-main-1.sub",
+    ]
+    _select_path(seeded, ALT_BRANCH_ID, expected_version=1)
+    assert _queue_ids(_snapshot(seeded, request_id="req-gb05-reorder-alt")) == ["cmd-gb05-alt-1.sub"]
+
+
 def test_the_queue_bound_applies_to_the_selected_path_only(seeded: m1.Owned) -> None:
     _give_principal_a_view_state(seeded)
     _open_alt_path(seeded)

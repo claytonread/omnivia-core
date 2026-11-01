@@ -4342,6 +4342,41 @@ _ATTACHMENT_LIMIT: Final = (
     "the actor already holds the most staged attachments a conversation allows"
 )
 _ATTACHMENT_NOT_STAGED: Final = "the attachment reference is not an active staged attachment of this conversation and actor"
+_ATTACHMENT_HELD_BY_QUEUE: Final = (
+    "the staged attachment is still held by queued submission(s); update or cancel "
+    "them first:"
+)
+#: How many holders a refusal names; the rest are counted, never listed.
+_HOLDERS_NAMED: Final = 8
+
+
+def _queued_rows_holding(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    actor_id: str,
+    reference_id: str,
+) -> tuple[str, ...]:
+    """The actor's `queued` rows, on any branch, whose pinned references include this file.
+
+    A waiting row needs the stage for its drain, and a drained one for its claim, so
+    neither may lose it to a release -- least of all one decided from a snapshot that,
+    since R151.C4, shows only one path's rows.
+    """
+    return tuple(
+        str(row[0])
+        for row in connection.execute(
+            "SELECT q.queued_submission_id FROM omnivia_chat_queued_submissions q "
+            "WHERE q.workspace_id = ? AND q.conversation_id = ? AND q.actor_id = ? "
+            "AND q.state = 'queued' AND EXISTS ("
+            "SELECT 1 FROM json_each(q.references_json) r "
+            "WHERE json_extract(r.value, '$.kind') = 'attachment' "
+            "AND json_extract(r.value, '$.referenceId') = ?"
+            ") ORDER BY q.queued_submission_id",
+            (workspace_id, conversation_id, actor_id, reference_id),
+        )
+    )
 _ATTACHMENT_DRAFT: Final = (
     "the draft this command names is not the draft this attachment is staged for"
 )
@@ -4506,7 +4541,9 @@ def _remove_staged_attachment(request: _AttachmentCommand) -> ChatCommand:
     and, in the same transaction, drops the reference from every draft this actor holds
     in the conversation, advancing each such draft's version, so a draft recovered after
     restart never lists a file the actor removed. A `draftId`, when stated, must be the
-    draft the attachment was staged for.
+    draft the attachment was staged for. A file any of the actor's `queued` rows holds,
+    on any branch, is refused with those rows named, so the caller updates or cancels
+    them first.
     """
 
     def command(
@@ -4530,6 +4567,20 @@ def _remove_staged_attachment(request: _AttachmentCommand) -> ChatCommand:
             raise ChatAggregateConflict(_ATTACHMENT_NOT_STAGED)
         if request.draft_id is not None and request.draft_id != row.draft_id:
             raise ChatAggregateConflict(_ATTACHMENT_DRAFT)
+        holders = _queued_rows_holding(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            conversation_id=request.conversation_id,
+            actor_id=request.actor_id,
+            reference_id=request.attachment_reference_id,
+        )
+        if holders:
+            named = ", ".join(holders[:_HOLDERS_NAMED])
+            more = len(holders) - _HOLDERS_NAMED
+            raise ChatAggregateConflict(
+                f"{_ATTACHMENT_HELD_BY_QUEUE} {named}"
+                + (f" and {more} more" if more > 0 else "")
+            )
         if not transition_staged_attachment(
             writer.connection,
             workspace_id=writer.workspace_id,

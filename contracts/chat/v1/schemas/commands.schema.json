@@ -521,6 +521,7 @@
     },
     "RemoveStagedAttachmentRequest": {
       "title": "RemoveStagedAttachmentRequest",
+      "description": "Release one active staged attachment of this conversation and actor. Refused, writing nothing, while any of the actor's `queued` submissions -- on any branch, waiting or already dispatched -- holds the file; the refusal names those rows, and the caller updates or cancels them first.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "attachmentReferenceId", "commandId", "conversationId", "protocolVersion", "workspaceId"],
