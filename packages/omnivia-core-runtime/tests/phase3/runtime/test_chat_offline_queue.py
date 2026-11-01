@@ -777,9 +777,38 @@ def _another_rows_job(holder: m1.Owned) -> int:
     return SEEDED_SEQUENCE + 1
 
 
+OTHER_CONVERSATION_ID = "conv-gb05-other"
+
+
 def _a_same_keyed_job_elsewhere(holder: m1.Owned) -> int:
     """A job in another conversation carrying the pending row's key: not its job."""
-    other = "conv-gb05-other"
+    _another_conversation(holder)
+    with chat.chat_writer(
+        holder.connection, holder.identity, workspace_id=WORKSPACE_ID, fencing_generation=holder.generation
+    ) as writer:
+        writer.append_generation_job(
+            generation_job_id="job-gb05-other",
+            conversation_id=OTHER_CONVERSATION_ID,
+            branch_id="branch-gb05-other",
+            trigger_message_id="msg-gb05-other-root",
+            graph_revision_observed=GRAPH_REVISION,
+            idempotency_key="cmd-gb05-pending",
+            schema_version=1,
+            created_at_us=BASE_US + 23,
+            updated_at_us=BASE_US + 23,
+        )
+        writer.insert_generation_job_status_projection(
+            generation_job_id="job-gb05-other",
+            conversation_id=OTHER_CONVERSATION_ID,
+            state="queued",
+            updated_at_us=BASE_US + 23,
+        )
+    return SEEDED_SEQUENCE
+
+
+def _another_conversation(holder: m1.Owned) -> None:
+    """A second active conversation (sequence 1) with its own branch."""
+    other = OTHER_CONVERSATION_ID
     with chat.chat_writer(
         holder.connection, holder.identity, workspace_id=WORKSPACE_ID, fencing_generation=holder.generation
     ) as writer:
@@ -817,24 +846,60 @@ def _a_same_keyed_job_elsewhere(holder: m1.Owned) -> int:
             created_conversation_sequence=1,
             schema_version=1,
         )
-        writer.append_generation_job(
-            generation_job_id="job-gb05-other",
-            conversation_id=other,
-            branch_id="branch-gb05-other",
-            trigger_message_id="msg-gb05-other-root",
-            graph_revision_observed=GRAPH_REVISION,
-            idempotency_key="cmd-gb05-pending",
-            schema_version=1,
-            created_at_us=BASE_US + 23,
-            updated_at_us=BASE_US + 23,
+
+
+@pytest.mark.parametrize("mismatch", ["actor", "conversation"])
+@pytest.mark.parametrize("dispatched", [False, True], ids=["waiting", "dispatched"])
+def test_a_cancel_naming_another_actor_or_conversation_touches_nothing_and_names_no_job(
+    seeded: m1.Owned, dispatched: bool, mismatch: str
+) -> None:
+    if dispatched:
+        _opened_by_a_drain(seeded)
+    else:
+        _enqueue(seeded, command_id="cmd-gb05-open", text="open job")
+    _another_conversation(seeded)
+    before = chat.read_queued_submission(
+        seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-open.sub"
+    )
+    before_counts = _counts(seeded)
+    command = _cancel_command(
+        command_id="cmd-gb05-cancel-foreign",
+        queued_submission_id="cmd-gb05-open.sub",
+        actor_id=ACTOR_ID if mismatch == "actor" else PRINCIPAL,
+    )
+    expected: dict[str, Any] = {
+        "conversation_id": CONVERSATION_ID,
+        "graph_revision": GRAPH_REVISION,
+        "latest_conversation_sequence": SEEDED_SEQUENCE + (1 if dispatched else 0),
+    }
+    if mismatch == "conversation":
+        # A real, current conversation the row does not belong to.
+        command["conversationId"] = OTHER_CONVERSATION_ID
+        expected = {
+            "conversation_id": OTHER_CONVERSATION_ID,
+            "graph_revision": GRAPH_REVISION,
+            "latest_conversation_sequence": 1,
+        }
+
+    response = _dispatcher(seeded).dispatch(
+        _request(
+            command,
+            command_name="CancelQueuedSubmission",
+            idempotency_key="idem-gb05-cancel-foreign",
+            request_id="req-gb05-cancel-foreign",
+            expected_conversation=expected,
         )
-        writer.insert_generation_job_status_projection(
-            generation_job_id="job-gb05-other",
-            conversation_id=other,
-            state="queued",
-            updated_at_us=BASE_US + 23,
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "conflict"
+    assert "generation" not in response.error.message
+    assert _counts(seeded) == before_counts
+    assert (
+        chat.read_queued_submission(
+            seeded.connection, workspace_id=WORKSPACE_ID, queued_submission_id="cmd-gb05-open.sub"
         )
-    return SEEDED_SEQUENCE
+        == before
+    )
 
 
 def _a_same_keyed_job_on_a_fork(holder: m1.Owned) -> int:
