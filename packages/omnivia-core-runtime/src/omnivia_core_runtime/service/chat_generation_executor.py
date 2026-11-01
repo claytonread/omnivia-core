@@ -1137,6 +1137,34 @@ _LINK_DEFINITION: Final = re.compile(r"^ {0,3}\[[^\]\n]+\]:.*$", re.MULTILINE)
 _URL_OR_TAG: Final = re.compile(r"<[^<>\n]*>|\b(?:https?|ftp)://\S+|\bwww\.\S+")
 #: C0/C1 controls and U+FEFF, which Python's strip keeps and JavaScript's trim removes.
 _REPORT_CONTROL: Final = re.compile("[\\u0000-\\u001f\\u007f-\\u009f\\ufeff]")
+#: The only starters whose canonical decomposition is all non-starters (Tibetan vowel
+#: signs), so a run of combining marks continues through them once decomposed.
+_MARK_STARTERS: Final = str.maketrans({c: unicodedata.normalize("NFD", c) for c in "\u0f73\u0f75\u0f81"})
+
+
+def _nfc(text: str) -> str:
+    """`unicodedata.normalize("NFC", text)`, in linear time.
+
+    CPython puts each run of combining marks in canonical order by insertion sort, which
+    is quadratic in a run whose marks are out of order. Each run is first sorted stably by
+    combining class here, which swaps only adjacent marks of different classes: the text
+    stays canonically equivalent, so its NFC is the same, and a run already in order costs
+    CPython one pass.
+    """
+    if text.isascii():
+        return text
+    ordered: list[str] = []
+    run: list[str] = []
+    for character in text.translate(_MARK_STARTERS):
+        if unicodedata.combining(character):
+            run.append(character)
+            continue
+        if run:
+            ordered.extend(sorted(run, key=unicodedata.combining))
+            run = []
+        ordered.append(character)
+    ordered.extend(sorted(run, key=unicodedata.combining))
+    return unicodedata.normalize("NFC", "".join(ordered))
 
 
 def _report_plain(text: str, maximum: int) -> str:
@@ -1145,14 +1173,14 @@ def _report_plain(text: str, maximum: int) -> str:
     text = _MARKDOWN_LINK.sub(lambda match: match[0] if match[1] is None else match[1], text)
     text = _URL_OR_TAG.sub(" ", text)
     text = re.sub(r"^\s{0,3}(?:[#>]+|[-*+]|\d+[.)])\s+", "", text, flags=re.MULTILINE)
-    text = unicodedata.normalize("NFC", " ".join(_REPORT_CONTROL.sub(" ", text.replace("*", "").replace("`", "")).split()))
+    text = _nfc(" ".join(_REPORT_CONTROL.sub(" ", text.replace("*", "").replace("`", "")).split()))
     if len(text.encode("utf-8")) <= maximum:
         return text
     # Clipped at a word, with an ellipsis, inside the byte bound: one encode, one cut.
     room = maximum - len("…".encode())
     clipped = text.encode("utf-8")[:room].decode("utf-8", errors="ignore")
     cut = clipped.rsplit(" ", 1)[0] if " " in clipped else clipped
-    return unicodedata.normalize("NFC", cut.rstrip(" ,;:") + "…")
+    return _nfc(cut.rstrip(" ,;:") + "…")
 
 
 def _prose_lines(text: str) -> list[str]:
