@@ -62,7 +62,8 @@ _COLUMNS = (
 )
 
 #: R151.D7 (0082): an `active` stage that is unbound and that no draft or waiting queue
-#: row holds expires after this long without a change. A backstop only: Platform
+#: row holds expires after this long without a change to it or to any queue row that
+#: named it. A backstop only: Platform
 #: reconciling against `AttachmentListQuery` at open and after a refusal is the primary
 #: path, and expiry covers crashes and lost answers. Core also sweeps lazily inside
 #: StageAttachment admission, so an abandoned stage cannot hold the 64-file cap for
@@ -213,11 +214,17 @@ def bind_staged_attachments(
 
 #: A draft of the stage's actor in its conversation, or one of the actor's `queued`
 #: rows there (waiting or dispatched), whose stored references name the stage.
+#: One reference entry, read only when it is a JSON object: 0029 holds a references
+#: array to canonical JSON and nothing more, so a scalar entry from older or foreign data
+#: must not make `json_extract` raise inside a sweep, a Remove or a list (R151.D7 refute).
+_ENTRY = "CASE WHEN r.type = 'object' THEN r.value END"
+_ATTACHMENT_ENTRY = f"json_extract({_ENTRY}, '$.kind') = 'attachment' "
+
 _HELD_BY_DRAFT = (
     "SELECT 1 FROM omnivia_chat_drafts d, json_each(d.references_json) r "
     "WHERE d.workspace_id = s.workspace_id AND d.conversation_id = s.conversation_id "
-    "AND d.actor_id = s.actor_id AND json_extract(r.value, '$.kind') = 'attachment' "
-    "AND json_extract(r.value, '$.referenceId') = s.attachment_reference_id"
+    f"AND d.actor_id = s.actor_id AND {_ATTACHMENT_ENTRY}"
+    f"AND json_extract({_ENTRY}, '$.referenceId') = s.attachment_reference_id"
 )
 #: A waiting queue row: `queued` and not yet dispatched. A row stays `queued` from the
 #: commit that opens its job until the claim, but that commit also bound its files, so
@@ -231,9 +238,18 @@ _HELD_BY_QUEUE = (
     "SELECT 1 FROM omnivia_chat_queued_submissions q, json_each(q.references_json) r "
     "WHERE q.workspace_id = s.workspace_id AND q.conversation_id = s.conversation_id "
     "AND q.actor_id = s.actor_id AND q.state = 'queued' "
-    "AND json_extract(r.value, '$.kind') = 'attachment' "
-    "AND json_extract(r.value, '$.referenceId') = s.attachment_reference_id "
+    f"AND {_ATTACHMENT_ENTRY}"
+    f"AND json_extract({_ENTRY}, '$.referenceId') = s.attachment_reference_id "
     f"AND {_NOT_DISPATCHED}"
+)
+#: A queue row that named the file and changed within the expiry window -- cancelled,
+#: say, so the file went back to the caller's tray -- still counts as a hold: the window
+#: runs from when the last hold ended, not from the stage row's own last change.
+_RECENTLY_QUEUED = (
+    "SELECT 1 FROM omnivia_chat_queued_submissions q, json_each(q.references_json) r "
+    "WHERE q.workspace_id = s.workspace_id AND q.conversation_id = s.conversation_id "
+    f"AND q.actor_id = s.actor_id AND q.updated_at_us > ? AND {_ATTACHMENT_ENTRY}"
+    f"AND json_extract({_ENTRY}, '$.referenceId') = s.attachment_reference_id"
 )
 
 
@@ -253,16 +269,16 @@ def stage_holders(
     drafts = connection.execute(
         "SELECT DISTINCT d.draft_id FROM omnivia_chat_drafts d, json_each(d.references_json) r "
         "WHERE d.workspace_id = ? AND d.conversation_id = ? AND d.actor_id = ? "
-        "AND json_extract(r.value, '$.kind') = 'attachment' "
-        "AND json_extract(r.value, '$.referenceId') = ? ORDER BY d.draft_id LIMIT ?",
+        f"AND {_ATTACHMENT_ENTRY}"
+        f"AND json_extract({_ENTRY}, '$.referenceId') = ? ORDER BY d.draft_id LIMIT ?",
         (workspace_id, conversation_id, actor_id, reference_id, _HOLDERS_LISTED),
     ).fetchall()
     queued = connection.execute(
         "SELECT DISTINCT q.queued_submission_id FROM omnivia_chat_queued_submissions q, "
         "json_each(q.references_json) r "
         "WHERE q.workspace_id = ? AND q.conversation_id = ? AND q.actor_id = ? "
-        "AND q.state = 'queued' AND json_extract(r.value, '$.kind') = 'attachment' "
-        f"AND json_extract(r.value, '$.referenceId') = ? AND {_NOT_DISPATCHED} "
+        f"AND q.state = 'queued' AND {_ATTACHMENT_ENTRY}"
+        f"AND json_extract({_ENTRY}, '$.referenceId') = ? AND {_NOT_DISPATCHED} "
         "ORDER BY q.queued_submission_id LIMIT ?",
         (workspace_id, conversation_id, actor_id, reference_id, _HOLDERS_LISTED),
     ).fetchall()
@@ -278,7 +294,8 @@ def expire_abandoned_stages(
     actor_id: str | None = None,
 ) -> int:
     """Release every abandoned stage: active, unbound, held by no draft or waiting row,
-    and unchanged for `STAGING_EXPIRY_SECONDS` (R151.D7). Scoped to one conversation
+    and -- with every queue row that named it -- unchanged for `STAGING_EXPIRY_SECONDS`
+    (R151.D7). Scoped to one conversation
     and actor when both are given (StageAttachment's lazy sweep), else workspace-wide
     (startup). A bound stage -- one a message pinned, including any a running job's
     trigger pins -- is never eligible, and nothing reads view state, so a branch or
@@ -286,17 +303,20 @@ def expire_abandoned_stages(
     stay. The caller holds the fenced transaction.
     """
     scope = ""
-    parameters: list[Any] = [now_us, now_us, now_us, workspace_id, now_us - STAGING_EXPIRY_US]
+    cutoff = now_us - STAGING_EXPIRY_US
+    parameters: list[Any] = [now_us, now_us, now_us, workspace_id, cutoff]
     if conversation_id is not None and actor_id is not None:
         scope = "AND s.conversation_id = ? AND s.actor_id = ? "
         parameters += [conversation_id, actor_id]
+    parameters.append(cutoff)
     cursor = connection.execute(
         "UPDATE omnivia_chat_staged_attachments AS s SET state = 'removed', "
         "version = version + 1, updated_at_us = MAX(?, updated_at_us), "
         "removed_at_us = MAX(?, updated_at_us), expired_at_us = MAX(?, updated_at_us) "
         "WHERE s.workspace_id = ? AND s.state = 'active' AND s.bound_at_us IS NULL "
         "AND s.updated_at_us <= ? " + scope
-        + f"AND NOT EXISTS ({_HELD_BY_DRAFT}) AND NOT EXISTS ({_HELD_BY_QUEUE})",
+        + f"AND NOT EXISTS ({_HELD_BY_DRAFT}) AND NOT EXISTS ({_HELD_BY_QUEUE}) "
+        + f"AND NOT EXISTS ({_RECENTLY_QUEUED})",
         parameters,
     )
     return cursor.rowcount

@@ -320,7 +320,7 @@
     },
     "StagingExpirySeconds": {
       "title": "StagingExpirySeconds",
-      "description": "R151.D7's one declared expiry for an abandoned staged attachment: `active`, unbound, held by no draft or waiting queue row, and unchanged this long, it becomes `expired` (accounting only; no evidence byte is deleted). Initial value 7 days. A backstop only: Platform reconciling against `AttachmentListQuery` at open and after a refusal is the primary path, and expiry covers crashes and lost answers; Core also applies it inside StageAttachment admission, so an abandoned stage cannot hold the 64-file cap for long after reconciliation. A different number is a qualification item, decided with workload evidence, not a product question.",
+      "description": "R151.D7's one declared expiry for an abandoned staged attachment: `active`, unbound, held by no draft or waiting queue row, and -- with every queue row that named it -- unchanged this long, it becomes `expired` (accounting only; no evidence byte is deleted). Initial value 7 days. A backstop only: Platform reconciling against `AttachmentListQuery` at open and after a refusal is the primary path, and expiry covers crashes and lost answers; Core also applies it inside StageAttachment admission, so an abandoned stage cannot hold the 64-file cap for long after reconciliation. A different number is a qualification item, decided with workload evidence, not a product question.",
       "const": 604800
     },
     "GenerationControlRevision": {

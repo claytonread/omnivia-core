@@ -454,3 +454,79 @@ def test_without_the_blob_store_the_attachment_list_refuses_rather_than_guess(sv
     with pytest.raises(OperationError) as refused:
         resolve_chat_query(svc.connection, ChatQueryInput(query_name=_LIST, query=query), context)
     assert refused.value.code == "dependency_unavailable"
+
+
+# --- D7 refute repairs and gaps -------------------------------------------------------
+
+
+def test_a_drain_binds_the_files_its_message_pins(svc: Any) -> None:
+    revision = sub._staged(svc, "file-drained", b"drained")
+    assert isinstance(sub._enqueue(svc, [_ref("file-drained", revision)]), SuccessResponseEnvelope)
+    assert _row(svc, "file-drained").lifecycle == "active"
+    drained = sub._drain(svc, [_ref("file-drained", revision)])
+    assert isinstance(drained, SuccessResponseEnvelope), drained
+    assert _row(svc, "file-drained").lifecycle == "bound"
+
+
+def test_expiry_counts_from_when_a_queue_hold_ended_not_from_the_stage(svc: Any) -> None:
+    """A cancelled row's files go back to the caller's tray: the window starts there."""
+    revision = _seed_file(svc, "file-requeued", b"requeued")
+    with fenced_transaction(svc.connection, svc.identity, workspace_id=WORKSPACE_ID, fencing_generation=svc.generation):
+        att._raw_stage(svc, "file-requeued", revision=revision, digest=att._digest(b"requeued"))
+    staged = _row(svc, "file-requeued").updated_at_us
+    assert isinstance(sub._enqueue(svc, [_ref("file-requeued", revision)]), SuccessResponseEnvelope)
+    cancelled = gb05._cancel(svc, "cmd-c7a-enqueue.sub", "cmd-cancel-requeued", sequence=sub._head(svc)[2])
+    assert isinstance(cancelled, SuccessResponseEnvelope), cancelled
+    (ended,) = svc.connection.execute(
+        "SELECT updated_at_us FROM omnivia_chat_queued_submissions WHERE queued_submission_id = 'cmd-c7a-enqueue.sub'"
+    ).fetchone()
+    assert ended > staged
+
+    assert _expire(svc, staged + chat_attachments.STAGING_EXPIRY_US) == 0
+    assert _expire(svc, ended + chat_attachments.STAGING_EXPIRY_US - 1) == 0
+    assert _expire(svc, ended + chat_attachments.STAGING_EXPIRY_US) == 1
+    assert _row(svc, "file-requeued").lifecycle == "expired"
+
+
+def test_the_lazy_sweep_touches_only_the_staging_actors_stages(
+    svc: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    revision = _seed_file(svc, "file-theirs", b"theirs")
+    _seed_file(svc, "file-mine", b"mine")
+    with fenced_transaction(svc.connection, svc.identity, workspace_id=WORKSPACE_ID, fencing_generation=svc.generation):
+        att._raw_stage(
+            svc, "file-theirs", revision=revision, digest=att._digest(b"theirs"), actor_id="actor-other"
+        )
+    monkeypatch.setattr(chat_attachments, "STAGING_EXPIRY_US", 0)
+    assert isinstance(sub._stage(svc, "file-mine", command_id="cmd-stage-mine"), SuccessResponseEnvelope)
+    (state,) = svc.connection.execute(
+        "SELECT state FROM omnivia_chat_staged_attachments WHERE actor_id = 'actor-other'"
+    ).fetchone()
+    assert state == "active"
+
+
+def test_a_reference_entry_that_is_not_an_object_never_breaks_a_sweep_list_or_remove(svc: Any) -> None:
+    """0029 holds a references array to canonical JSON only; older or foreign data may
+    hold a scalar entry, which must be skipped, never raised on."""
+    revision = _seed_file(svc, "file-loose", b"loose")
+    _seed_file(svc, "file-next", b"next")
+    assert isinstance(sub._stage(svc, "file-loose", command_id="cmd-stage-loose"), SuccessResponseEnvelope)
+    with chat.chat_writer(
+        svc.connection, svc.identity, workspace_id=WORKSPACE_ID, fencing_generation=svc.generation
+    ) as writer:
+        writer.insert_draft(
+            draft_id="draft-scalar-entries",
+            conversation_id=CONVERSATION_ID,
+            actor_id=PRINCIPAL,
+            mode="normal",
+            text_content="odd",
+            references=("fs", 5, ["x"]),
+            schema_version=1,
+            updated_at_us=BASE_US + 70,
+        )
+    (listed,) = _listed(svc)["attachments"]
+    assert (listed["attachmentReference"], listed["draftIds"]) == ({"referenceId": "file-loose", "sourceRevision": revision}, [])
+    assert isinstance(sub._remove(svc, "file-loose", command_id="cmd-remove-loose"), SuccessResponseEnvelope)
+    assert isinstance(sub._stage(svc, "file-next", command_id="cmd-stage-next"), SuccessResponseEnvelope)
+    # The sweep reads the draft's entries for a stage old enough to expire.
+    assert _expire(svc, _row(svc, "file-next").updated_at_us + chat_attachments.STAGING_EXPIRY_US) == 1

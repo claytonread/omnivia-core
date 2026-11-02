@@ -4831,11 +4831,10 @@ def _remove_staged_attachment(request: _AttachmentCommand) -> ChatCommand:
         )
         holders = (*(f"draft {draft}" for draft in drafts), *(f"queued {row_id}" for row_id in queued))
         if holders:
+            # Named, at most eight; the rest are "others" (each list is read capped).
             named = ", ".join(holders[:_HOLDERS_NAMED])
-            more = len(holders) - _HOLDERS_NAMED
-            raise ChatAggregateConflict(
-                f"{_ATTACHMENT_HELD} {named}" + (f" and {more} more" if more > 0 else "")
-            )
+            others = " and others" if len(holders) > _HOLDERS_NAMED else ""
+            raise ChatAggregateConflict(f"{_ATTACHMENT_HELD} {named}{others}")
         if not transition_staged_attachment(
             writer.connection,
             workspace_id=writer.workspace_id,
