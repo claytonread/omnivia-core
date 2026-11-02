@@ -1,0 +1,39 @@
+{
+  "toolCallId": "toolcall-0001",
+  "turnId": "turn-0001",
+  "stepId": "step-0001",
+  "generationJobId": "job-0002",
+  "toolName": "notes.append",
+  "toolVersion": "1",
+  "registryRef": "registry-notes-v1",
+  "state": "succeeded",
+  "policyState": "pending",
+  "schemaVersion": 1,
+  "createdAt": "2026-08-20T10:00:10Z",
+  "lifecycle": [
+    {
+      "sequence": 1,
+      "state": "prepared",
+      "occurredAt": "2026-08-20T10:00:10Z"
+    },
+    {
+      "sequence": 2,
+      "state": "policy_checking",
+      "occurredAt": "2026-08-20T10:00:11Z"
+    },
+    {
+      "sequence": 3,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 4,
+      "state": "succeeded",
+      "occurredAt": "2026-08-20T10:00:13Z",
+      "reasonCode": "tool_completed",
+      "waitId": "wait-0001",
+      "agentRunId": "run-0001"
+    }
+  ],
+  "finishedAt": "2026-08-20T10:00:13Z"
+}

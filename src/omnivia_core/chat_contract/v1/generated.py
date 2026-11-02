@@ -12,7 +12,7 @@
 #   baseline fixture manifest SHA-256 7936bf32da76a66c7d479217588f56c4af20b0ed01001330dd6bc2a6d1329a54;
 #   effective Architecture release tag architecture-v1.4.0;
 #   effective payload commit eb14159d73c8d9339cfeb347f8de61bd67497974;
-#   current fixture manifest SHA-256 8197fc3da5f1beed1f51b76e27b827fbb275979a00193815adf8af4a991f09a4.
+#   current fixture manifest SHA-256 1de6b6ccfcf5d8fd52595de8880da1fe1dd2dc16aab46ae71d6d8972fad871d0.
 # Generator:
 #   scripts/generate-chat-contract.py
 #
@@ -96,7 +96,7 @@ FIXTURE_MANIFEST_SHA256: Final[str] = '7936bf32da76a66c7d479217588f56c4af20b0ed0
 #: SHA-256 of the CURRENT ``fixtures/FIXTURE-MANIFEST.json`` bytes, computed by the
 #: generator from the checked-in file. It identifies this review candidate's
 #: manifest and claims nothing about approval.
-CURRENT_FIXTURE_MANIFEST_SHA256: Final[str] = '8197fc3da5f1beed1f51b76e27b827fbb275979a00193815adf8af4a991f09a4'
+CURRENT_FIXTURE_MANIFEST_SHA256: Final[str] = '1de6b6ccfcf5d8fd52595de8880da1fe1dd2dc16aab46ae71d6d8972fad871d0'
 #: The Masterdocs Git tag the approved BASELINE was read through.
 EFFECTIVE_ARCHITECTURE_TAG: Final[str] = 'architecture-v1.4.0'
 #: The exact Masterdocs payload commit ``EFFECTIVE_ARCHITECTURE_TAG`` resolves to (baseline).
@@ -122,7 +122,7 @@ PLATFORM_CARRIER_CONTRACT_VERSION: Final[str] = '1.0'
 #: Exact packaged schema file count.
 RESOURCE_SCHEMA_COUNT: Final[int] = 13
 #: Exact packaged fixture-tree file count (FIXTURE-MANIFEST.json plus 279 governed fixtures).
-RESOURCE_FIXTURE_TREE_COUNT: Final[int] = 280
+RESOURCE_FIXTURE_TREE_COUNT: Final[int] = 284
 #: A Direction's durable content row cap: the canonical JSON object
 #: ``{"editableParts": [...]}`` (``to_canonical_json``) is at most this many UTF-8
 #: bytes. Not expressible in JSON Schema, so the codec enforces it.
@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '45541ba14f4f1d995ead1e07be4e4defbe10232be3e5fae995f0cc9182b5fd7a'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '6c8d62b5c61d39e9eaa77f21b16e1a8d2210a671ed744de9ccf5835b5f01c5c5'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (

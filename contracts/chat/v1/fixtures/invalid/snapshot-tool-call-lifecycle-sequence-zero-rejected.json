@@ -1,0 +1,21 @@
+{
+  "toolCallId": "toolcall-0001",
+  "turnId": "turn-0001",
+  "stepId": "step-0001",
+  "generationJobId": "job-0002",
+  "toolName": "notes.append",
+  "toolVersion": "1",
+  "registryRef": "registry-notes-v1",
+  "state": "succeeded",
+  "policyState": "pending",
+  "schemaVersion": 1,
+  "createdAt": "2026-08-20T10:00:10Z",
+  "lifecycle": [
+    {
+      "sequence": 0,
+      "state": "prepared",
+      "occurredAt": "2026-08-20T10:00:10Z"
+    }
+  ],
+  "finishedAt": "2026-08-20T10:00:13Z"
+}

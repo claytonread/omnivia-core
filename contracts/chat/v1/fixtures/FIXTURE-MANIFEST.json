@@ -5,9 +5,9 @@
   "authority": "This manifest is proposal-stage Evidence only. It is not Approved, not Published, not Effective. It lists every normative valid, invalid and canonical-trace fixture in this change set.",
   "schema_host": "https://contracts.omnivia.dev/chat/v1/",
   "counts": {
-    "total": 279,
-    "valid": 107,
-    "invalid": 172
+    "total": 283,
+    "valid": 108,
+    "invalid": 175
   },
   "fixtures": [
     {
@@ -56,7 +56,7 @@
     {
       "path": "fixtures/valid/amendment-sibling-message.json",
       "expect": "valid",
-      "focus": "Amended sibling Message shares the source's structural parent (REF-042 §9.3).",
+      "focus": "Amended sibling Message shares the source's structural parent (REF-042 \u00a79.3).",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/graph.schema.json#/$defs/Message"
     },
     {
@@ -80,7 +80,7 @@
     {
       "path": "fixtures/invalid/commit-amendment-validation-failure-no-partial-state.json",
       "expect": "invalid",
-      "focus": "A result SHALL NOT carry both a successful body and a failure envelope; REF-042 §13.5 requires validation failure to create no Message or branch, i.e. only a Failure, never a partial result.",
+      "focus": "A result SHALL NOT carry both a successful body and a failure envelope; REF-042 \u00a713.5 requires validation failure to create no Message or branch, i.e. only a Failure, never a partial result.",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/amendment.schema.json#/$defs/CommitMessageAmendmentResult",
       "expected_error_contains": "additionalProperties"
     },
@@ -144,7 +144,7 @@
     {
       "path": "fixtures/valid/share-created-pinned.json",
       "expect": "valid",
-      "focus": "Share pinned to branch, head and graph revision (REF-042 §18.1).",
+      "focus": "Share pinned to branch, head and graph revision (REF-042 \u00a718.1).",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/sharing.schema.json#/$defs/SharedConversation"
     },
     {
@@ -255,7 +255,7 @@
     {
       "path": "fixtures/invalid/derivation-cycle-rejected.json",
       "expect": "invalid",
-      "focus": "sourceMessageId equal to derivedMessageId is a self-cycle, forbidden by REF-042 §7.4 acyclicity (REF042-INV-004); detected by the validator's acyclicity check since JSON Schema cannot compare two dynamic sibling fields for inequality.",
+      "focus": "sourceMessageId equal to derivedMessageId is a self-cycle, forbidden by REF-042 \u00a77.4 acyclicity (REF042-INV-004); detected by the validator's acyclicity check since JSON Schema cannot compare two dynamic sibling fields for inequality.",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/graph.schema.json#/$defs/MessageDerivation",
       "checks": [
         "derivation_acyclic"
@@ -318,7 +318,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderEvent",
       "expect": "valid",
-      "focus": "F2a canonical trace class 3: the provider reuses toolCallId tool-XYZ across step-1 and step-2; disambiguated by (attemptId, stepId, toolCallId) per CHAT-RUNTIME-CONTRACT-V1-FREEZE.md §11 rule 4."
+      "focus": "F2a canonical trace class 3: the provider reuses toolCallId tool-XYZ across step-1 and step-2; disambiguated by (attemptId, stepId, toolCallId) per CHAT-RUNTIME-CONTRACT-V1-FREEZE.md \u00a711 rule 4."
     },
     {
       "path": "fixtures/traces/f2a-trace-04-clean-caller-cancellation.json",
@@ -346,7 +346,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderEvent",
       "expect": "invalid",
-      "focus": "F2a canonical trace class 7: the stream ends with no finish or error event, classified malformed-response (CHAT-RUNTIME-CONTRACT-V1-FREEZE.md §11 rule 1).",
+      "focus": "F2a canonical trace class 7: the stream ends with no finish or error event, classified malformed-response (CHAT-RUNTIME-CONTRACT-V1-FREEZE.md \u00a711 rule 1).",
       "expected_error_contains": "exactly one terminal"
     },
     {
@@ -354,7 +354,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderEvent",
       "expect": "invalid",
-      "focus": "F2a canonical trace class 8: a duplicate providerEventId at ordinal 2/3 (consumer dedupes by providerEventId) and a duplicate finish at ordinal 5/6, which is a protocol violation (CHAT-RUNTIME-CONTRACT-V1-FREEZE.md §11 rule 2).",
+      "focus": "F2a canonical trace class 8: a duplicate providerEventId at ordinal 2/3 (consumer dedupes by providerEventId) and a duplicate finish at ordinal 5/6, which is a protocol violation (CHAT-RUNTIME-CONTRACT-V1-FREEZE.md \u00a711 rule 2).",
       "expected_error_contains": "duplicate terminal"
     },
     {
@@ -362,7 +362,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderEvent",
       "expect": "invalid",
-      "focus": "F2a canonical trace class 9: an unrecognised additive eventType (`video-frame`, not in the closed v1 ProviderEventType set) fails strict v1 validation at that item, which is precisely the trigger a real consumer uses to apply the safe-diagnostic/resnapshot policy (freeze §11 rule 6), not a contradiction of that policy.",
+      "focus": "F2a canonical trace class 9: an unrecognised additive eventType (`video-frame`, not in the closed v1 ProviderEventType set) fails strict v1 validation at that item, which is precisely the trigger a real consumer uses to apply the safe-diagnostic/resnapshot policy (freeze \u00a711 rule 6), not a contradiction of that policy.",
       "expected_error_contains": "oneOf"
     },
     {
@@ -370,7 +370,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderEvent",
       "expect": "valid",
-      "focus": "F2a canonical trace class 10: attempt-t10a fails transport/retryable, attempt-t10b retries under the SAME invocationId and route and succeeds with no routeEvidence, because no route change occurred — a same-route retry never needs, and never silently claims, a fallback.",
+      "focus": "F2a canonical trace class 10: attempt-t10a fails transport/retryable, attempt-t10b retries under the SAME invocationId and route and succeeds with no routeEvidence, because no route change occurred \u2014 a same-route retry never needs, and never silently claims, a fallback.",
       "checks": [
         "route_evidence_internally_consistent"
       ]
@@ -380,7 +380,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderEvent",
       "expect": "valid",
-      "focus": "F2a canonical trace class 11: an explicit, authorized fallback carries RouteEvidence naming both the configured and the resolved route on its terminal event (freeze §11 rule 7).",
+      "focus": "F2a canonical trace class 11: an explicit, authorized fallback carries RouteEvidence naming both the configured and the resolved route on its terminal event (freeze \u00a711 rule 7).",
       "checks": [
         "route_evidence_internally_consistent"
       ]
@@ -390,7 +390,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderEvent",
       "expect": "invalid",
-      "focus": "The resolved route differs from the configured route but the terminal finish event carries no RouteEvidence: an undeclared, silent fallback, denied by the route-evidence check (freeze §11 rule 7).",
+      "focus": "The resolved route differs from the configured route but the terminal finish event carries no RouteEvidence: an undeclared, silent fallback, denied by the route-evidence check (freeze \u00a711 rule 7).",
       "checks": [
         "route_evidence_internally_consistent"
       ],
@@ -401,7 +401,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderEvent",
       "expect": "invalid",
-      "focus": "routeDecision configured is claimed even though admittedRoute differs from configuredPreference: a changed route may not be labelled configured (freeze §11 rule 7); caught by route_evidence_internally_consistent since JSON Schema cannot compare two nested sibling objects for equality.",
+      "focus": "routeDecision configured is claimed even though admittedRoute differs from configuredPreference: a changed route may not be labelled configured (freeze \u00a711 rule 7); caught by route_evidence_internally_consistent since JSON Schema cannot compare two nested sibling objects for equality.",
       "checks": [
         "route_evidence_internally_consistent"
       ],
@@ -410,13 +410,13 @@
     {
       "path": "fixtures/valid/f2b-context-bound.json",
       "expect": "valid",
-      "focus": "Host-issued admission handshake declaring bounded message/batch/item size and F2b's own independent bridgeProtocolVersion (F2b freeze §12.0-§12.2).",
+      "focus": "Host-issued admission handshake declaring bounded message/batch/item size and F2b's own independent bridgeProtocolVersion (F2b freeze \u00a712.0-\u00a712.2).",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/ContextBoundMessage"
     },
     {
       "path": "fixtures/valid/f2b-context-disposed.json",
       "expect": "valid",
-      "focus": "Terminal lifecycle message for one hosted renderer instance (F2b freeze §12.3).",
+      "focus": "Terminal lifecycle message for one hosted renderer instance (F2b freeze \u00a712.3).",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/ContextDisposedMessage"
     },
     {
@@ -480,7 +480,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/BridgeMessage",
       "expect": "valid",
-      "focus": "A command bearing a contextId other than the bound one is immediately refused as context_mismatch (F2b freeze §12.1, §12.4).",
+      "focus": "A command bearing a contextId other than the bound one is immediately refused as context_mismatch (F2b freeze \u00a712.1, \u00a712.4).",
       "checks": [
         "f2b_context_mismatch_refused",
         "f2b_no_duplicate_bind",
@@ -525,7 +525,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/BridgeMessage",
       "expect": "valid",
-      "focus": "A command received after bridge.context-disposed is refused as late_command, never queued and replayed against a new context (F2b freeze §12.3, §12.6).",
+      "focus": "A command received after bridge.context-disposed is refused as late_command, never queued and replayed against a new context (F2b freeze \u00a712.3, \u00a712.6).",
       "checks": [
         "f2b_context_mismatch_refused",
         "f2b_no_duplicate_bind",
@@ -570,7 +570,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/BridgeMessage",
       "expect": "valid",
-      "focus": "No event-batch is sent between a pause and its matching resume (F2b freeze §12.8).",
+      "focus": "No event-batch is sent between a pause and its matching resume (F2b freeze \u00a712.8).",
       "checks": [
         "f2b_context_mismatch_refused",
         "f2b_no_duplicate_bind",
@@ -592,7 +592,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/BridgeMessage",
       "expect": "invalid",
-      "focus": "An event-batch sent while paused, with no intervening resume, is a protocol violation (F2b freeze §12.8).",
+      "focus": "An event-batch sent while paused, with no intervening resume, is a protocol violation (F2b freeze \u00a712.8).",
       "checks": [
         "f2b_context_mismatch_refused",
         "f2b_no_duplicate_bind",
@@ -613,7 +613,7 @@
     {
       "path": "fixtures/traces/chat-events-duplicate-delivery.json",
       "expect": "invalid",
-      "focus": "The same eventId is delivered twice (at-least-once transport). A consumer dedupes by eventId (freeze §9 rule 2); presence of an undeduplicated repeat in a recorded consumer log is exactly the condition the duplicate-event check catches.",
+      "focus": "The same eventId is delivered twice (at-least-once transport). A consumer dedupes by eventId (freeze \u00a79 rule 2); presence of an undeduplicated repeat in a recorded consumer log is exactly the condition the duplicate-event check catches.",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/events.schema.json#/$defs/MessageCommittedEvent",
       "kind": "trace",
       "checks": [
@@ -717,7 +717,7 @@
     {
       "path": "fixtures/invalid/f2a-provider-options-out-of-bound-number-rejected.json",
       "expect": "invalid",
-      "focus": "SanitisedScalarValue's number branch is itself finitely bounded (±1,000,000,000); a value past that ceiling satisfies no anyOf branch.",
+      "focus": "SanitisedScalarValue's number branch is itself finitely bounded (\u00b11,000,000,000); a value past that ceiling satisfies no anyOf branch.",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderInvocationRequest",
       "expected_error_contains": "anyOf"
     },
@@ -936,7 +936,7 @@
     {
       "path": "fixtures/invalid/f2b-command-cross-context-workspace-mismatch-rejected.json",
       "expect": "invalid",
-      "focus": "The D07 request payload's workspaceId claim must match the bound context's own workspaceId; a cross-context mismatch is rejected relationally (F2b freeze §12.9).",
+      "focus": "The D07 request payload's workspaceId claim must match the bound context's own workspaceId; a cross-context mismatch is rejected relationally (F2b freeze \u00a712.9).",
       "kind": "relational_pair",
       "partSchemaRefs": {
         "boundContext": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/ContextBoundMessage",
@@ -1015,7 +1015,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/BridgeMessage",
       "expect": "valid",
-      "focus": "A command arriving before any bridge.context-bound admission is refused as context_mismatch: pre-bind traffic fails closed exactly like a genuine mismatch (F2b freeze §12.0.1).",
+      "focus": "A command arriving before any bridge.context-bound admission is refused as context_mismatch: pre-bind traffic fails closed exactly like a genuine mismatch (F2b freeze \u00a712.0.1).",
       "checks": [
         "f2b_context_mismatch_refused",
         "f2b_no_duplicate_bind",
@@ -1195,7 +1195,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/BridgeMessage",
       "expect": "invalid",
-      "focus": "An event carried in a bridge.event-batch whose workspaceId differs from the bound context's workspaceId is a cross-context leak, caught relationally (F2b freeze §12.9).",
+      "focus": "An event carried in a bridge.event-batch whose workspaceId differs from the bound context's workspaceId is a cross-context leak, caught relationally (F2b freeze \u00a712.9).",
       "checks": [
         "f2b_context_mismatch_refused",
         "f2b_no_duplicate_bind",
@@ -1780,7 +1780,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/BridgeMessage",
       "expect": "invalid",
-      "focus": "A composer_draft item whose actorId differs from the bound context's actorId is another actor's draft leaking into this context, caught relationally (C5A, F2b freeze §12.9).",
+      "focus": "A composer_draft item whose actorId differs from the bound context's actorId is another actor's draft leaking into this context, caught relationally (C5A, F2b freeze \u00a712.9).",
       "checks": [
         "f2b_context_mismatch_refused",
         "f2b_no_duplicate_bind",
@@ -2398,7 +2398,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/BridgeMessage",
       "expect": "invalid",
-      "focus": "A direction item whose actorId differs from the bound context's actorId is another actor's authored content leaking into this context, caught relationally (C6, F2b freeze §12.9).",
+      "focus": "A direction item whose actorId differs from the bound context's actorId is another actor's authored content leaking into this context, caught relationally (C6, F2b freeze \u00a712.9).",
       "checks": [
         "f2b_context_mismatch_refused",
         "f2b_no_duplicate_bind",
@@ -2509,7 +2509,7 @@
       "kind": "trace",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/bridge.schema.json#/$defs/BridgeMessage",
       "expect": "invalid",
-      "focus": "A chat.direction.state_changed event whose actorId differs from the bound context's actorId is another actor's Direction activity leaking into this context, caught relationally; the event stays identity-only (C6, F2b freeze §12.9).",
+      "focus": "A chat.direction.state_changed event whose actorId differs from the bound context's actorId is another actor's Direction activity leaking into this context, caught relationally; the event stays identity-only (C6, F2b freeze \u00a712.9).",
       "checks": [
         "f2b_context_mismatch_refused",
         "f2b_no_duplicate_bind",
@@ -2633,6 +2633,30 @@
       "path": "fixtures/invalid/snapshot-tool-call-review-prompt-on-approval-rejected.json",
       "expect": "invalid",
       "focus": "The review member is bound to the wait's kind and the binding is total: an `approval` carrying a HumanInputPrompt instead of an actionSummary is rejected, so neither closed document can arrive labelled as the other (C8).",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ToolCallProjection"
+    },
+    {
+      "path": "fixtures/valid/snapshot-tool-call-lifecycle.json",
+      "expect": "valid",
+      "focus": "A governed tool call's own lifecycle history as a snapshot publishes it (B1, R151.D9): four states in the call's append-only order, ending in the call's own `state`, with the optional reason code, wait and agent run named where the ledger recorded them. Identity, state and timing only -- no argument, result, evidence or artifact reference appears.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ToolCallProjection"
+    },
+    {
+      "path": "fixtures/invalid/snapshot-tool-call-lifecycle-too-many-rejected.json",
+      "expect": "invalid",
+      "focus": "A lifecycle history of 65 states exceeds the published bound of 64 and is refused whole; a shortened history must be stated with `lifecycleTruncated` rather than silently trimmed by the reader.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ToolCallProjection"
+    },
+    {
+      "path": "fixtures/invalid/snapshot-tool-call-lifecycle-unknown-member-rejected.json",
+      "expect": "invalid",
+      "focus": "A lifecycle step carrying an `arguments` member is refused: the history is identity, state and timing, so an argument cannot be smuggled back in through it.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ToolCallProjection"
+    },
+    {
+      "path": "fixtures/invalid/snapshot-tool-call-lifecycle-sequence-zero-rejected.json",
+      "expect": "invalid",
+      "focus": "A lifecycle step whose `sequence` is 0 is refused; the call's own append-only sequence starts at 1.",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ToolCallProjection"
     }
   ]

@@ -5,7 +5,7 @@
 # Source of truth:
 #   contracts/chat/v1/schemas/*.schema.json (13 files)
 #   contracts/chat/v1/fixtures/**           (280 files: FIXTURE-MANIFEST.json
-#                                             plus 279 governed fixtures)
+#                                             plus 283 governed fixtures)
 # Approved BASELINE provenance (the governance decision this tree started from;
 # NOT a claim that this tree's bytes are that approved copy -- they are a
 # `review-candidate` that has been widened since, and is neither Approved,
@@ -70,6 +70,11 @@
 #     honest unavailable history. Truncation keeps the NEWEST states, so the current
 #     state is never the one dropped. Optional and compatible: every document that
 #     validated before still validates, and no existing fixture is invalidated.
+#     Four governed fixtures accompany it: one valid history (a real four-state
+#     call ending in its own `state`, with the optional reason code, wait and agent
+#     run present) and three invalid -- 65 states past the bound, a step carrying an
+#     `arguments` member, and `sequence: 0`. Counts move 279 -> 283 (valid 107 -> 108,
+#     invalid 172 -> 175).
 #     queries.schema.json#/$defs/BranchPathResult.generationJobIds gains a
 #     description stating what it always meant to publish -- the selected
 #     branch's complete durable job projection, not merely the ids the path's
@@ -544,10 +549,10 @@ PROTOCOL_VERSION = "3.0"
 PROTOCOL_MAJOR = "3"
 
 EXPECTED_SCHEMA_COUNT = 13
-EXPECTED_FIXTURE_TREE_COUNT = 280  # FIXTURE-MANIFEST.json + 279 governed fixtures
-EXPECTED_FIXTURE_CASE_COUNT = 279
-EXPECTED_FIXTURE_VALID_COUNT = 107
-EXPECTED_FIXTURE_INVALID_COUNT = 172
+EXPECTED_FIXTURE_TREE_COUNT = 284  # FIXTURE-MANIFEST.json + 283 governed fixtures
+EXPECTED_FIXTURE_CASE_COUNT = 283
+EXPECTED_FIXTURE_VALID_COUNT = 108
+EXPECTED_FIXTURE_INVALID_COUNT = 175
 
 #: A Direction's durable content row is capped at 16384 bytes (migration 0069
 #: `content_json`). The cap applies to the canonical JSON object
@@ -563,7 +568,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "45541ba14f4f1d995ead1e07be4e4defbe10232be3e5fae995f0cc9182b5fd7a"
+    "6c8d62b5c61d39e9eaa77f21b16e1a8d2210a671ed744de9ccf5835b5f01c5c5"
 )
 
 

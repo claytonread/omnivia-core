@@ -1,0 +1,341 @@
+{
+  "toolCallId": "toolcall-0001",
+  "turnId": "turn-0001",
+  "stepId": "step-0001",
+  "generationJobId": "job-0002",
+  "toolName": "notes.append",
+  "toolVersion": "1",
+  "registryRef": "registry-notes-v1",
+  "state": "succeeded",
+  "policyState": "pending",
+  "schemaVersion": 1,
+  "createdAt": "2026-08-20T10:00:10Z",
+  "lifecycle": [
+    {
+      "sequence": 1,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 2,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 3,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 4,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 5,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 6,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 7,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 8,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 9,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 10,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 11,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 12,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 13,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 14,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 15,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 16,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 17,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 18,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 19,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 20,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 21,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 22,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 23,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 24,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 25,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 26,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 27,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 28,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 29,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 30,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 31,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 32,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 33,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 34,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 35,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 36,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 37,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 38,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 39,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 40,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 41,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 42,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 43,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 44,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 45,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 46,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 47,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 48,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 49,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 50,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 51,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 52,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 53,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 54,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 55,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 56,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 57,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 58,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 59,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 60,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 61,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 62,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 63,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 64,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    },
+    {
+      "sequence": 65,
+      "state": "running",
+      "occurredAt": "2026-08-20T10:00:12Z"
+    }
+  ],
+  "finishedAt": "2026-08-20T10:00:13Z"
+}
