@@ -57,6 +57,19 @@
 #     it, so without it a reconnecting actor cannot tell pre-submit work from
 #     work already handed to generation. Optional, so a document without it
 #     still validates; one governed invalid fixture is added with it.
+#   B1 tool-call lifecycle read (R151.D9, owner authorization B1/B2/Dev-Apps,
+#     3 November 2026) -- queries.schema.json#/$defs/ToolCallProjection gains two
+#     optional members, `lifecycle` (array, maxItems 64, typed by the new
+#     $defs/ToolCallLifecycleStep) and `lifecycleTruncated` (boolean). The history is
+#     identity, state and timing only: `sequence`, `state`, `occurredAt`, and where
+#     recorded `reasonCode`, `waitId` and `agentRunId`. No arguments, result, evidence
+#     or artifact reference is representable, so nothing the call's own projection
+#     refuses is reintroduced by the history. ABSENT means no state is recorded for
+#     that call -- not that it only reached `prepared` -- because the production write
+#     paths update the call row without appending a ledger row; a consumer draws an
+#     honest unavailable history. Truncation keeps the NEWEST states, so the current
+#     state is never the one dropped. Optional and compatible: every document that
+#     validated before still validates, and no existing fixture is invalidated.
 #     queries.schema.json#/$defs/BranchPathResult.generationJobIds gains a
 #     description stating what it always meant to publish -- the selected
 #     branch's complete durable job projection, not merely the ids the path's
@@ -550,7 +563,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "f4902fc122595d439d0e9b54d3256473be1edf0db84743e6e58787734a14ec83"
+    "45541ba14f4f1d995ead1e07be4e4defbe10232be3e5fae995f0cc9182b5fd7a"
 )
 
 

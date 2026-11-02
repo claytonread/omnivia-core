@@ -770,18 +770,16 @@ def _tool_call_lifecycle(
     call's own projection already makes, and a history is not a place to reintroduce them.
     """
     if not events:
-        return (
-            [
-                {
-                    "sequence": 1,
-                    "state": "prepared",
-                    "occurredAt": _timestamp(call.created_at_us),
-                }
-            ],
-            False,
-        )
+        # Nothing recorded is not the same as "it only reached prepared". The ledger is
+        # incomplete on the paths that update the call row without appending (approve,
+        # the executing transition and the provider terminal), so an invented first state
+        # would be a history that contradicts the call's own `state` in the same document.
+        # Absent says exactly what is true: no states are recorded for this call.
+        return [], False
     steps: list[dict[str, Any]] = []
-    for event in events[:TOOL_CALL_LIFECYCLE_MAX]:
+    # Truncation keeps the NEWEST states: the current state is the one a reader must not
+    # be told wrongly, and the schema says so.
+    for event in events[-TOOL_CALL_LIFECYCLE_MAX:]:
         step: dict[str, Any] = {
             "sequence": event.lifecycle_sequence,
             "state": event.state,
@@ -850,7 +848,8 @@ def _tool_call(
     # identity, state and timing -- the same disclosure `state` and `createdAt` already make --
     # so it is populated before the review gate below, which decides only the WAIT.
     steps, truncated = _tool_call_lifecycle(call, lifecycle_events)
-    document["lifecycle"] = steps
+    if steps:
+        document["lifecycle"] = steps
     if truncated:
         document["lifecycleTruncated"] = True
     if wait is None or wait.expires_at_us is None:

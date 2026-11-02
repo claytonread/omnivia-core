@@ -309,7 +309,7 @@
         "lifecycle": {
           "type": "array",
           "maxItems": 64,
-          "description": "Every state this call entered, oldest first (B1, R151.D9). Identity, state and timing only -- no arguments, result, evidence, artifact reference or digest of any of them. A call whose proposal is recorded but whose ledger is empty states one `prepared` step, which is what the replay already answers; a call with no proposal at all carries no member.",
+          "description": "Every state this call entered, oldest first (B1, R151.D9). Identity, state and timing only -- no arguments, result, evidence, artifact reference or digest of any of them. ABSENT means no state is recorded for this call: it is not a claim that the call only reached `prepared`, and a consumer draws an honest unavailable history rather than an invented one. Truncation keeps the NEWEST states, because the current state is the one a reader must not be told wrongly.",
           "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ToolCallLifecycleStep" }
         },
         "lifecycleTruncated": { "type": "boolean", "description": "Present and true only when `lifecycle` was bounded by its own `maxItems`. Stated rather than inferred, for the reason `toolCallsTruncated` is: a reader cannot tell a call with exactly 64 states from one with more." },
