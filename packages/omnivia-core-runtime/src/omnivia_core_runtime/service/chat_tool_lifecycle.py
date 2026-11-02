@@ -19,6 +19,7 @@ from typing import Any, Final
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError, to_canonical_json
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.storage import chat
+from omnivia_core_runtime.service.chat_tool_ledger import record_tool_lifecycle_state
 from omnivia_core_runtime.storage.connection import StorageError
 
 __all__ = [
@@ -417,6 +418,11 @@ def record_tool_proposal(
             created_at_us=now_us,
             updated_at_us=now_us,
         )
+        # B1: the proposal is the call's first recorded state. Before this, the provider
+        # path kept its history only on the call row, so the trace had nothing to draw.
+        record_tool_lifecycle_state(
+            writer, tool_call_id=tool_call_id, state="prepared", now_us=now_us
+        )
         writer.update_chat_turn(
             turn_id=turn.turn_id,
             expected_version=turn.version,
@@ -501,6 +507,18 @@ def deny_tool_call(
             failure_code=failure_code,
             updated_at_us=now_us,
             finished_at_us=now_us,
+        )
+        # The ledger has no `denied`: a denial is a failed call, and the durable state
+        # machine only reaches `failed` through `policy_checking`.
+        record_tool_lifecycle_state(
+            writer, tool_call_id=tool_call_id, state="policy_checking", now_us=now_us
+        )
+        record_tool_lifecycle_state(
+            writer,
+            tool_call_id=tool_call_id,
+            state="failed",
+            now_us=now_us,
+            reason_code=failure_code,
         )
         writer.update_chat_turn_step(
             step_id=step.step_id,
@@ -690,6 +708,17 @@ def record_provider_tool_result(
             post_policy_arguments=call.proposed_arguments,
             now_us=now_us,
         )
+        # Approving IS the policy judgement: the ledger records it before `running`, which
+        # the durable state machine only permits from `policy_checking`.
+        with chat.chat_writer(
+            connection,
+            identity,
+            workspace_id=workspace_id,
+            fencing_generation=fencing_generation,
+        ) as writer:
+            record_tool_lifecycle_state(
+                writer, tool_call_id=tool_call_id, state="policy_checking", now_us=now_us
+            )
     if call.state == "approved":
         step = _require_step(connection, workspace_id=workspace_id, step_id=call.step_id)
         executed_digest = call.post_policy_arguments_digest
@@ -709,6 +738,9 @@ def record_provider_tool_result(
                 post_policy_arguments=call.post_policy_arguments,
                 executed_arguments_digest=executed_digest,
                 updated_at_us=now_us,
+            )
+            record_tool_lifecycle_state(
+                writer, tool_call_id=tool_call_id, state="running", now_us=now_us
             )
             writer.update_chat_turn_step(
                 step_id=step.step_id,
@@ -750,6 +782,16 @@ def record_provider_tool_result(
             failure_code=PROVIDER_REPORTED_TOOL_FAILURE if is_error else None,
             updated_at_us=now_us,
             finished_at_us=now_us,
+        )
+        # The terminal state is the call's own status word, so the history ends where the
+        # call does -- a reader never sees a trace that disagrees with `state`.
+        record_tool_lifecycle_state(
+            writer,
+            tool_call_id=tool_call_id,
+            state=status,
+            now_us=now_us,
+            reason_code=PROVIDER_REPORTED_TOOL_FAILURE if is_error else None,
+            result_id=result_id,
         )
         writer.update_chat_turn_step(
             step_id=step.step_id,
