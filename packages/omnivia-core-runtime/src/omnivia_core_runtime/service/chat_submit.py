@@ -1181,6 +1181,11 @@ def _consumes_draft(command: Mapping[str, Any]) -> _DraftConsumption | None:
     )
 
 
+#: The composer modes whose text a send carries; an `edit_message` draft is consumed by
+#: its amendment, never by a send.
+_SENDABLE_DRAFT_MODES: Final = frozenset({"normal", "reuse_message"})
+
+
 def _consume_draft(
     writer: ChatWriter,
     *,
@@ -1195,12 +1200,18 @@ def _consume_draft(
     text came back, and could erase text typed meanwhile. Here the draft is emptied
     (as DiscardDraft empties it: 0029 forbids DELETE) only if its version is still
     the one the caller sent; newer text is kept. `absent` is a draft id that is not
-    this conversation's and actor's -- nothing is touched.
+    this conversation's and actor's, or one a send does not carry (an `edit_message`
+    draft is an amendment's) -- nothing is touched.
     """
     if consumption is None:
         return None
     draft = read_draft(writer.connection, workspace_id=writer.workspace_id, draft_id=consumption.draft_id)
-    if draft is None or draft.conversation_id != conversation_id or draft.actor_id != actor_id:
+    if (
+        draft is None
+        or draft.conversation_id != conversation_id
+        or draft.actor_id != actor_id
+        or draft.mode not in _SENDABLE_DRAFT_MODES
+    ):
         return {"draftId": consumption.draft_id, "outcome": "absent"}
     if draft.version != consumption.version:
         return {"draftId": draft.draft_id, "outcome": "kept-newer", "version": draft.version}
@@ -5415,6 +5426,9 @@ def resolve_chat_command(
             submit.attachment_references
             or submit.context_references
             or any(part.part_type == MEMORY_REQUEST_PART_TYPE for part in submit.parts)
+            # R151.D2: a send consumes the stated actor's draft, so it must be the
+            # authenticated principal's own -- never another actor's composition.
+            or submit.consumes_draft is not None
         ) and submit.actor_id != context.principal:
             # The staged rows an attachment resolves against are the authenticated
             # actor's own; naming another actor would read someone else's staging.

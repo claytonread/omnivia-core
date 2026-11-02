@@ -709,3 +709,138 @@ def test_a_send_never_consumes_another_actors_draft(seeded: m1.Owned) -> None:
     }
     theirs = _draft(seeded, "draft-d2-someone-else")
     assert theirs is not None and (theirs.text_content, theirs.version) == ("theirs", 1)
+
+
+# --- D2 refute round 1: principal, mode, scope, references, and the decode edges -------
+
+
+def _seed_draft(holder: m1.Owned, draft_id: str, **fields: Any) -> None:
+    values: dict[str, Any] = {
+        "draft_id": draft_id,
+        "conversation_id": CONVERSATION_ID,
+        "actor_id": PRINCIPAL,
+        "mode": "normal",
+        "text_content": "seeded",
+        "references": (),
+        "schema_version": 1,
+        "updated_at_us": BASE_US + 7,
+        **fields,
+    }
+    with chat.chat_writer(
+        holder.connection, holder.identity, workspace_id=WORKSPACE_ID, fencing_generation=holder.generation
+    ) as writer:
+        writer.insert_draft(**values)
+
+
+def test_a_send_naming_another_actor_may_not_consume_any_draft(seeded: m1.Owned) -> None:
+    _seed_draft(seeded, "draft-d2-theirs", actor_id=ACTOR_ID, text_content="theirs")
+    before = _counts(seeded)
+    response = _dispatcher(seeded).dispatch(
+        _request(
+            _submit_command(
+                command_id="cmd-d2-as-them",
+                message_id="cmd-d2-as-them.msg",
+                consumesDraft={"draftId": "draft-d2-theirs", "version": 1},
+            ),
+            idempotency_key="idem-d2-as-them",
+            request_id="req-d2-as-them",
+        )
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "invalid_request"
+    assert _counts(seeded) == before
+    theirs = _draft(seeded, "draft-d2-theirs")
+    assert theirs is not None and (theirs.text_content, theirs.version) == ("theirs", 1)
+
+
+@pytest.mark.parametrize("where", ["edit-mode", "other-conversation"])
+def test_a_send_consumes_only_a_sendable_draft_of_its_own_conversation(seeded: m1.Owned, where: str) -> None:
+    if where == "edit-mode":
+        _seed_draft(seeded, "draft-d2-elsewhere", mode="edit_message", source_message_id=ROOT_MESSAGE_ID)
+    else:
+        gb05._another_conversation(seeded)
+        _seed_draft(seeded, "draft-d2-elsewhere", conversation_id=gb05.OTHER_CONVERSATION_ID)
+    response = _send_consuming(seeded, "SubmitMessage", {"draftId": "draft-d2-elsewhere", "version": 1})
+    assert isinstance(response, SuccessResponseEnvelope), response
+    assert response.result["command_result"]["draftConsumption"] == {
+        "draftId": "draft-d2-elsewhere",
+        "outcome": "absent",
+    }
+    kept = _draft(seeded, "draft-d2-elsewhere")
+    assert kept is not None and (kept.text_content, kept.version) == ("seeded", 1)
+
+
+def test_consuming_a_draft_empties_its_references_too(seeded: m1.Owned) -> None:
+    _seed_draft(
+        seeded,
+        "draft-d2-with-refs",
+        references=({"kind": "attachment", "referenceId": "file-d2", "sourceRevision": "sha256:" + "a" * 64},),
+    )
+    response = _send_consuming(seeded, "SubmitMessage", {"draftId": "draft-d2-with-refs", "version": 1})
+    assert isinstance(response, SuccessResponseEnvelope), response
+    emptied = _draft(seeded, "draft-d2-with-refs")
+    assert emptied is not None
+    assert (emptied.text_content, tuple(emptied.references), emptied.target, emptied.version) == ("", (), None, 2)
+
+
+def test_a_first_save_echoes_version_one_and_another_draft_id_settles_a_conflict(seeded: m1.Owned) -> None:
+    first = _save(seeded, _save_command())
+    assert isinstance(first, SuccessResponseEnvelope), first
+    assert first.result["command_result"]["currentVersion"] == 1
+    other = _save(
+        seeded,
+        _save_command(command_id="cmd-d2-other-id", draft_id="draft-d2-client-minted", expected_version=1),
+        idempotency_key="idem-cmd-d2-other-id",
+        request_id="req-cmd-d2-other-id",
+    )
+    assert isinstance(other, SuccessResponseEnvelope), other
+    assert other.result["command_result"] == {
+        "commandId": "cmd-d2-other-id",
+        "status": "conflict",
+        "resultRef": "draft:cmd-c5a-save.draft",
+        "currentVersion": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "consumes",
+    [
+        {"draftId": "cmd-c5a-save.draft", "version": 1, "extra": True},
+        {"draftId": "cmd-c5a-save.draft", "version": "1"},
+        {"draftId": "cmd-c5a-save.draft", "version": 0},
+        {"draftId": "cmd-c5a-save.draft"},
+    ],
+    ids=["extra-key", "string-version", "zero-version", "no-version"],
+)
+def test_a_malformed_consumes_draft_is_refused_before_any_write(
+    seeded: m1.Owned, consumes: dict[str, Any]
+) -> None:
+    _save(seeded, _save_command())
+    before = _counts(seeded)
+    response = _send_consuming(seeded, "SubmitMessage", consumes)
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "invalid_request"
+    assert _counts(seeded) == before
+
+
+def test_a_discard_must_state_the_version_it_saw(seeded: m1.Owned) -> None:
+    _save(seeded, _save_command())
+    before = _counts(seeded)
+    response = _dispatcher(seeded).dispatch(
+        _request(
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "commandId": "cmd-d2-discard-blind",
+                "workspaceId": WORKSPACE_ID,
+                "conversationId": CONVERSATION_ID,
+                "actorId": PRINCIPAL,
+                "draftId": "cmd-c5a-save.draft",
+            },
+            command_name="DiscardDraft",
+            idempotency_key="idem-d2-discard-blind",
+            request_id="req-d2-discard-blind",
+        )
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "invalid_request"
+    assert _counts(seeded) == before

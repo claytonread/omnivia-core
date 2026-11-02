@@ -179,6 +179,25 @@ def test_conflict_envelope_permits_optional_error_and_current_version() -> None:
     assert envelope.to_wire()["currentVersion"] == 3
 
 
+def test_draft_consumption_round_trips_strictly_and_is_schema_held() -> None:
+    """R151.D2: a send's `draftConsumption` survives encode and strict decode, and a
+    shape the schema forbids is refused at construction."""
+    envelope = codec.CommandResultEnvelope(
+        command_id="cmd-1",
+        status="completed",
+        draft_consumption={"draftId": "draft-1", "outcome": "consumed", "version": 2},
+    )
+    wire = envelope.to_wire()
+    assert wire["draftConsumption"] == {"draftId": "draft-1", "outcome": "consumed", "version": 2}
+    assert codec.CommandResultEnvelope.from_wire(wire, strict=True) == envelope
+    with pytest.raises(codec.ChatContractDecodeError):
+        codec.CommandResultEnvelope(
+            command_id="cmd-1",
+            status="completed",
+            draft_consumption={"draftId": "draft-1", "outcome": "erased"},
+        )
+
+
 def test_error_code_must_be_from_the_governed_registry() -> None:
     with pytest.raises(codec.ChatContractDecodeError):
         codec.CommandError.from_wire(

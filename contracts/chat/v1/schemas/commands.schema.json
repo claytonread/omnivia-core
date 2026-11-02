@@ -51,7 +51,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["draftId", "outcome"],
-          "description": "What a send's `consumesDraft` did, in the send's own transaction (R151.D2): `consumed` -- the draft was at the stated version and is now emptied (as `DiscardDraft` empties it), `version` is the version it now holds; `kept-newer` -- the draft had moved past the stated version (newer text was saved) and is untouched, `version` is that newer version; `absent` -- no draft of this conversation and actor has that id, and nothing was touched. Present only when the request stated `consumesDraft`.",
+          "description": "What a send's `consumesDraft` did, in the send's own transaction (R151.D2): `consumed` -- the draft was at the stated version and is now emptied (as `DiscardDraft` empties it), `version` is the version it now holds; `kept-newer` -- the draft was not at the stated version (newer text was saved after the caller read it) and is untouched, `version` is the version it holds; `absent` -- no `normal` or `reuse_message` draft of this conversation and actor has that id (an `edit_message` draft is an amendment's, never a send's), and nothing was touched. The send's `actorId` must be the authenticated principal whenever it states `consumesDraft`. Present only when the request stated `consumesDraft`.",
           "properties": {
             "draftId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/DraftId" },
             "outcome": { "enum": ["consumed", "kept-newer", "absent"] },
