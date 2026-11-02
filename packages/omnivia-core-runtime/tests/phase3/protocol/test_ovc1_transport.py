@@ -14,6 +14,7 @@ from omnivia_core_runtime.service.operations import success
 from omnivia_core_runtime.service.ovc1 import (
     HEADER_BYTES,
     MAGIC,
+    MAXIMUM_JSON_BYTES,
     decode_frame,
     encode_frame,
 )
@@ -27,6 +28,7 @@ from omnivia_core_runtime.service.transport import (
 )
 
 from omnivia_core.contracts.v1 import (
+    ErrorResponseEnvelope,
     RequestEnvelope,
     ServiceProbeResult,
     SuccessResponseEnvelope,
@@ -159,6 +161,45 @@ def test_application_requests_use_the_existing_document_router_and_dispatcher(
 
     assert response.result == {"accepted": True}
     assert [request.operation for request in dispatch.seen] == ["memory.get"]
+
+
+def test_a_reply_too_large_for_one_frame_is_a_typed_refusal_not_a_dropped_connection(
+    socket_path: Path,
+) -> None:
+    """R151.L8: the net under every bounded read."""
+
+    def oversized(request: RequestEnvelope) -> SuccessResponseEnvelope:
+        response = success(request, {"text": "x" * MAXIMUM_JSON_BYTES})
+        assert isinstance(response, SuccessResponseEnvelope)
+        return response
+
+    payload = {
+        "input": {},
+        "metadata": {
+            "api_version": "1.2",
+            "client": {"id": "test-client", "version": "1.0.0"},
+            "correlation_id": "corr-big",
+            "purpose": "test",
+            "request_id": "req-big",
+            "required_capabilities": [],
+            "scopes": [],
+            "trace_id": "trace-big",
+            "workspace_id": "workspace-1",
+        },
+        "operation": "memory.get",
+    }
+    endpoint = LocalEndpoint(EndpointScheme.UNIX, str(socket_path))
+    with LocalSocketServer(router=_router(oversized), endpoint=endpoint):  # type: ignore[arg-type]
+        client = _connect(socket_path)
+        try:
+            client.sendall(encode_frame(payload))
+            response = ErrorResponseEnvelope.from_wire(decode_frame(_receive_frame(client)))
+        finally:
+            client.close()
+
+    assert response.metadata.request_id == "req-big"
+    assert response.error.code == "size_limit_exceeded"
+    assert response.error.message == "the reply is larger than one OVC1 frame can carry"
 
 
 @pytest.mark.skipif(

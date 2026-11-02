@@ -40,6 +40,8 @@ from time import monotonic
 from typing import Any, Protocol, Self
 
 from omnivia_core.contracts.v1 import (
+    DEFAULT_RETRY_CLASSIFICATION,
+    ERROR_CODE_SIZE_LIMIT_EXCEEDED,
     ContractDecodeError,
     RequestEnvelope,
     ResponseEnvelope,
@@ -60,6 +62,7 @@ from omnivia_core_runtime.service.local_control import (
     decode_local_control,
     is_local_control,
 )
+from omnivia_core_runtime.service.operations import failure
 from omnivia_core_runtime.service.ovc1 import (
     HEADER_BYTES,
     MAGIC,
@@ -649,6 +652,33 @@ def _refuse_live_endpoint(endpoint: LocalEndpoint) -> TransportError:
 
 # --- the service side ---------------------------------------------------------
 
+_REPLY_TOO_LARGE = "the reply is larger than one OVC1 frame can carry"
+
+
+def _encode_reply(document: Mapping[str, Any], payload: Mapping[str, Any]) -> bytes:
+    """The reply frame; a reply too large for one frame is a typed refusal (R151.L8).
+
+    Every read is meant to bound itself before it gets here, so this is the net under
+    them: the caller gets `size_limit_exceeded` for its own request, never a dropped
+    connection it can only read as a transport failure. A document that is not an
+    Application request (a probe or a local control) has no such envelope, so its
+    oversized reply still fails as before.
+    """
+    try:
+        return encode_frame(payload)
+    except OVC1Error:
+        request = codec.decode_request(document)
+        return encode_frame(
+            codec.encode_response(
+                failure(
+                    request,
+                    ERROR_CODE_SIZE_LIMIT_EXCEEDED,
+                    _REPLY_TOO_LARGE,
+                    retry_class=DEFAULT_RETRY_CLASSIFICATION[ERROR_CODE_SIZE_LIMIT_EXCEEDED],
+                )
+            )
+        )
+
 
 @dataclass
 class LocalSocketServer:
@@ -991,7 +1021,7 @@ class LocalSocketServer:
         # immediately before the response write so traffic pipelined during dispatch
         # cannot receive a valid response. Both happen after the gate is released.
         channel.ensure_unary_boundary()
-        channel.send_frame(encode_frame(payload))
+        channel.send_frame(_encode_reply(document, payload))
 
     def _control(self, document: dict[str, Any]) -> dict[str, Any]:
         """Answer one local control, as a result document either way.
