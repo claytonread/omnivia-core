@@ -52,7 +52,7 @@ from __future__ import annotations
 import copy
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
@@ -720,6 +720,37 @@ def _direction(direction: Direction) -> Mapping[str, Any]:
     return document
 
 
+TOOL_TURN_LINK_MAX: Final = 256
+
+
+def _turns(
+    turns: Sequence[Any], path: Sequence[Message]
+) -> list[dict[str, Any]]:
+    """Which Message each Turn produced (B1, R151.D9).
+
+    A turn and the message it produced share a generation job, so the pairs are derived
+    from storage rather than invented. A retry re-runs work under the SAME job, so two
+    turns can name the same message: the attribution is job-level, and this states it
+    that way instead of guessing which attempt survived.
+    """
+    messages_by_job = {
+        message.generation_job_id: message.message_id
+        for message in path
+        if message.generation_job_id is not None
+    }
+    out: list[dict[str, Any]] = []
+    for turn in turns[:TOOL_TURN_LINK_MAX]:
+        message_id = messages_by_job.get(turn.generation_job_id)
+        if message_id is None:
+            continue
+        out.append({
+            "turnId": turn.turn_id,
+            "messageId": message_id,
+            "generationJobId": turn.generation_job_id,
+        })
+    return out
+
+
 def _generation_jobs(
     connection: sqlite3.Connection, query: _SnapshotQuery, branch: Branch
 ) -> list[tuple[int, Mapping[str, Any]]]:
@@ -970,6 +1001,9 @@ def _read_snapshot(
         "generationJobs": [document for _, document in jobs],
         "directions": directions,
     }
+    turns = _turns(inputs.turns, inputs.path)
+    if turns:
+        snapshot["turns"] = turns
     if inputs.queued_submissions:
         snapshot["queuedSubmissions"] = [
             _queued_submission(entry) for entry in inputs.queued_submissions

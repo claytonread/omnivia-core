@@ -997,6 +997,10 @@ class ConversationSnapshotInputs:
     #: site changes.
     tool_calls: tuple[ChatToolCall, ...] = ()
     tool_calls_truncated: bool = False
+    #: B1 (R151.D9). This conversation's turns, bounded, read in the SAME revision
+    #: window: a turn and the message it produced share a generation job, which is
+    #: how a reader attributes a turn's tool calls to that message.
+    turns: tuple[ChatTurn, ...] = ()
     #: R151.D3: the selected path's open queue pause, read in this same window.
     queue_pause: QueuePause | None = None
 
@@ -5063,6 +5067,23 @@ def _chat_turn_step_from_row(row: tuple[Any, ...]) -> ChatTurnStep:
     )
 
 
+def read_chat_turns_for_conversation(
+    connection: sqlite3.Connection, *, workspace_id: str, conversation_id: str
+) -> tuple[ChatTurn, ...]:
+    """Every Turn of one Conversation, oldest first.
+
+    B1 (R151.D9): a snapshot states which Message each Turn produced, so a reader can
+    attribute a turn's tool calls to the message they belong to. Bounded by the caller.
+    """
+    rows = connection.execute(
+        f"SELECT {_CHAT_TURN_COLUMNS} FROM omnivia_chat_turns "
+        "WHERE workspace_id = ? AND conversation_id = ? "
+        "ORDER BY created_at_us ASC, turn_id ASC",
+        (workspace_id, conversation_id),
+    ).fetchall()
+    return tuple(_chat_turn_from_row(row) for row in rows)
+
+
 def read_chat_turn_steps(
     connection: sqlite3.Connection, *, workspace_id: str, turn_id: str
 ) -> tuple[ChatTurnStep, ...]:
@@ -5715,6 +5736,11 @@ def read_conversation_snapshot_inputs(
                 generation_job_ids_truncated=len(job_ids) > _BRANCH_JOB_SNAPSHOT_LIMIT,
                 queued_submissions=queue_rows[:_QUEUE_SNAPSHOT_LIMIT],
                 queued_submissions_truncated=len(queue_rows) > _QUEUE_SNAPSHOT_LIMIT,
+                turns=read_chat_turns_for_conversation(
+                    connection,
+                    workspace_id=conversation.workspace_id,
+                    conversation_id=conversation.conversation_id,
+                ),
                 queue_pause=(
                     None
                     if branch is None

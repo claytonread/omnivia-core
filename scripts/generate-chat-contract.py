@@ -75,6 +75,14 @@
 #     run present) and three invalid -- 65 states past the bound, a step carrying an
 #     `arguments` member, and `sequence: 0`. Counts move 279 -> 283 (valid 107 -> 108,
 #     invalid 172 -> 175).
+#   queries.schema.json#/$defs/ConversationSnapshotResult -- an optional `turns` member (B1,
+#     R151.D9): one entry per chat Turn naming the Message it produced, so a reader can
+#     attribute a turn's tool calls to that message. Derived from the turn and message rows'
+#     shared generation job, so under a retry the attribution is job-level and each entry
+#     says so by carrying `generationJobId`. Bounded at 256; absent means Core stated no
+#     turns. The relation is published HERE rather than on `Message`, which is the canonical
+#     graph node REF-042 governs and not this track's to widen. Optional and compatible:
+#     every document that validated before still validates, and no fixture is invalidated.
 #     queries.schema.json#/$defs/BranchPathResult.generationJobIds gains a
 #     description stating what it always meant to publish -- the selected
 #     branch's complete durable job projection, not merely the ids the path's
@@ -568,7 +576,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "6c8d62b5c61d39e9eaa77f21b16e1a8d2210a671ed744de9ccf5835b5f01c5c5"
+    "0b3dbd693e517c5189934e7b9aa56557fd85639d85ba9c5aefbb43899a3d5321"
 )
 
 

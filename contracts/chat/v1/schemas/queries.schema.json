@@ -511,6 +511,21 @@
       "additionalProperties": false,
       "required": ["conversation", "directions", "generationJobs", "path", "viewState"],
       "properties": {
+      "turns": {
+        "type": "array",
+        "description": "B1 (R151.D9): which Message each chat Turn produced, so a reader can attribute a turn's tool calls to the message it belongs to. Derived from the rows' shared generation job, so under a retry that re-ran work the attribution is job-level, not attempt-level. Absent means Core stated no turns for this snapshot.",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["turnId", "messageId"],
+          "properties": {
+            "turnId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+            "messageId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/MessageId" },
+            "generationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" }
+          }
+        },
+        "maxItems": 256
+      },
         "conversation": { "$ref": "https://contracts.omnivia.dev/chat/v1/graph.schema.json#/$defs/Conversation" },
         "path": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/BranchPathResult" },
         "branch": {

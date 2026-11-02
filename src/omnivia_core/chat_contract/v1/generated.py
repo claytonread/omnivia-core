@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '6c8d62b5c61d39e9eaa77f21b16e1a8d2210a671ed744de9ccf5835b5f01c5c5'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '0b3dbd693e517c5189934e7b9aa56557fd85639d85ba9c5aefbb43899a3d5321'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (

@@ -1,0 +1,50 @@
+"""B1 (R151.D9): a snapshot states which Message each Turn produced.
+
+The relation exists in storage -- a turn and the message it produced share a generation
+job -- and is published so a reader can attribute a turn's tool calls to that message.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from omnivia_core_runtime.service.chat_snapshot import TOOL_TURN_LINK_MAX, _turns
+
+
+def _message(message_id: str, job_id: str | None) -> SimpleNamespace:
+    return SimpleNamespace(message_id=message_id, generation_job_id=job_id)
+
+
+def _turn(turn_id: str, job_id: str) -> SimpleNamespace:
+    return SimpleNamespace(turn_id=turn_id, generation_job_id=job_id)
+
+
+def test_each_turn_names_the_message_it_produced() -> None:
+    path = [_message("msg-user", None), _message("msg-assistant", "job-1")]
+    assert _turns([_turn("turn-1", "job-1")], path) == [
+        {"turnId": "turn-1", "messageId": "msg-assistant", "generationJobId": "job-1"}
+    ]
+
+
+def test_a_turn_whose_message_is_not_on_the_path_states_nothing() -> None:
+    # An older attempt's turn, whose message was superseded: absent, never attributed
+    # to whichever message happens to be there.
+    path = [_message("msg-assistant", "job-1")]
+    assert _turns([_turn("turn-old", "job-other")], path) == []
+
+
+def test_two_attempts_of_one_job_name_the_same_message_and_say_so() -> None:
+    # A retry re-runs under the SAME job, so this is job-level attribution: both turns
+    # are stated, and neither is presented as the attempt that survived.
+    path = [_message("msg-assistant", "job-1")]
+    assert [entry["turnId"] for entry in _turns([_turn("turn-a", "job-1"), _turn("turn-b", "job-1")], path)] == [
+        "turn-a",
+        "turn-b",
+    ]
+
+
+def test_no_turns_states_no_member_and_the_bound_is_enforced() -> None:
+    assert _turns((), [_message("msg-assistant", "job-1")]) == []
+    path = [_message("msg-assistant", "job-1")]
+    turns = [_turn(f"turn-{index}", "job-1") for index in range(TOOL_TURN_LINK_MAX + 5)]
+    assert len(_turns(turns, path)) == TOOL_TURN_LINK_MAX
