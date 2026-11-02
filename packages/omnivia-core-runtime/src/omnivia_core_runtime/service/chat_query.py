@@ -474,7 +474,10 @@ def _message_page(
     the same bounded reply a snapshot keeps to; `nextCursor` continues further back. A
     message's ancestors are the same on every branch that holds it, so the anchor is
     proved to be in this conversation, and the branch names where an anchorless page
-    starts. Messages are projected exactly as the snapshot projects its path.
+    starts. The visibility rule is `DescendantsQuery`'s: the message a page starts from
+    -- the anchor, the head or the cursor's next message -- and every ancestor above it
+    must be accessible, or the page is the one constant `not_found`, so a path is whole
+    or nothing; internal parts are dropped.
     """
     if query["direction"] != "before":
         raise _invalid("direction", "is served only as 'before': a snapshot always ends at the head")
@@ -493,6 +496,17 @@ def _message_page(
     _require_conversation(connection, context, conversation_id)
     branch = read_branch(connection, workspace_id=context.workspace_id, branch_id=query["branchId"])
     if branch is None or branch.conversation_id != conversation_id or branch.state == "tombstoned":
+        raise _not_found()
+    start = after[0] if after is not None else anchor or branch.current_head_message_id
+    if (
+        read_message_ancestry_accessible(
+            connection,
+            workspace_id=context.workspace_id,
+            conversation_id=conversation_id,
+            message_id=start,
+        )
+        is not True
+    ):
         raise _not_found()
     if after is not None:
         next_id: str | None = after[0]
@@ -519,9 +533,9 @@ def _message_page(
         )
         if message is None:
             raise _internal()
+        parts = read_message_parts(connection, workspace_id=context.workspace_id, message_id=next_id)
         document = message_document(
-            message,
-            read_message_parts(connection, workspace_id=context.workspace_id, message_id=next_id),
+            message, tuple(part for part in parts if part.visibility != "internal")
         )
         room -= len(canonical_bytes(document)) + 1
         if room < 0:

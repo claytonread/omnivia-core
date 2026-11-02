@@ -8,8 +8,14 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
+from omnivia_core_runtime.service.local_control import (
+    LOCAL_CONTROL_FIELD,
+    LOCAL_CONTROL_VERSION,
+    LocalControlKind,
+)
 from omnivia_core_runtime.service.operations import success
 from omnivia_core_runtime.service.ovc1 import (
     HEADER_BYTES,
@@ -200,6 +206,83 @@ def test_a_reply_too_large_for_one_frame_is_a_typed_refusal_not_a_dropped_connec
     assert response.metadata.request_id == "req-big"
     assert response.error.code == "size_limit_exceeded"
     assert response.error.message == "the reply is larger than one OVC1 frame can carry"
+
+
+_BIG_REQUEST = {
+    "input": {},
+    "metadata": {
+        "api_version": "1.2",
+        "client": {"id": "test-client", "version": "1.0.0"},
+        "correlation_id": "corr-big",
+        "purpose": "test",
+        "request_id": "req-big",
+        "required_capabilities": [],
+        "scopes": [],
+        "trace_id": "trace-big",
+        "workspace_id": "workspace-1",
+    },
+    "operation": "memory.get",
+}
+
+
+class _Authenticated:
+    def __init__(self, result: dict[str, Any]) -> None:
+        self.result = result
+
+    def dispatch(self, credential: str, request: RequestEnvelope) -> SuccessResponseEnvelope:
+        response = success(request, self.result)
+        assert isinstance(response, SuccessResponseEnvelope)
+        return response
+
+
+def _round_trip(socket_path: Path, document: dict[str, Any], **server: Any) -> dict[str, Any]:
+    endpoint = LocalEndpoint(EndpointScheme.UNIX, str(socket_path))
+    with LocalSocketServer(endpoint=endpoint, **server):
+        client = _connect(socket_path)
+        try:
+            client.sendall(encode_frame(document))
+            return decode_frame(_receive_frame(client))
+        finally:
+            client.close()
+
+
+def test_an_application_call_reply_too_large_is_typed_inside_its_control_result(
+    socket_path: Path,
+) -> None:
+    """R151.L8 refute: the authenticated control path gets the same net."""
+    control = {
+        LOCAL_CONTROL_FIELD: LOCAL_CONTROL_VERSION,
+        "kind": LocalControlKind.APPLICATION_CALL.value,
+        "credential": "a" * 43,
+        "request": _BIG_REQUEST,
+    }
+    answer = _round_trip(
+        socket_path,
+        control,
+        router=_router(),
+        authenticated=_Authenticated({"text": "x" * MAXIMUM_JSON_BYTES}),
+    )
+    response = ErrorResponseEnvelope.from_wire(answer["result"]["response"])
+    assert response.metadata.request_id == "req-big"
+    assert (response.error.code, response.error.message) == (
+        "size_limit_exceeded",
+        "the reply is larger than one OVC1 frame can carry",
+    )
+
+
+def test_a_reply_the_frame_cannot_encode_is_not_called_too_large(socket_path: Path) -> None:
+    deep: Any = []
+    for _ in range(70):
+        deep = [deep]
+
+    def unencodable(request: RequestEnvelope) -> SuccessResponseEnvelope:
+        response = success(request, {"deep": deep})
+        assert isinstance(response, SuccessResponseEnvelope)
+        return response
+
+    answer = _round_trip(socket_path, _BIG_REQUEST, router=_router(unencodable))  # type: ignore[arg-type]
+    response = ErrorResponseEnvelope.from_wire(answer)
+    assert (response.metadata.request_id, response.error.code) == ("req-big", "internal_non_recoverable")
 
 
 @pytest.mark.skipif(

@@ -65,6 +65,7 @@ from omnivia_core.contracts.v1 import (
     ERROR_CODE_INVALID_REQUEST,
     ERROR_CODE_NOT_FOUND,
     ERROR_CODE_SIZE_LIMIT_EXCEEDED,
+    ContractSemanticError,
 )
 from omnivia_core.contracts.v1.canonical_json import canonical_bytes
 from omnivia_core.contracts.v1.generated import (
@@ -980,21 +981,36 @@ def _bound_path(snapshot: dict[str, Any], *, more_before: bool) -> None:
     measured first, with the whole path's feedback as an upper bound, and the messages
     fill what is left, newest first; the head is always kept. A path that lost older
     messages -- to this budget, or to the 1024-message read -- says so with
-    `pathTruncated`, and its first message's `parentMessageId` is where a
-    `MessagePageQuery` continues. Never a partial message: a head that cannot fit is
+    `pathTruncated`, and a `MessagePageQuery` anchored on its first message's
+    `messageId` reads what lies before it. Never a partial message: a head that cannot fit is
     a typed refusal.
     """
     messages = snapshot["path"]["messages"]
     snapshot["path"]["messages"] = []
-    room = REPLY_BUDGET_BYTES - len(canonical_bytes(snapshot)) - len(b',"pathTruncated":true')
+    unencodable = False
+    try:
+        room = REPLY_BUDGET_BYTES - len(canonical_bytes(snapshot)) - len(b',"pathTruncated":true')
+    except ContractSemanticError:
+        unencodable = True
+        room = 0
+    if unencodable:
+        # Stored before parts were held to the frame's JSON domain: never a dropped
+        # connection and never a guess -- the one projection-defect refusal.
+        raise _internal()
     if room <= 0:
         raise OperationError(ERROR_CODE_SIZE_LIMIT_EXCEEDED, _MESSAGE_SNAPSHOT_TOO_LARGE)
     kept = 0
     for message in reversed(messages):
-        room -= len(canonical_bytes(message)) + 1  # its separating comma
+        try:
+            room -= len(canonical_bytes(message)) + 1  # its separating comma
+        except ContractSemanticError:
+            unencodable = True
+            break
         if room < 0:
             break
         kept += 1
+    if unencodable:
+        raise _internal()
     if kept == 0:
         raise OperationError(ERROR_CODE_SIZE_LIMIT_EXCEEDED, _MESSAGE_PATH_TOO_LARGE)
     snapshot["path"]["messages"] = messages[len(messages) - kept :]

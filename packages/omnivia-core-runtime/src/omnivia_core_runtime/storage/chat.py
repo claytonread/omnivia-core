@@ -68,6 +68,8 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError, to_canonical_json
+from omnivia_core.contracts.v1 import ContractSemanticError
+from omnivia_core.contracts.v1.canonical_json import canonical_bytes
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.storage.connection import StorageError, authorised
@@ -267,6 +269,26 @@ def _reject_json_constant(token: str) -> Any:
     raise StorageError(
         f"a stored chat JSON value contains the non-finite constant {token!r}"
     )
+
+
+#: R151.L8: every reply that carries a part (a snapshot, a message page, an event)
+#: nests its payload inside its own envelope, and one OVC1 frame admits JCS only to
+#: depth 64 and only binary64 numbers. A part payload is stored only if it still
+#: encodes with this many levels of envelope around it, so no stored part can make a
+#: reply unencodable -- the conversation it sits in would never read again.
+REPLY_NESTING_HEADROOM: Final = 16
+
+
+def frame_safe_payload(payload: Mapping[str, Any]) -> bool:
+    """Whether a part payload encodes inside any reply envelope (R151.L8)."""
+    nested: Any = dict(payload)
+    for _ in range(REPLY_NESTING_HEADROOM):
+        nested = [nested]
+    try:
+        canonical_bytes(nested)
+    except ContractSemanticError:
+        return False
+    return True
 
 
 def _canonical_json_object(value: Mapping[str, Any]) -> str:
@@ -1102,6 +1124,10 @@ class ChatWriter:
         created_at_us: int,
         provenance: str | None = None,
     ) -> None:
+        if not frame_safe_payload(payload):
+            raise StorageError(
+                "a message part payload nests too deeply, or holds a number, for a reply to carry"
+            )
         self.connection.execute(
             "INSERT INTO omnivia_chat_message_parts "
             "(workspace_id, conversation_id, message_id, part_id, part_index, "

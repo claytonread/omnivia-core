@@ -527,7 +527,7 @@
         },
         "pathTruncated": {
           "type": "boolean",
-          "description": "Present and true when older Messages on the selected path were left out of `path.messages` (R151.L8): to keep the whole snapshot within one bounded reply, measured as the canonical JSON the reply frame carries, or past the 1024-message read. The newest Messages are kept and the head always is; a Message is never shortened. `path.messages[0].parentMessageId` is where a `MessagePageQuery` (`direction: \"before\"`) continues, and `messageFeedback` covers only the Messages included. Absent when the path is complete. A head Message too large for one reply is refused as `size_limit_exceeded`, and selecting or creating another branch is the way back into the conversation."
+          "description": "Present and true when older Messages on the selected path were left out of `path.messages` (R151.L8): to keep the whole snapshot within one bounded reply, measured as the canonical JSON the reply frame carries, or past the 1024-message read. The newest Messages are kept and the head always is; a Message is never shortened. a `MessagePageQuery` (`direction: \"before\"`) anchored on `path.messages[0].messageId` reads the Messages before it, and `messageFeedback` covers only the Messages included. Absent when the path is complete. A head Message too large for one reply is refused as `size_limit_exceeded`, and selecting or creating another branch is the way back into the conversation."
         },
         "toolCallsTruncated": {
           "type": "boolean",
@@ -553,7 +553,7 @@
     },
     "MessagePageQuery": {
       "title": "MessagePageQuery",
-      "description": "Stable-anchor Message and Message Part paging (Chat technical delivery specification §10). `anchorMessageId` absent means page from the branch head. Core serves it on `chat.query` with `direction: \"before\"` only (R151.L8): a snapshot always ends at the head, so what a reader can be missing is what lies before its first message. A page is the messages strictly before the anchor (or from the head), walked through `parentMessageId` and returned oldest first, at most `pageSize` and within one bounded reply; `nextCursor` continues further back. `after` is refused as `invalid_request`.",
+      "description": "Stable-anchor Message and Message Part paging (Chat technical delivery specification §10). `anchorMessageId` absent means page from the branch head. Core serves it on `chat.query` with `direction: \"before\"` only (R151.L8): a snapshot always ends at the head, so what a reader can be missing is what lies before its first message. A page is the messages strictly before the anchor (or from the head), walked through `parentMessageId` and returned oldest first, at most `pageSize` and within one bounded reply; `nextCursor` continues further back. `after` is refused as `invalid_request`. The visibility rule is `DescendantsQuery`'s: the Message a page starts from (the anchor, the head or the cursor's next Message) and every ancestor above it must be accessible -- not tombstoned, not `internal` -- or the page is `not_found`; internal parts are dropped.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "branchId", "conversationId", "direction", "pageSize", "requestId", "workspaceId"],

@@ -18,11 +18,14 @@ import test_application_audit_idempotency_migration as m1
 import test_chat_offline_queue as gb05
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.storage import chat
+from omnivia_core_runtime.storage.connection import StorageError
 from test_chat_offline_queue import owned, seeded
 from test_chat_queue_pause import SENT_JOB, _answer, _error, _send, _status
 from test_chat_submit_message_resolver import (
+    BASE_US,
     CONVERSATION_ID,
     PRINCIPAL,
+    ROOT_MESSAGE_ID,
     WORKSPACE_ID,
     _snapshot_schema_errors,
 )
@@ -85,3 +88,23 @@ def test_a_stored_reason_is_stated_from_the_vocabulary_or_as_unknown(
             (stored, SENT_JOB),
         )
     assert _job(seeded, f"req-l8-{stored}")["failureReason"] == stated
+
+
+def test_the_part_writer_refuses_a_payload_no_reply_can_carry(seeded: m1.Owned) -> None:
+    """The one place every part is written, provider output included (L8 refute)."""
+    with pytest.raises(StorageError), chat.chat_writer(
+        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation
+    ) as writer:
+        writer.append_message_part(
+            part_id="part-l8-inexact",
+            message_id=ROOT_MESSAGE_ID,
+            conversation_id=CONVERSATION_ID,
+            part_index=99,
+            part_type="x.probe",
+            schema_version=1,
+            visibility="standard",
+            payload={"n": 2**53 + 1},
+            content_hash="sha256:" + "0" * 64,
+            created_at_us=BASE_US + 3,
+            provenance="human",
+        )

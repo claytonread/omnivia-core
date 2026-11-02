@@ -154,6 +154,7 @@ from omnivia_core_runtime.storage.chat import (
     Draft,
     QueuedSubmission,
     StaleVersion,
+    frame_safe_payload,
     read_active_draft,
     read_active_queue_for_actor,
     read_actor_view_state,
@@ -911,6 +912,11 @@ def _part(item: object, index: int) -> tuple[_Part, str]:
     if "payload" not in item:
         raise _invalid(f"{field}.payload", "is required")
     payload, document = _canonical(item["payload"], f"{field}.payload")
+    if not frame_safe_payload(payload):
+        raise _invalid(
+            f"{field}.payload",
+            "nests too deeply, or holds a number, for a reply to carry (R151.L8)",
+        )
     # A REGISTERED family must match its registered shape. An unregistered type
     # is passed through exactly as before: `MessagePart.type` is an open code by
     # contract and an unrecognised one decodes to the inert fallback, so

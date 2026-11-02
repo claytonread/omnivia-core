@@ -1058,3 +1058,16 @@ def test_a_message_page_cursor_is_bound_to_its_anchor(db: sqlite3.Connection) ->
     assert _refusal(db, MESSAGE_PAGE, _page_query(anchorMessageId="m-amend-two", pageSize=1, cursor=cursor)).code == (
         "invalid_request"
     )
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    ["m-hidden-child", "m-tomb-child", "m-tomb", "m-internal"],
+    ids=["internal-ancestor", "tombstoned-ancestor", "tombstoned-anchor", "internal-anchor"],
+)
+def test_a_message_page_over_an_inaccessible_path_is_the_one_not_found(
+    db: sqlite3.Connection, anchor: str
+) -> None:
+    """DescendantsQuery's rule (L8 refute): a path is whole or nothing."""
+    error = _refusal(db, MESSAGE_PAGE, _page_query(branchId="br-main", anchorMessageId=anchor))
+    assert (error.code, error.message) == ("not_found", _refusal(db, BRANCH_LIST, _query(BRANCH_LIST, conversationId="conv-unknown")).message)

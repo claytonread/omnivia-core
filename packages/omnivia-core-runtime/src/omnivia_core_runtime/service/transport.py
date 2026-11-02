@@ -41,6 +41,7 @@ from typing import Any, Protocol, Self
 
 from omnivia_core.contracts.v1 import (
     DEFAULT_RETRY_CLASSIFICATION,
+    ERROR_CODE_INTERNAL_NON_RECOVERABLE,
     ERROR_CODE_SIZE_LIMIT_EXCEEDED,
     ContractDecodeError,
     RequestEnvelope,
@@ -68,6 +69,7 @@ from omnivia_core_runtime.service.ovc1 import (
     MAGIC,
     MAXIMUM_JSON_BYTES,
     OVC1Error,
+    canonical_json_bytes,
     decode_frame,
     encode_frame,
 )
@@ -653,31 +655,41 @@ def _refuse_live_endpoint(endpoint: LocalEndpoint) -> TransportError:
 # --- the service side ---------------------------------------------------------
 
 _REPLY_TOO_LARGE = "the reply is larger than one OVC1 frame can carry"
+_REPLY_UNENCODABLE = "the reply is not JSON one OVC1 frame can carry"
 
 
 def _encode_reply(document: Mapping[str, Any], payload: Mapping[str, Any]) -> bytes:
-    """The reply frame; a reply too large for one frame is a typed refusal (R151.L8).
+    """The reply frame; one that cannot be framed is a typed refusal (R151.L8).
 
     Every read is meant to bound itself before it gets here, so this is the net under
-    them: the caller gets `size_limit_exceeded` for its own request, never a dropped
-    connection it can only read as a transport failure. A document that is not an
-    Application request (a probe or a local control) has no such envelope, so its
-    oversized reply still fails as before.
+    them: the caller gets a typed answer to its own request -- `size_limit_exceeded`
+    when the reply is too large, `internal_non_recoverable` when it is not JSON the
+    frame admits -- never a dropped connection it can only read as a transport
+    failure. An `application.call` control gets the same answer inside its control
+    result. A probe or another control has no request envelope, so its unframeable
+    reply still fails as before.
     """
     try:
         return encode_frame(payload)
+    except OVC1Error as error:
+        refused = error
+    try:
+        canonical_json_bytes(payload)
+        code, message = ERROR_CODE_SIZE_LIMIT_EXCEEDED, _REPLY_TOO_LARGE
     except OVC1Error:
-        request = codec.decode_request(document)
-        return encode_frame(
-            codec.encode_response(
-                failure(
-                    request,
-                    ERROR_CODE_SIZE_LIMIT_EXCEEDED,
-                    _REPLY_TOO_LARGE,
-                    retry_class=DEFAULT_RETRY_CLASSIFICATION[ERROR_CODE_SIZE_LIMIT_EXCEEDED],
-                )
-            )
+        code, message = ERROR_CODE_INTERNAL_NON_RECOVERABLE, _REPLY_UNENCODABLE
+    call = is_local_control(document)
+    if call and document.get("kind") != LocalControlKind.APPLICATION_CALL.value:
+        raise refused
+    request = codec.decode_request(dict(document["request"]) if call else document)
+    response = codec.encode_response(
+        failure(request, code, message, retry_class=DEFAULT_RETRY_CLASSIFICATION[code])
+    )
+    if call:
+        response = control_result_document(
+            LocalControlKind.APPLICATION_CALL, {"response": response}
         )
+    return encode_frame(response)
 
 
 @dataclass

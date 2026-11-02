@@ -8,14 +8,15 @@ shortened: one too large for any reply is a typed `size_limit_exceeded`.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
-from omnivia_core_runtime.service import chat_snapshot
+from omnivia_core_runtime.service import chat_snapshot, chat_submit
 from omnivia_core_runtime.service.chat_snapshot import REPLY_BUDGET_BYTES
 from omnivia_core_runtime.service.operations import OperationError
 from omnivia_core_runtime.service.ovc1 import MAXIMUM_JSON_BYTES, encode_frame
-from omnivia_core_runtime.storage.chat import MessageFeedback
+from omnivia_core_runtime.storage.chat import MessageFeedback, frame_safe_payload
 from test_chat_snapshot import (
     BASE_US,
     CONVERSATION_ID,
@@ -135,3 +136,28 @@ def test_a_snapshot_already_over_budget_without_messages_is_a_typed_refusal(
         _snapshot(monkeypatch, _Store({}), _inputs(**_chain(1, text_bytes=1)))
     assert refused.value.code == "size_limit_exceeded"
     assert "before any message is added" in refused.value.message
+
+
+# --- L8 refute: what the frame cannot encode is never stored, and never drops a reply ---
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"n": 2**53 + 1}, {"deep": json.loads("[" * 60 + "]" * 60)}],
+    ids=["inexact-integer", "too-deep"],
+)
+def test_a_part_payload_a_reply_cannot_carry_is_refused_where_it_is_written(payload: dict[str, Any]) -> None:
+    assert not frame_safe_payload(payload)
+    with pytest.raises(OperationError) as refused:
+        chat_submit._part({"type": "x.probe", "payload": payload}, 0)
+    assert refused.value.code == "invalid_request"
+    assert frame_safe_payload({"deep": json.loads("[" * 40 + "]" * 40)})
+
+
+def test_a_stored_part_no_reply_can_encode_is_a_typed_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    chain = _chain(2, text_bytes=1)
+    head = chain["path"][-1].message_id
+    chain["parts_by_message_id"][head] = (_part(head, 0, payload={"n": 2**53 + 1}),)
+    with pytest.raises(OperationError) as refused:
+        _snapshot(monkeypatch, _Store({}), _inputs(**chain))
+    assert refused.value.code == "internal_non_recoverable"
