@@ -184,6 +184,8 @@ def _walk(node: object) -> Iterator[dict[str, object]]:
 def test_the_validation_metadata_covers_every_bounded_record() -> None:
     schemas = generator.extract_validation_schemas()
     assert set(generator.VALIDATION_ROOTS) == {
+        "AttachmentListQuery",
+        "AttachmentListResult",
         "BranchListQuery",
         "BranchListResult",
         "ChatEvent",

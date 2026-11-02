@@ -2,8 +2,9 @@
 
 Only files not yet bound to a message count toward the 64-file cap; the message's own
 commit binds its files, which are then never released or expired; abandoned, unheld
-stages expire under one declared backstop; and an existing workspace upgrades with its
-sent files bound and everything else as it was.
+stages expire under one declared backstop; an existing workspace upgrades with its
+sent files bound and everything else as it was; and `AttachmentListQuery` states each of
+the caller's files with its lifecycle, holders and a current availability check.
 """
 
 from __future__ import annotations
@@ -19,13 +20,19 @@ import test_chat_attachment_submission as sub
 import test_chat_attachments as att
 import test_chat_offline_queue as gb05
 import test_chat_text_transport_migration as t34
+import test_v06_5_s0_mutation_foundation as s0
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import FakeClock
+from omnivia_core_runtime.service.application import CHAT_FAMILY_PURPOSES
+from omnivia_core_runtime.service.chat_generation_executor import _attachment_file_part
+from omnivia_core_runtime.service.chat_query import resolve_chat_query
+from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.service.runner import ServiceRunner, ServiceSettings
 from omnivia_core_runtime.service.versions import SERVER_VERSION
 from omnivia_core_runtime.service.workspace_init import initialise_workspace
 from omnivia_core_runtime.storage import chat, chat_attachments
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
+from omnivia_core_runtime.workspace.blob_publication import blob_path
 from test_chat_attachments import _ref, _refused, _seed_file
 from test_chat_offline_queue import owned, seeded
 from test_chat_submit_message_resolver import (
@@ -36,7 +43,9 @@ from test_chat_submit_message_resolver import (
     WORKSPACE_ID,
 )
 
-from omnivia_core.contracts.v1 import SuccessResponseEnvelope
+from omnivia_core.chat_contract.v1.codec import validate_chat_query_result
+from omnivia_core.contracts.v1 import SuccessResponseEnvelope, get_operation_metadata
+from omnivia_core.contracts.v1.generated import ChatQueryInput
 
 __all__ = ["owned", "seeded"]  # re-exported fixtures
 
@@ -81,6 +90,11 @@ def test_only_unbound_files_count_toward_the_cap_and_a_send_binds_its_own(svc: A
         == 62
     )
     assert isinstance(sub._stage(svc, "file-cap-extra", command_id="cmd-stage-extra-2"), SuccessResponseEnvelope)
+
+    # Restaging a removed file follows the same rule: 62 unbound plus 2 bound is under the cap.
+    assert isinstance(sub._remove(svc, "file-cap-2", command_id="cmd-remove-cap-2"), SuccessResponseEnvelope)
+    assert isinstance(sub._stage(svc, "file-cap-2", command_id="cmd-restage-cap-2"), SuccessResponseEnvelope)
+    assert _row(svc, "file-cap-2").lifecycle == "active"
 
 
 def _expire(service: Any, now_us: int, **scope: str) -> int:
@@ -186,6 +200,10 @@ def test_0082_binds_an_existing_workspaces_sent_files_and_leaves_the_rest_as_the
                 for name in ("sent", "drafted", "loose"):
                     att._raw_stage(service, f"file-{name}", revision=files[name], digest=digests[name])
                 att._raw_stage(service, "file-released", revision=files["released"], digest=digests["released"])
+                # Another actor's stage of the file the principal sent: their message, not this one.
+                att._raw_stage(
+                    service, "file-sent", revision=files["sent"], digest=digests["sent"], actor_id="actor-other"
+                )
                 holder.connection.execute(
                     "UPDATE omnivia_chat_staged_attachments SET state = 'removed', version = 2, "
                     "updated_at_us = ?, removed_at_us = ? WHERE attachment_reference_id = 'file-released'",
@@ -241,6 +259,10 @@ def test_0082_binds_an_existing_workspaces_sent_files_and_leaves_the_rest_as_the
             "released": "removed",
         }
         assert rows["sent"].bound_at_us == committed
+        others = upgraded.connection.execute(
+            "SELECT state, bound_at_us FROM omnivia_chat_staged_attachments WHERE actor_id = 'actor-other'"
+        ).fetchall()
+        assert others == [("active", None)]
         assert all(row.expired_at_us is None for row in rows.values())
         assert (
             chat_attachments.count_active_staged_attachments(
@@ -249,5 +271,186 @@ def test_0082_binds_an_existing_workspaces_sent_files_and_leaves_the_rest_as_the
             == 2
         )
         _refused(att._remove(service, "file-sent", command_id="cmd-remove-sent"), "conflict")
+
+        # L1 on upgraded data: the message still resolves a file an older client released.
+        root = chat.read_message(
+            upgraded.connection, workspace_id=WORKSPACE_ID, conversation_id=CONVERSATION_ID, message_id=ROOT_MESSAGE_ID
+        )
+        assert root is not None
+        released = {"attachmentReference": {"referenceId": "file-released", "sourceRevision": files["released"]}}
+        assert _attachment_file_part(
+            upgraded.connection, message=root, payload=released, current=True, blobs_root=service.layout.blobs_path
+        ) == {"kind": "file", "attachmentReference": released["attachmentReference"]}
+
+        # Where Platform reads the classification after the upgrade.
+        assert {
+            entry["attachmentReference"]["referenceId"]: (entry["lifecycle"], entry["availability"], entry["draftIds"])
+            for entry in _listed(service)["attachments"]
+        } == {
+            "file-drafted": ("active", "available", ["draft-d7-holder"]),
+            "file-loose": ("active", "available", []),
+            "file-released": ("removed", "removed", []),
+            "file-sent": ("bound", "available", []),
+        }
     finally:
         upgraded.connection.close()
+
+
+# --- AttachmentListQuery: the scoped read Platform reconciles against ------------------
+
+_LIST = "AttachmentListQuery"
+
+
+def _list(service: Any, request_id: str = "req-attachment-list", **fields: Any) -> Any:
+    query = {
+        "requestId": request_id,
+        "workspaceId": WORKSPACE_ID,
+        "actorId": PRINCIPAL,
+        "conversationId": CONVERSATION_ID,
+        "pageSize": 200,
+        **fields,
+    }
+    return att._dispatcher(service).dispatch(
+        s0.envelope_for(
+            get_operation_metadata("chat.query"),
+            operation_input={"query_name": _LIST, "query": query},
+            request_id=request_id,
+            workspace_id=WORKSPACE_ID,
+            purpose=CHAT_FAMILY_PURPOSES["chat.query"],
+        )
+    )
+
+
+def _listed(service: Any, **fields: Any) -> dict[str, Any]:
+    response = _list(service, **fields)
+    assert isinstance(response, SuccessResponseEnvelope), response
+    assert response.result["query_name"] == _LIST
+    result = json.loads(json.dumps(response.result["query_result"]))
+    validate_chat_query_result(_LIST, result)
+    return result
+
+
+def _summary(name: str, revision: str, lifecycle: str, availability: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "attachmentReference": {"referenceId": name, "sourceRevision": revision},
+        "lifecycle": lifecycle,
+        "availability": availability,
+        "draftIds": [],
+        "queuedSubmissionIds": [],
+        **extra,
+    }
+
+
+def test_the_attachment_list_states_each_files_lifecycle_holders_and_availability(svc: Any) -> None:
+    names = ("expired", "drafted", "loose", "missing", "queued", "removed", "revoked", "sent")
+    revision = {name: _seed_file(svc, f"file-{name}", name.encode()) for name in names}
+    assert isinstance(sub._stage(svc, "file-expired", command_id="cmd-stage-expired"), SuccessResponseEnvelope)
+    assert _expire(svc, _row(svc, "file-expired").updated_at_us + chat_attachments.STAGING_EXPIRY_US) == 1
+    for name in names[1:]:
+        assert isinstance(sub._stage(svc, f"file-{name}", command_id=f"cmd-stage-{name}"), SuccessResponseEnvelope)
+    assert isinstance(att._save_with(svc, [_ref("file-drafted", revision["drafted"])]), SuccessResponseEnvelope)
+    assert isinstance(sub._enqueue(svc, [_ref("file-queued", revision["queued"])]), SuccessResponseEnvelope)
+    assert isinstance(sub._submit(svc, [_ref("file-sent", revision["sent"])]), SuccessResponseEnvelope)
+    assert isinstance(sub._remove(svc, "file-removed", command_id="cmd-remove-removed"), SuccessResponseEnvelope)
+    att._tombstone(svc, "file-revoked")
+    blob_path(svc.layout.blobs_path, att._digest(b"missing")).unlink()
+    (queued_id,) = svc.connection.execute(
+        "SELECT queued_submission_id FROM omnivia_chat_queued_submissions"
+    ).fetchone()
+
+    def available(name: str, lifecycle: str = "active", **extra: Any) -> dict[str, Any]:
+        return _summary(
+            f"file-{name}", revision[name], lifecycle, "available",
+            mediaType="text/plain", sizeBytes=len(name.encode()), **extra,
+        )
+
+    assert _listed(svc) == {
+        "attachments": [
+            available("drafted", draftIds=[att.DRAFT_ID]),
+            _summary("file-expired", revision["expired"], "expired", "expired"),
+            available("loose"),
+            _summary("file-missing", revision["missing"], "active", "not_found"),
+            available("queued", queuedSubmissionIds=[queued_id]),
+            _summary("file-removed", revision["removed"], "removed", "removed"),
+            _summary("file-revoked", revision["revoked"], "active", "revoked"),
+            available("sent", "bound"),
+        ],
+        "hasMore": False,
+    }
+    by_lifecycle = {
+        lifecycle: [entry["attachmentReference"]["referenceId"] for entry in _listed(svc, lifecycle=lifecycle)["attachments"]]
+        for lifecycle in ("active", "bound", "removed", "expired")
+    }
+    assert by_lifecycle == {
+        "active": ["file-drafted", "file-loose", "file-missing", "file-queued", "file-revoked"],
+        "bound": ["file-sent"],
+        "removed": ["file-removed"],
+        "expired": ["file-expired"],
+    }
+
+
+def test_attachment_pages_cover_every_file_once_and_the_cursor_is_bound_to_its_filter(svc: Any) -> None:
+    for index in range(5):
+        _seed_file(svc, f"file-page-{index}", f"page {index}".encode())
+        assert isinstance(sub._stage(svc, f"file-page-{index}", command_id=f"cmd-stage-page-{index}"), SuccessResponseEnvelope)
+    pages, cursor = [], None
+    while True:
+        result = _listed(svc, pageSize=2, **({} if cursor is None else {"cursor": cursor}))
+        pages.append([entry["attachmentReference"]["referenceId"] for entry in result["attachments"]])
+        cursor = result.get("nextCursor")
+        assert (cursor is not None) == result["hasMore"]
+        if cursor is None:
+            break
+    assert pages == [["file-page-0", "file-page-1"], ["file-page-2", "file-page-3"], ["file-page-4"]]
+
+    first = _listed(svc, pageSize=2, lifecycle="active")["nextCursor"]
+    _refused(_list(svc, pageSize=2, cursor=first), "invalid_request")
+    assert _listed(svc, pageSize=2, lifecycle="active", cursor=first)["attachments"][0][
+        "attachmentReference"
+    ]["referenceId"] == "file-page-2"
+
+
+def test_the_attachment_list_is_the_callers_own_stages_in_an_accessible_conversation(svc: Any) -> None:
+    revision = _seed_file(svc, "file-shared", b"shared")
+    assert isinstance(sub._stage(svc, "file-shared", command_id="cmd-stage-shared"), SuccessResponseEnvelope)
+    with fenced_transaction(svc.connection, svc.identity, workspace_id=WORKSPACE_ID, fencing_generation=svc.generation):
+        chat_attachments.insert_staged_attachment(
+            svc.connection,
+            workspace_id=WORKSPACE_ID,
+            conversation_id=CONVERSATION_ID,
+            actor_id="actor-someone-else",
+            attachment_reference_id="file-shared",
+            draft_id=None,
+            source_revision=revision,
+            blob_content_digest=att._digest(b"shared"),
+            staged_at_us=BASE_US + 50,
+        )
+    assert [entry["attachmentReference"]["referenceId"] for entry in _listed(svc)["attachments"]] == ["file-shared"]
+    _refused(_list(svc, actorId="actor-someone-else"), "invalid_request")
+    _refused(_list(svc, conversationId="conv-unknown"), "not_found")
+
+
+def test_without_the_blob_store_the_attachment_list_refuses_rather_than_guess(svc: Any) -> None:
+    _seed_file(svc, "file-a", b"a")
+    assert isinstance(sub._stage(svc, "file-a", command_id="cmd-stage-a"), SuccessResponseEnvelope)
+    query = {
+        "requestId": "req-attachment-list",
+        "workspaceId": WORKSPACE_ID,
+        "actorId": PRINCIPAL,
+        "conversationId": CONVERSATION_ID,
+        "pageSize": 10,
+    }
+    context = OperationContext(
+        request=s0.envelope_for(
+            get_operation_metadata("chat.query"),
+            operation_input={"query_name": _LIST, "query": query},
+            request_id="req-attachment-list",
+            workspace_id=WORKSPACE_ID,
+        ),
+        principal=PRINCIPAL,
+        workspace_id=WORKSPACE_ID,
+        granted_operations=frozenset({"chat.query"}),
+    )
+    with pytest.raises(OperationError) as refused:
+        resolve_chat_query(svc.connection, ChatQueryInput(query_name=_LIST, query=query), context)
+    assert refused.value.code == "dependency_unavailable"

@@ -4996,12 +4996,12 @@ class ChatDraftResult:
 
 @dataclass(frozen=True, slots=True)
 class ChatQueryInput:
-    """Input for `chat.query`: one of exactly three Chat Contract v1 list reads the hosted UI
+    """Input for `chat.query`: one of exactly four Chat Contract v1 list reads the hosted UI
     needs, and nothing else. `query_name` is a closed enumeration -- `BranchListQuery`,
-    `DescendantsQuery` or `ConversationListQuery` -- and `query` is that query's own
-    document, carried verbatim and opaque to this envelope, for the same reason
-    `chat.command` carries its command that way: the query shapes are already frozen in
-    `contracts/chat/v1`, and restating them here would create a second, drifting copy. The
+    `DescendantsQuery`, `ConversationListQuery` or `AttachmentListQuery` -- and `query` is
+    that query's own document, carried verbatim and opaque to this envelope, for the same
+    reason `chat.command` carries its command that way: the query shapes are already frozen
+    in `contracts/chat/v1`, and restating them here would create a second, drifting copy. The
     runtime validates `query` against the exact Chat Contract definition `query_name` selects
     and refuses a name that does not match its document. This is deliberately not a generic
     query operation: a name outside the enumeration is not a query this boundary serves at
@@ -5046,12 +5046,12 @@ class ChatQueryInput:
 @dataclass(frozen=True, slots=True)
 class ChatQueryResult:
     """Result of `chat.query`: the Chat Contract v1 result document the named query produced --
-    `BranchListResult`, `DescendantsResult` or `ConversationListResult` -- carried opaquely
-    for the same reason the request is, and echoed with the query name it answers. Every page
-    is bounded and cursor-paginated by the Chat Contract's own `PageSize` and `OpaqueCursor`:
-    the cursor is server-issued, signed, and bound to the query name, the trusted workspace
-    and actor, and the filter and sort the page was read under, so it is refused when
-    replayed under any other.
+    `BranchListResult`, `DescendantsResult`, `ConversationListResult` or
+    `AttachmentListResult` -- carried opaquely for the same reason the request is, and echoed
+    with the query name it answers. Every page is bounded and cursor-paginated by the Chat
+    Contract's own `PageSize` and `OpaqueCursor`: the cursor is server-issued, signed, and
+    bound to the query name, the trusted workspace and actor, and the filter and sort the
+    page was read under, so it is refused when replayed under any other.
     """
 
     query_name: str

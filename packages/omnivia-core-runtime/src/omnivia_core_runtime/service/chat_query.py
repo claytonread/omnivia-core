@@ -1,16 +1,17 @@
-"""The production `chat.query` resolver: three closed Chat Contract v1 list reads.
+"""The production `chat.query` resolver: four closed Chat Contract v1 list reads.
 
-`chat.query` serves exactly `BranchListQuery`, `DescendantsQuery` and
-`ConversationListQuery`, the lists the hosted UI needs and `chat.snapshot` does not
-carry. It is not a generic query surface: the Application envelope names the query in
+`chat.query` serves exactly `BranchListQuery`, `DescendantsQuery`,
+`ConversationListQuery` and `AttachmentListQuery` (R151.D7), the lists the hosted UI
+needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
 a closed enumeration and carries its Chat Contract document opaquely, so everything
 that decides a request lives here and is checked in this order, before any storage
 read: the document against the *exact* Chat Contract definition the name selects
 (`omnivia_core.chat_contract.v1.codec.validate_chat_query`), then the trusted facts
 the envelope already decided -- workspace, authenticated principal and request id --
-which a document may restate but never contradict. A name/document mismatch fails the
-first check closed, because the three definitions are closed objects with different
-required fields.
+which a document may restate but never contradict. The definitions are closed objects,
+so a document carrying another query's fields fails the first check closed. A branch
+list and an attachment list require the same fields, so a document with only those is
+a valid document of either, and the name -- never the document -- selects the read.
 
 **Authority and visibility.** Core is the only reader. There is no per-conversation
 ACL in the model, so the visibility rule is the one `chat.snapshot` enforces --
@@ -35,7 +36,9 @@ state `hasMore`. Every read is parameterised and runs in one read transaction.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
+from pathlib import Path
 from typing import Any, Final
 
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError
@@ -44,11 +47,15 @@ from omnivia_core.chat_contract.v1.codec import (
     validate_chat_query_result,
 )
 from omnivia_core.contracts.v1 import (
+    ERROR_CODE_DEPENDENCY_UNAVAILABLE,
     ERROR_CODE_INTERNAL_NON_RECOVERABLE,
     ERROR_CODE_INVALID_REQUEST,
     ERROR_CODE_NOT_FOUND,
 )
 from omnivia_core.contracts.v1.generated import ChatQueryInput, ChatQueryResult
+from omnivia_core_runtime.service.chat_attachment_authority import (
+    attachment_unavailable,
+)
 from omnivia_core_runtime.service.chat_snapshot import message_document, timestamp
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.service.pagination import (
@@ -65,6 +72,12 @@ from omnivia_core_runtime.storage.chat import (
     read_conversation_page,
     read_message_ancestry_accessible,
 )
+from omnivia_core_runtime.storage.chat_attachments import (
+    StagedAttachment,
+    read_attachment_evidence,
+    read_staged_attachment_page,
+    stage_holders,
+)
 from omnivia_core_runtime.storage.connection import StorageError
 
 __all__ = ["resolve_chat_query"]
@@ -72,6 +85,7 @@ __all__ = ["resolve_chat_query"]
 BRANCH_LIST_QUERY: Final = "BranchListQuery"
 DESCENDANTS_QUERY: Final = "DescendantsQuery"
 CONVERSATION_LIST_QUERY: Final = "ConversationListQuery"
+ATTACHMENT_LIST_QUERY: Final = "AttachmentListQuery"
 
 _TOKEN_VERSION: Final = 1
 _TOKEN_KEYS: Final = frozenset({"a", "c", "v"})
@@ -346,10 +360,100 @@ def _conversation_list(
     return result
 
 
-_READS: Final = {
+def _attachment_summary(
+    connection: sqlite3.Connection, row: StagedAttachment, blobs_root: Path
+) -> Mapping[str, Any]:
+    """One stage, with its holders and a current availability check (R151.D7)."""
+    drafts, queued = stage_holders(
+        connection,
+        workspace_id=row.workspace_id,
+        conversation_id=row.conversation_id,
+        actor_id=row.actor_id,
+        reference_id=row.attachment_reference_id,
+    )
+    document: dict[str, Any] = {
+        "attachmentReference": {
+            "referenceId": row.attachment_reference_id,
+            "sourceRevision": row.source_revision,
+        },
+        "lifecycle": row.lifecycle,
+        "draftIds": list(drafts),
+        "queuedSubmissionIds": list(queued),
+    }
+    if row.lifecycle in ("removed", "expired"):
+        document["availability"] = row.lifecycle
+        return document
+    evidence = read_attachment_evidence(
+        connection, workspace_id=row.workspace_id, evidence_id=row.attachment_reference_id
+    )
+    if (
+        evidence is None
+        or evidence.content_checksum != row.source_revision
+        or evidence.blob_content_digest != row.blob_content_digest
+    ):
+        document["availability"] = "not_found"
+    elif evidence.tombstoned:
+        document["availability"] = "revoked"
+    elif attachment_unavailable(evidence, blobs_root, rehash=False):
+        document["availability"] = "not_found"
+    else:
+        document["availability"] = "available"
+        document["mediaType"] = evidence.media_type
+        document["sizeBytes"] = evidence.content_length_bytes
+    return document
+
+
+def _attachment_list(
+    connection: sqlite3.Connection,
+    query: Mapping[str, Any],
+    context: OperationContext,
+    tokens: ContinuationTokenCodec,
+    *,
+    blobs_root: Path | None,
+) -> dict[str, Any]:
+    # Without the service's blob root no availability can be stated truthfully.
+    if blobs_root is None:
+        raise OperationError(
+            ERROR_CODE_DEPENDENCY_UNAVAILABLE, "the attachment store is not available"
+        )
+    conversation_id = query["conversationId"]
+    lifecycle = query.get("lifecycle")
+    limit = query["pageSize"]
+    binding = _binding(
+        ATTACHMENT_LIST_QUERY,
+        context,
+        conversation=conversation_id,
+        lifecycle=lifecycle,
+        sort="attachment_reference_id",
+    )
+    after = _decode_cursor(tokens, query.get("cursor"), binding, (str,))
+    _require_conversation(connection, context, conversation_id)
+    rows = read_staged_attachment_page(
+        connection,
+        workspace_id=context.workspace_id,
+        conversation_id=conversation_id,
+        actor_id=context.principal,
+        lifecycle=lifecycle,
+        after=None if after is None else after[0],
+        limit=limit + 1,
+    )
+    page = rows[:limit]
+    result: dict[str, Any] = {
+        "attachments": [_attachment_summary(connection, row, blobs_root) for row in page],
+        "hasMore": len(rows) > limit,
+    }
+    if result["hasMore"]:
+        result["nextCursor"] = _encode_cursor(
+            tokens, binding, [page[-1].attachment_reference_id]
+        )
+    return result
+
+
+_READS: Final[Mapping[str, Callable[..., dict[str, Any]]]] = {
     BRANCH_LIST_QUERY: _branch_list,
     DESCENDANTS_QUERY: _descendants,
     CONVERSATION_LIST_QUERY: _conversation_list,
+    ATTACHMENT_LIST_QUERY: _attachment_list,
 }
 
 
@@ -359,18 +463,23 @@ def resolve_chat_query(
     context: OperationContext,
     *,
     tokens: ContinuationTokenCodec = PROCESS_CONTINUATION_TOKENS,
+    blobs_root: Path | None = None,
 ) -> Mapping[str, Any]:
     """One `chat.query` request, as the `ChatQueryResult` wire mapping.
 
     Raises `invalid_request` for a document the named query does not admit, one that
     disagrees with the envelope, or a cursor that is not this query's; `not_found`
     for anything inaccessible; and `internal_non_recoverable` where durable state
-    cannot be projected as the Chat Contract's own result document.
+    cannot be projected as the Chat Contract's own result document. `blobs_root` is
+    the service's blob store, which `AttachmentListQuery` checks each file against;
+    without it that query refuses as `dependency_unavailable`.
     """
     name = request.query_name
     read = _READS.get(name)
     if read is None:  # the envelope's enumeration is closed; this is belt and braces
         raise _invalid("query_name", "is not a Chat Contract v1 list query")
+    if read is _attachment_list:
+        read = partial(_attachment_list, blobs_root=blobs_root)
     query = _decode(name, request.query, context)
     owns_transaction = not connection.in_transaction
     if owns_transaction:

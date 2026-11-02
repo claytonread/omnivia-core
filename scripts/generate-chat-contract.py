@@ -550,7 +550,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "5c4780930c0318ae0050448f3cdbab5245a94d72667738b0525ba859f41e2847"
+    "eb9758e61595614c4d8ec53ce977e000577d4496116ff43b575d3d6658113dc3"
 )
 
 
@@ -796,6 +796,8 @@ def extract_chat_event_field_metadata() -> tuple[
 #: no ``$def`` of its own: the contract states its shape inline as
 #: ``CommandResultEnvelope.properties.error``, so that is the pointer used.
 VALIDATION_ROOTS: dict[str, str] = {
+    "AttachmentListQuery": "queries.schema.json#/$defs/AttachmentListQuery",
+    "AttachmentListResult": "queries.schema.json#/$defs/AttachmentListResult",
     "BranchListQuery": "queries.schema.json#/$defs/BranchListQuery",
     "BranchListResult": "queries.schema.json#/$defs/BranchListResult",
     "ChatEvent": "events.schema.json#/$defs/ChatEvent",

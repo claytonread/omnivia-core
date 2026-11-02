@@ -1,7 +1,8 @@
 """`chat.query`: the closed Chat Contract v1 list reads, over a real migrated workspace.
 
-Three queries -- `BranchListQuery`, `DescendantsQuery`, `ConversationListQuery` -- served
-by `service/chat_query.py` over `storage/chat.py`'s keyset reads. These tests run the
+Four queries -- `BranchListQuery`, `DescendantsQuery`, `ConversationListQuery` and
+`AttachmentListQuery` -- served by `service/chat_query.py` over keyset reads; the
+attachment list's own behaviour is proved in `test_chat_attachment_lifecycle.py`. These tests run the
 resolver against real SQLite rows rather than substituting storage, because what is
 being proved is the SQL itself: ordering under ties, bounded pages, the accessible-
 message rule and the absence of a transcript read from a branch list.
@@ -64,6 +65,7 @@ BASE_US = 2_700_000_000_000_000
 BRANCH_LIST = "BranchListQuery"
 DESCENDANTS = "DescendantsQuery"
 CONVERSATION_LIST = "ConversationListQuery"
+ATTACHMENT_LIST = "AttachmentListQuery"
 
 C_ALPHA = "conv-q-alpha"
 C_BETA = "conv-q-beta"
@@ -366,14 +368,14 @@ _APPLICATION_CHAT_SCHEMA = (
 )
 
 
-def test_the_envelope_enumeration_is_exactly_the_codecs_three_closed_names() -> None:
+def test_the_envelope_enumeration_is_exactly_the_codecs_four_closed_names() -> None:
     definitions = json.loads(_APPLICATION_CHAT_SCHEMA.read_text(encoding="utf-8"))["$defs"]
     for envelope, field in (
         ("ChatQueryInput", "query_name"),
         ("ChatQueryResult", "query_name"),
     ):
         assert set(definitions[envelope]["properties"][field]["enum"]) == CHAT_QUERY_NAMES
-    assert CHAT_QUERY_NAMES == {BRANCH_LIST, DESCENDANTS, CONVERSATION_LIST}
+    assert CHAT_QUERY_NAMES == {BRANCH_LIST, DESCENDANTS, CONVERSATION_LIST, ATTACHMENT_LIST}
     assert definitions["ChatQueryInput"]["unevaluatedProperties"] is False
     assert definitions["ChatQueryInput"]["required"] == ["query_name", "query"]
 
@@ -392,8 +394,14 @@ def test_a_name_outside_the_closed_enumeration_is_refused_before_any_read(
     assert statements == []
 
 
+# A branch list and an attachment list require the same fields, so each document here
+# carries its own optional filter: with only the shared fields it is a valid document of
+# both, and the name alone selects the read.
 _VALID = {
-    BRANCH_LIST: {"requestId": "r", "workspaceId": "w", "actorId": "a", "conversationId": "c", "pageSize": 1},
+    BRANCH_LIST: {
+        "requestId": "r", "workspaceId": "w", "actorId": "a", "conversationId": "c", "pageSize": 1,
+        "includeArchived": True,
+    },
     DESCENDANTS: {
         "requestId": "r", "workspaceId": "w", "actorId": "a", "conversationId": "c",
         "fromMessageId": "m", "pageSize": 200,
@@ -401,6 +409,10 @@ _VALID = {
     CONVERSATION_LIST: {
         "requestId": "r", "workspaceId": "w", "actorId": "a", "pageSize": 1,
         "state": "archived", "searchText": "x",
+    },
+    ATTACHMENT_LIST: {
+        "requestId": "r", "workspaceId": "w", "actorId": "a", "conversationId": "c", "pageSize": 1,
+        "lifecycle": "bound",
     },
 }
 

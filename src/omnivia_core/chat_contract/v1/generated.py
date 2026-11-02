@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '5c4780930c0318ae0050448f3cdbab5245a94d72667738b0525ba859f41e2847'
+RESOURCE_INVENTORY_DIGEST: Final[str] = 'eb9758e61595614c4d8ec53ce977e000577d4496116ff43b575d3d6658113dc3'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -956,6 +956,8 @@ ADDITIVE_DECODE_VOCABULARIES: Final[Mapping[str, tuple[str, ...]]] = MappingProx
 #: Bounded codec validation root name -> the VALIDATION_SCHEMAS key of the exact canonical subschema its emitted document must satisfy.
 RECORD_VALIDATION_REFS: Final[Mapping[str, str]] = MappingProxyType(
     {
+        'AttachmentListQuery': 'queries.schema.json#/$defs/AttachmentListQuery',
+        'AttachmentListResult': 'queries.schema.json#/$defs/AttachmentListResult',
         'BranchListQuery': 'queries.schema.json#/$defs/BranchListQuery',
         'BranchListResult': 'queries.schema.json#/$defs/BranchListResult',
         'ChatEvent': 'events.schema.json#/$defs/ChatEvent',
@@ -1580,6 +1582,9 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             'type': 'string',
         },
         'common.schema.json#/$defs/ProviderPartId': {
+            '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+        },
+        'common.schema.json#/$defs/QueuedSubmissionId': {
             '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
         },
         'common.schema.json#/$defs/RequestId': {
@@ -4206,6 +4211,80 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             },
             'type': 'object',
         },
+        'queries.schema.json#/$defs/AttachmentAvailability': {
+            'enum': [
+                'available',
+                'removed',
+                'expired',
+                'revoked',
+                'not_found',
+            ],
+        },
+        'queries.schema.json#/$defs/AttachmentLifecycle': {
+            'enum': [
+                'active',
+                'bound',
+                'removed',
+                'expired',
+            ],
+        },
+        'queries.schema.json#/$defs/AttachmentListQuery': {
+            'additionalProperties': False,
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'conversationId': {
+                    '$ref': 'common.schema.json#/$defs/ConversationId',
+                },
+                'cursor': {
+                    '$ref': 'common.schema.json#/$defs/OpaqueCursor',
+                },
+                'lifecycle': {
+                    '$ref': 'queries.schema.json#/$defs/AttachmentLifecycle',
+                },
+                'pageSize': {
+                    '$ref': 'common.schema.json#/$defs/PageSize',
+                },
+                'requestId': {
+                    '$ref': 'common.schema.json#/$defs/RequestId',
+                },
+                'workspaceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceId',
+                },
+            },
+            'required': [
+                'actorId',
+                'conversationId',
+                'pageSize',
+                'requestId',
+                'workspaceId',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/AttachmentListResult': {
+            'additionalProperties': False,
+            'properties': {
+                'attachments': {
+                    'items': {
+                        '$ref': 'queries.schema.json#/$defs/StagedAttachmentSummary',
+                    },
+                    'maxItems': 200,
+                    'type': 'array',
+                },
+                'hasMore': {
+                    'type': 'boolean',
+                },
+                'nextCursor': {
+                    '$ref': 'common.schema.json#/$defs/OpaqueCursor',
+                },
+            },
+            'required': [
+                'attachments',
+                'hasMore',
+            ],
+            'type': 'object',
+        },
         'queries.schema.json#/$defs/BranchListQuery': {
             'additionalProperties': False,
             'properties': {
@@ -4439,6 +4518,51 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             'required': [
                 'hasMore',
                 'messages',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/StagedAttachmentSummary': {
+            'additionalProperties': False,
+            'properties': {
+                'attachmentReference': {
+                    '$ref': 'common.schema.json#/$defs/AttachmentReference',
+                },
+                'availability': {
+                    '$ref': 'queries.schema.json#/$defs/AttachmentAvailability',
+                },
+                'draftIds': {
+                    'items': {
+                        '$ref': 'common.schema.json#/$defs/DraftId',
+                    },
+                    'maxItems': 64,
+                    'type': 'array',
+                },
+                'lifecycle': {
+                    '$ref': 'queries.schema.json#/$defs/AttachmentLifecycle',
+                },
+                'mediaType': {
+                    'maxLength': 255,
+                    'minLength': 1,
+                    'type': 'string',
+                },
+                'queuedSubmissionIds': {
+                    'items': {
+                        '$ref': 'common.schema.json#/$defs/QueuedSubmissionId',
+                    },
+                    'maxItems': 64,
+                    'type': 'array',
+                },
+                'sizeBytes': {
+                    'minimum': 0,
+                    'type': 'integer',
+                },
+            },
+            'required': [
+                'attachmentReference',
+                'availability',
+                'draftIds',
+                'lifecycle',
+                'queuedSubmissionIds',
             ],
             'type': 'object',
         },

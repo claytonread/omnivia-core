@@ -296,13 +296,14 @@ def validate_direction(document: Mapping[str, Any]) -> None:
         )
 
 
-#: The three Chat Contract v1 list reads the Application `chat.query` operation
+#: The four Chat Contract v1 list reads the Application `chat.query` operation
 #: serves, each mapped to its query and result validation roots. Closed on
 #: purpose: a name outside it is not a read this codec will validate.
 _CHAT_QUERY_ROOTS: Final[Mapping[str, tuple[str, str]]] = {
     "BranchListQuery": ("BranchListQuery", "BranchListResult"),
     "DescendantsQuery": ("DescendantsQuery", "DescendantsResult"),
     "ConversationListQuery": ("ConversationListQuery", "ConversationListResult"),
+    "AttachmentListQuery": ("AttachmentListQuery", "AttachmentListResult"),
 }
 CHAT_QUERY_NAMES: Final[frozenset[str]] = frozenset(_CHAT_QUERY_ROOTS)
 

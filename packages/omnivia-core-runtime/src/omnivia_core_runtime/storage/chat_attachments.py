@@ -35,6 +35,7 @@ __all__ = [
     "queued_submission_references",
     "read_attachment_evidence",
     "read_staged_attachment",
+    "read_staged_attachment_page",
     "transition_staged_attachment",
 ]
 
@@ -133,6 +134,38 @@ def read_staged_attachment(
     return None if row is None else StagedAttachment(*row)
 
 
+#: `AttachmentListQuery`'s lifecycle filter, as the column facts that state it.
+_LIFECYCLE_FILTERS: Final = {
+    "active": "s.state = 'active' AND s.bound_at_us IS NULL",
+    "bound": "s.state = 'active' AND s.bound_at_us IS NOT NULL",
+    "removed": "s.state = 'removed' AND s.expired_at_us IS NULL",
+    "expired": "s.state = 'removed' AND s.expired_at_us IS NOT NULL",
+}
+
+
+def read_staged_attachment_page(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    actor_id: str,
+    lifecycle: str | None,
+    after: str | None,
+    limit: int,
+) -> tuple[StagedAttachment, ...]:
+    """One keyset page of this actor's stages in the conversation, by reference id
+    (R151.D7's `AttachmentListQuery`), optionally narrowed to one lifecycle."""
+    narrow = "" if lifecycle is None else f"AND {_LIFECYCLE_FILTERS[lifecycle]} "
+    rows = connection.execute(
+        f"SELECT {_COLUMNS} FROM omnivia_chat_staged_attachments s "
+        "WHERE s.workspace_id = ? AND s.conversation_id = ? AND s.actor_id = ? "
+        "AND (? IS NULL OR s.attachment_reference_id > ?) " + narrow
+        + "ORDER BY s.attachment_reference_id LIMIT ?",
+        (workspace_id, conversation_id, actor_id, after, after, limit),
+    ).fetchall()
+    return tuple(StagedAttachment(*row) for row in rows)
+
+
 def count_active_staged_attachments(
     connection: sqlite3.Connection,
     *,
@@ -186,13 +219,25 @@ _HELD_BY_DRAFT = (
     "AND d.actor_id = s.actor_id AND json_extract(r.value, '$.kind') = 'attachment' "
     "AND json_extract(r.value, '$.referenceId') = s.attachment_reference_id"
 )
+#: A waiting queue row: `queued` and not yet dispatched. A row stays `queued` from the
+#: commit that opens its job until the claim, but that commit also bound its files, so
+#: the row no longer holds them -- the message does (0081 defines "waiting" the same way).
+_NOT_DISPATCHED = (
+    "NOT EXISTS (SELECT 1 FROM omnivia_chat_generation_jobs g "
+    "WHERE g.workspace_id = q.workspace_id AND g.conversation_id = q.conversation_id "
+    "AND g.branch_id = q.branch_id AND g.idempotency_key = q.idempotency_key)"
+)
 _HELD_BY_QUEUE = (
     "SELECT 1 FROM omnivia_chat_queued_submissions q, json_each(q.references_json) r "
     "WHERE q.workspace_id = s.workspace_id AND q.conversation_id = s.conversation_id "
     "AND q.actor_id = s.actor_id AND q.state = 'queued' "
     "AND json_extract(r.value, '$.kind') = 'attachment' "
-    "AND json_extract(r.value, '$.referenceId') = s.attachment_reference_id"
+    "AND json_extract(r.value, '$.referenceId') = s.attachment_reference_id "
+    f"AND {_NOT_DISPATCHED}"
 )
+
+
+_HOLDERS_LISTED: Final = 64
 
 
 def stage_holders(
@@ -203,21 +248,23 @@ def stage_holders(
     actor_id: str,
     reference_id: str,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """The draft ids and `queued` row ids of this actor that hold the file, sorted."""
+    """The draft ids and waiting queue row ids of this actor that hold the file, sorted,
+    at most `_HOLDERS_LISTED` of each (`StagedAttachmentSummary`'s bound)."""
     drafts = connection.execute(
         "SELECT DISTINCT d.draft_id FROM omnivia_chat_drafts d, json_each(d.references_json) r "
         "WHERE d.workspace_id = ? AND d.conversation_id = ? AND d.actor_id = ? "
         "AND json_extract(r.value, '$.kind') = 'attachment' "
-        "AND json_extract(r.value, '$.referenceId') = ? ORDER BY d.draft_id",
-        (workspace_id, conversation_id, actor_id, reference_id),
+        "AND json_extract(r.value, '$.referenceId') = ? ORDER BY d.draft_id LIMIT ?",
+        (workspace_id, conversation_id, actor_id, reference_id, _HOLDERS_LISTED),
     ).fetchall()
     queued = connection.execute(
         "SELECT DISTINCT q.queued_submission_id FROM omnivia_chat_queued_submissions q, "
         "json_each(q.references_json) r "
         "WHERE q.workspace_id = ? AND q.conversation_id = ? AND q.actor_id = ? "
         "AND q.state = 'queued' AND json_extract(r.value, '$.kind') = 'attachment' "
-        "AND json_extract(r.value, '$.referenceId') = ? ORDER BY q.queued_submission_id",
-        (workspace_id, conversation_id, actor_id, reference_id),
+        f"AND json_extract(r.value, '$.referenceId') = ? AND {_NOT_DISPATCHED} "
+        "ORDER BY q.queued_submission_id LIMIT ?",
+        (workspace_id, conversation_id, actor_id, reference_id, _HOLDERS_LISTED),
     ).fetchall()
     return tuple(str(row[0]) for row in drafts), tuple(str(row[0]) for row in queued)
 
@@ -230,7 +277,7 @@ def expire_abandoned_stages(
     conversation_id: str | None = None,
     actor_id: str | None = None,
 ) -> int:
-    """Release every abandoned stage: active, unbound, held by no draft or `queued` row,
+    """Release every abandoned stage: active, unbound, held by no draft or waiting row,
     and unchanged for `STAGING_EXPIRY_SECONDS` (R151.D7). Scoped to one conversation
     and actor when both are given (StageAttachment's lazy sweep), else workspace-wide
     (startup). A bound stage -- one a message pinned, including any a running job's

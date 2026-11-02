@@ -207,6 +207,71 @@
         "hasMore": { "type": "boolean" }
       }
     },
+    "AttachmentLifecycle": {
+      "title": "AttachmentLifecycle",
+      "description": "R151.D7: where a staged file stands. `active`: staged and unbound (in the tray, a draft or a waiting queue row); the only state that counts toward the 64-file cap per conversation and actor. `bound`: the commit of a message pinned it; it stays with that message and is never released or expired, so a Retry or Regenerate resolves it from the message. `removed`: released by RemoveStagedAttachment before it was bound. `expired`: released by the `StagingExpirySeconds` backstop. Removal and expiry are accounting only; no evidence byte is deleted.",
+      "enum": ["active", "bound", "removed", "expired"]
+    },
+    "AttachmentAvailability": {
+      "title": "AttachmentAvailability",
+      "description": "R151.D7: whether a staged file can still be sent, from a current check at read time. `available`; `removed` or `expired`, its lifecycle; `revoked`, its source was tombstoned; `not_found`, Core no longer holds verified bytes at the staged revision (the evidence is gone or moved revision, its ancestry or integrity fails, or the bytes are absent). The list is scoped to the authenticated actor's own stages, so a file the caller may not see is never listed and there is no access-denied answer.",
+      "enum": ["available", "removed", "expired", "revoked", "not_found"]
+    },
+    "AttachmentListQuery": {
+      "title": "AttachmentListQuery",
+      "description": "R151.D7: the authenticated actor's staged files in one Conversation, whatever branch or view is selected, for Platform to reconcile its composer, drafts and queue against at open and after a refusal. Ordered by reference id and paged with the signed keyset cursor. `lifecycle` narrows the list to one state: `active` is at most 64 by the cap, so it is one page at the maximum `pageSize`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "conversationId", "pageSize", "requestId", "workspaceId"],
+      "properties": {
+        "requestId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/RequestId" },
+        "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
+        "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+        "lifecycle": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/AttachmentLifecycle" },
+        "pageSize": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/PageSize" },
+        "cursor": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpaqueCursor" }
+      }
+    },
+    "StagedAttachmentSummary": {
+      "title": "StagedAttachmentSummary",
+      "description": "One staged file. `draftIds` and `queuedSubmissionIds` are the holders that keep an `active` file from being removed or expired (the same ones RemoveStagedAttachment names when it refuses); a message's hold is the `bound` lifecycle itself, whose parts the snapshot already carries. `mediaType` and `sizeBytes` are present only when the file is `available`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attachmentReference", "availability", "draftIds", "lifecycle", "queuedSubmissionIds"],
+      "properties": {
+        "attachmentReference": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/AttachmentReference" },
+        "lifecycle": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/AttachmentLifecycle" },
+        "availability": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/AttachmentAvailability" },
+        "draftIds": {
+          "type": "array",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/DraftId" },
+          "maxItems": 64
+        },
+        "queuedSubmissionIds": {
+          "type": "array",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/QueuedSubmissionId" },
+          "maxItems": 64
+        },
+        "mediaType": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "sizeBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "AttachmentListResult": {
+      "title": "AttachmentListResult",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attachments", "hasMore"],
+      "properties": {
+        "attachments": {
+          "type": "array",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/StagedAttachmentSummary" },
+          "maxItems": 200
+        },
+        "nextCursor": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpaqueCursor" },
+        "hasMore": { "type": "boolean" }
+      }
+    },
     "ConversationSnapshotQuery": {
       "title": "ConversationSnapshotQuery",
       "description": "The actor's selected-path Conversation snapshot (Chat technical delivery specification §10): `Conversation` plus the actor's resolved active branch path in one bounded read.",

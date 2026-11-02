@@ -574,7 +574,7 @@ class ChatHandlers:
     def chat_query(self, context: OperationContext) -> Mapping[str, Any]:
         """One `chat.query` list read: the same thin shape as `chat_snapshot`.
 
-        The three Chat Contract list queries, their identity checks, cursors and
+        The four Chat Contract list queries, their identity checks, cursors and
         storage reads are all owned by
         :func:`~service.chat_query.resolve_chat_query`.
         """
@@ -586,7 +586,12 @@ class ChatHandlers:
         if request is None:
             raise OperationError(ERROR_CODE_INVALID_REQUEST, _MESSAGE_INVALID)
         connection, _identity, _guard = self._authority()
-        return resolve_chat_query(connection, request, context)
+        return resolve_chat_query(
+            connection,
+            request,
+            context,
+            blobs_root=getattr(getattr(self.service, "layout", None), "blobs_path", None),
+        )
 
 
 __all__ = [
