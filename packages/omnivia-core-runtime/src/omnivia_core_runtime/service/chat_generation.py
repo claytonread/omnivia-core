@@ -531,6 +531,9 @@ def _durable_event(wire: Mapping[str, Any]) -> tuple[str | None, dict[str, Any]]
         retryable = wire.get("retryable")
         if not isinstance(retryable, bool):
             raise UnsupportedProviderEvent("provider event field 'retryable' is not a boolean")
+        # R151.L8: the same request reproduces an answer too large to carry.
+        if payload["errorCode"] == "response-too-large" and retryable:
+            raise UnsupportedProviderEvent("a response-too-large error is never retryable")
         payload["retryable"] = retryable
         payload["statusClass"] = _wire_vocabulary(wire, "statusClass", _STATUS_CLASSES)
         payload["safeMessage"] = _wire_str(wire, "safeMessage").replace("\x00", "")[

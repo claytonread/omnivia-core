@@ -28,6 +28,13 @@
           "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationControlRevision",
           "description": "The value `SubmitSteeringInput.expectedControlRevision` must state to steer this Job (R151.C2). Optional in the schema, so a document from an authority that predates it stays valid; but `GenerationJob` is closed (`additionalProperties: false`), so a document carrying it is NOT valid to a consumer built on the pre-R151.C2 schema, and such a consumer must add this member before it can read a snapshot from an authority that states it."
         },
+        "failureReason": {
+          "anyOf": [
+            { "$ref": "https://contracts.omnivia.dev/chat/v1/provider.schema.json#/$defs/ProviderErrorCode" },
+            { "const": "error" }
+          ],
+          "description": "Why this Job ended, present only when `state` is `failed` or `cancelled` (R151.L8): the error code its terminal provider error carried -- `response-too-large` means the answer was too large for the Chat provider route to carry -- or `error` for a provider finish with reason `error`, or `cancelled`. Sanitised: never provider content. A stored reason outside this vocabulary is stated as `unknown`. Optional and closed-object-breaking exactly as `controlRevision` is: a consumer on the earlier schema must add this member."
+        },
         "resultMessageId": {
           "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/MessageId",
           "description": "Present only when `state` is `succeeded` (REF-042 §17.3)."

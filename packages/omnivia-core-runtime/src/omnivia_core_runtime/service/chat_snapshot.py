@@ -59,6 +59,7 @@ from typing import Any, Final
 
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError
 from omnivia_core.chat_contract.v1.codec import validate_direction
+from omnivia_core.chat_contract.v1.generated import F2A_PROVIDER_ERROR_CODES
 from omnivia_core.contracts.v1 import (
     ERROR_CODE_INTERNAL_NON_RECOVERABLE,
     ERROR_CODE_INVALID_REQUEST,
@@ -157,6 +158,10 @@ _MESSAGE_INTERNAL: Final = (
 #: complete set can be told apart from one the corresponding bound cannot represent.
 _SNAPSHOT_JOB_LIMIT: Final = 512
 _SNAPSHOT_DIRECTION_LIMIT: Final = 200
+
+#: `GenerationJob.failureReason` (R151.L8): a provider error code, or a finish `error`.
+#: 0029 only holds a stored code to a slug, so one outside this is stated as `unknown`.
+_FAILURE_REASONS: Final = frozenset((*F2A_PROVIDER_ERROR_CODES, "error"))
 
 #: The stored job-status vocabulary is 0030's; the public one has no `retryable`,
 #: which is a job still failed from the caller's point of view.
@@ -610,6 +615,9 @@ def _generation_job(
     _optional(document, "currentAttemptId", status.current_attempt_id)
     if status.state == "succeeded":
         _optional(document, "resultMessageId", status.result_message_id)
+    code = status.sanitized_error_code
+    if status.state in ("failed", "retryable", "cancelled") and code is not None:
+        document["failureReason"] = code if code in _FAILURE_REASONS else "unknown"
     return document
 
 

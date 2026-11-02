@@ -906,7 +906,7 @@ _JOB_STATES = (
     (
         "failed",
         "failed",
-        {"current_attempt_id": ATTEMPT_1, "sanitized_error_code": "provider_failed"},
+        {"current_attempt_id": ATTEMPT_1, "sanitized_error_code": "content-policy"},
         {"finished_at_us": BASE_US + 11_500_000},
     ),
     (
@@ -920,7 +920,7 @@ _JOB_STATES = (
     (
         "retryable",
         "failed",
-        {"current_attempt_id": ATTEMPT_1, "sanitized_error_code": "provider_unavailable"},
+        {"current_attempt_id": ATTEMPT_1, "sanitized_error_code": "provider-unavailable"},
         {},
     ),
 )
@@ -975,6 +975,9 @@ def test_every_stored_job_state_projects_exact_fields_and_the_real_version(
         expected["currentAttemptId"] = ATTEMPT_1
     if stored == "succeeded":
         expected["resultMessageId"] = HEAD_MESSAGE_ID
+    if "sanitized_error_code" in status_fields:
+        # Why it ended (R151.L8): the stored F2a code, stated as is.
+        expected["failureReason"] = status_fields["sanitized_error_code"]
     assert snapshot["generationJobs"] == [expected]
     assert snapshot["path"]["generationJobIds"] == [JOB_1]
     _conforms(snapshot)

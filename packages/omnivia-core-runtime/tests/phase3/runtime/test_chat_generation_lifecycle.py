@@ -594,6 +594,8 @@ def test_a_provider_event_wire_this_version_cannot_read_is_refused(
         provider_event("stream-start", providerEventId="-not-a-durable-id"),
         provider_event("stream-start", providerEventId="not a durable id"),
         {"eventType": "error", "errorCode": "rate-limited", "safeMessage": "x", "retryable": "yes"},
+        # R151.L8: the contract makes this code non-retryable.
+        {"eventType": "error", "errorCode": "response-too-large", "safeMessage": "x", "retryable": True},
         "not-a-mapping",
     ):
         with pytest.raises(UnsupportedProviderEvent):

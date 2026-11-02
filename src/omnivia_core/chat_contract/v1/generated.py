@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = 'eb9758e61595614c4d8ec53ce977e000577d4496116ff43b575d3d6658113dc3'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '65cf852c9b9c80a31e5aee537ac13c18cab6b44fdf8f94ef0581a09c66b1f96c'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -306,7 +306,7 @@ F2A_INVOCATION_LIFECYCLE_STATES: Final[tuple[str, ...]] = (
     'indeterminate',
 )
 
-#: The closed v1 F2a provider error-code vocabulary (provider.schema.json ProviderErrorCode), 16 members.
+#: The closed v1 F2a provider error-code vocabulary (provider.schema.json ProviderErrorCode), 17 members.
 F2A_PROVIDER_ERROR_CODES: Final[tuple[str, ...]] = (
     'authentication',
     'permission',
@@ -323,6 +323,7 @@ F2A_PROVIDER_ERROR_CODES: Final[tuple[str, ...]] = (
     'provider-unavailable',
     'malformed-response',
     'unsupported-operation',
+    'response-too-large',
     'unknown',
 )
 
@@ -3240,6 +3241,7 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'provider-unavailable',
                 'malformed-response',
                 'unsupported-operation',
+                'response-too-large',
                 'unknown',
             ],
         },

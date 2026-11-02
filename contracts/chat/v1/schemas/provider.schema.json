@@ -12,7 +12,7 @@
     },
     "ProviderErrorCode": {
       "title": "ProviderErrorCode",
-      "description": "The closed v1 stable provider error-code vocabulary (technical delivery specification §12.7), conceptually aligned to REF-019 §7.9 Stable Diagnostics by concept, not by shared schema. Never a raw upstream provider or SDK exception.",
+      "description": "The closed v1 stable provider error-code vocabulary (technical delivery specification §12.7), conceptually aligned to REF-019 §7.9 Stable Diagnostics by concept, not by shared schema. Never a raw upstream provider or SDK exception. `response-too-large` (R151.L8): the provider's answer could not be carried within the Chat provider route's bounded response, so the route ended the turn instead of sending a truncated or unreadable one; it is never retryable, because the same request reproduces it.",
       "enum": [
         "authentication",
         "permission",
@@ -29,6 +29,7 @@
         "provider-unavailable",
         "malformed-response",
         "unsupported-operation",
+        "response-too-large",
         "unknown"
       ]
     },
@@ -783,7 +784,9 @@
         "receivedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
         "providerEventId": { "type": "string", "maxLength": 256 },
         "providerRequestId": { "type": "string", "maxLength": 256 }
-      }
+      },
+      "if": { "properties": { "errorCode": { "const": "response-too-large" } }, "required": ["errorCode"] },
+      "then": { "properties": { "retryable": { "const": false } } }
     },
     "ProviderInvocationLifecycleState": {
       "title": "ProviderInvocationLifecycleState",
