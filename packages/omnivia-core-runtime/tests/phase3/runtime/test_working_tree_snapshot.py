@@ -2410,11 +2410,11 @@ def test_0059_upgrade_seeds_a_preexisting_0058_capture(
         # EVERY migration from the captured 0058 schema to head, in order. This
         # list grows with each one, which is the point: a 0058 capture must
         # upgrade the whole way, and a list that stopped short would pass while
-        # the newest migration went unexercised on the upgrade path. 81 pauses a
-        # path's queue after a failed answer (R151.D3).
+        # the newest migration went unexercised on the upgrade path. 82 gives a
+        # staged file its bound/expired lifecycle (R151.D7).
         assert [item.version for item in applied] == [
             59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
-            80, 81,
+            80, 81, 82,
         ]
         assert old.holder.connection.execute(
             "SELECT COUNT(*) FROM omnivia_engineering_source_producer_queue"

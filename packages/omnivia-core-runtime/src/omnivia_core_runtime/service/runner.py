@@ -76,6 +76,7 @@ from omnivia_core_runtime.storage.backup import (
     back_up_before_migrating,
 )
 from omnivia_core_runtime.storage.chat import pause_queues_after_uncertain_answers
+from omnivia_core_runtime.storage.chat_attachments import expire_abandoned_stages
 from omnivia_core_runtime.storage.connection import (
     OpenMode,
     StorageError,
@@ -672,6 +673,11 @@ class ServiceRunner:
             fencing_generation=self.generation,
         ):
             pause_queues_after_uncertain_answers(
+                connection, workspace_id=self.workspace_id, now_us=now_us
+            )
+            # R151.D7: the staging expiry backstop, workspace-wide (StageAttachment
+            # also sweeps its own actor lazily). Accounting only.
+            expire_abandoned_stages(
                 connection, workspace_id=self.workspace_id, now_us=now_us
             )
 

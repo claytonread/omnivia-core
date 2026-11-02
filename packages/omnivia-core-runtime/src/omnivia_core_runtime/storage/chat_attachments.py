@@ -57,8 +57,19 @@ _REFERENCE_KEYS: Final = frozenset({"kind", "referenceId", "sourceRevision"})
 _COLUMNS = (
     "workspace_id, conversation_id, actor_id, attachment_reference_id, draft_id, "
     "source_revision, blob_content_digest, state, version, staged_at_us, "
-    "updated_at_us, removed_at_us"
+    "updated_at_us, removed_at_us, bound_at_us, expired_at_us"
 )
+
+#: R151.D7 (0082): an `active` stage that is unbound and that no draft or waiting queue
+#: row holds expires after this long without a change. A backstop only: Platform
+#: reconciling against `AttachmentListQuery` at open and after a refusal is the primary
+#: path, and expiry covers crashes and lost answers. Core also sweeps lazily inside
+#: StageAttachment admission, so an abandoned stage cannot hold the 64-file cap for
+#: long after reconciliation. Accounting only -- no evidence byte is deleted. Pinned to
+#: the contract's `StagingExpirySeconds` (common.schema.json); a different number is a
+#: qualification item, not a product question.
+STAGING_EXPIRY_SECONDS: Final = 7 * 24 * 60 * 60
+STAGING_EXPIRY_US: Final = STAGING_EXPIRY_SECONDS * 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +88,17 @@ class StagedAttachment:
     staged_at_us: int
     updated_at_us: int
     removed_at_us: int | None
+    #: 0082: set once, in the commit of the first message that pins this file.
+    bound_at_us: int | None = None
+    #: 0082: set when the expiry policy released this stage (unbound, unheld).
+    expired_at_us: int | None = None
+
+    @property
+    def lifecycle(self) -> str:
+        """`active` (staged, unbound: counts), `bound`, `removed` or `expired`."""
+        if self.state == "active":
+            return "active" if self.bound_at_us is None else "bound"
+        return "removed" if self.expired_at_us is None else "expired"
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,10 +143,116 @@ def count_active_staged_attachments(
     (count,) = connection.execute(
         "SELECT COUNT(*) FROM omnivia_chat_staged_attachments "
         "WHERE workspace_id = ? AND conversation_id = ? AND actor_id = ? "
-        "AND state = 'active'",
+        "AND state = 'active' AND bound_at_us IS NULL",
         (workspace_id, conversation_id, actor_id),
     ).fetchone()
     return int(count)
+
+
+def bind_staged_attachments(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    actor_id: str,
+    reference_ids: Sequence[str],
+    now_us: int,
+) -> int:
+    """Bind the actor's active stages a committed message just pinned (R151.D7, 0082).
+
+    Called in the message's own transaction. A bound stage stops counting toward the
+    64-file cap, never leaves `active` and is never released or expired, so a Retry or
+    Regenerate of that message still finds its file. Already-bound stages are left as
+    they are; returns how many this call bound.
+    """
+    bound = 0
+    for reference_id in dict.fromkeys(reference_ids):
+        cursor = connection.execute(
+            "UPDATE omnivia_chat_staged_attachments SET bound_at_us = MAX(?, updated_at_us), "
+            "version = version + 1, updated_at_us = MAX(?, updated_at_us) "
+            "WHERE workspace_id = ? AND conversation_id = ? AND actor_id = ? "
+            "AND attachment_reference_id = ? AND state = 'active' AND bound_at_us IS NULL",
+            (now_us, now_us, workspace_id, conversation_id, actor_id, reference_id),
+        )
+        bound += cursor.rowcount
+    return bound
+
+
+#: A draft of the stage's actor in its conversation, or one of the actor's `queued`
+#: rows there (waiting or dispatched), whose stored references name the stage.
+_HELD_BY_DRAFT = (
+    "SELECT 1 FROM omnivia_chat_drafts d, json_each(d.references_json) r "
+    "WHERE d.workspace_id = s.workspace_id AND d.conversation_id = s.conversation_id "
+    "AND d.actor_id = s.actor_id AND json_extract(r.value, '$.kind') = 'attachment' "
+    "AND json_extract(r.value, '$.referenceId') = s.attachment_reference_id"
+)
+_HELD_BY_QUEUE = (
+    "SELECT 1 FROM omnivia_chat_queued_submissions q, json_each(q.references_json) r "
+    "WHERE q.workspace_id = s.workspace_id AND q.conversation_id = s.conversation_id "
+    "AND q.actor_id = s.actor_id AND q.state = 'queued' "
+    "AND json_extract(r.value, '$.kind') = 'attachment' "
+    "AND json_extract(r.value, '$.referenceId') = s.attachment_reference_id"
+)
+
+
+def stage_holders(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    actor_id: str,
+    reference_id: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The draft ids and `queued` row ids of this actor that hold the file, sorted."""
+    drafts = connection.execute(
+        "SELECT DISTINCT d.draft_id FROM omnivia_chat_drafts d, json_each(d.references_json) r "
+        "WHERE d.workspace_id = ? AND d.conversation_id = ? AND d.actor_id = ? "
+        "AND json_extract(r.value, '$.kind') = 'attachment' "
+        "AND json_extract(r.value, '$.referenceId') = ? ORDER BY d.draft_id",
+        (workspace_id, conversation_id, actor_id, reference_id),
+    ).fetchall()
+    queued = connection.execute(
+        "SELECT DISTINCT q.queued_submission_id FROM omnivia_chat_queued_submissions q, "
+        "json_each(q.references_json) r "
+        "WHERE q.workspace_id = ? AND q.conversation_id = ? AND q.actor_id = ? "
+        "AND q.state = 'queued' AND json_extract(r.value, '$.kind') = 'attachment' "
+        "AND json_extract(r.value, '$.referenceId') = ? ORDER BY q.queued_submission_id",
+        (workspace_id, conversation_id, actor_id, reference_id),
+    ).fetchall()
+    return tuple(str(row[0]) for row in drafts), tuple(str(row[0]) for row in queued)
+
+
+def expire_abandoned_stages(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    now_us: int,
+    conversation_id: str | None = None,
+    actor_id: str | None = None,
+) -> int:
+    """Release every abandoned stage: active, unbound, held by no draft or `queued` row,
+    and unchanged for `STAGING_EXPIRY_SECONDS` (R151.D7). Scoped to one conversation
+    and actor when both are given (StageAttachment's lazy sweep), else workspace-wide
+    (startup). A bound stage -- one a message pinned, including any a running job's
+    trigger pins -- is never eligible, and nothing reads view state, so a branch or
+    conversation switch can never expire a file. Accounting only: the evidence bytes
+    stay. The caller holds the fenced transaction.
+    """
+    scope = ""
+    parameters: list[Any] = [now_us, now_us, now_us, workspace_id, now_us - STAGING_EXPIRY_US]
+    if conversation_id is not None and actor_id is not None:
+        scope = "AND s.conversation_id = ? AND s.actor_id = ? "
+        parameters += [conversation_id, actor_id]
+    cursor = connection.execute(
+        "UPDATE omnivia_chat_staged_attachments AS s SET state = 'removed', "
+        "version = version + 1, updated_at_us = MAX(?, updated_at_us), "
+        "removed_at_us = MAX(?, updated_at_us), expired_at_us = MAX(?, updated_at_us) "
+        "WHERE s.workspace_id = ? AND s.state = 'active' AND s.bound_at_us IS NULL "
+        "AND s.updated_at_us <= ? " + scope
+        + f"AND NOT EXISTS ({_HELD_BY_DRAFT}) AND NOT EXISTS ({_HELD_BY_QUEUE})",
+        parameters,
+    )
+    return cursor.rowcount
 
 
 def insert_staged_attachment(
@@ -142,7 +270,7 @@ def insert_staged_attachment(
     """First staging of one reference by one actor in one conversation: active, version 1."""
     connection.execute(
         "INSERT INTO omnivia_chat_staged_attachments "
-        f"({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, NULL)",
+        f"({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, NULL, NULL, NULL)",
         (
             workspace_id,
             conversation_id,
@@ -176,7 +304,9 @@ def transition_staged_attachment(
     """
     cursor = connection.execute(
         "UPDATE omnivia_chat_staged_attachments SET state = ?, draft_id = ?, "
-        "version = ?, updated_at_us = ?, removed_at_us = ? "
+        "version = ?, updated_at_us = ?, removed_at_us = ?, "
+        # 0082: a re-stage clears an expiry; an active row carries none.
+        "expired_at_us = CASE WHEN ? = 'active' THEN NULL ELSE expired_at_us END "
         "WHERE workspace_id = ? AND conversation_id = ? AND actor_id = ? "
         "AND attachment_reference_id = ? AND version = ?",
         (
@@ -185,6 +315,7 @@ def transition_staged_attachment(
             expected_version + 1,
             updated_at_us,
             updated_at_us if state == "removed" else None,
+            state,
             workspace_id,
             conversation_id,
             actor_id,

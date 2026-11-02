@@ -325,6 +325,9 @@ def test_0070_is_the_next_forward_only_migration_and_its_objects_exist(svc: Any)
         "staged_at_us",
         "updated_at_us",
         "removed_at_us",
+        # 0082 (R151.D7): binding to a sent message, and the expiry backstop.
+        "bound_at_us",
+        "expired_at_us",
     }
 
 
@@ -631,7 +634,8 @@ def test_remove_refuses_what_is_not_an_active_staging_of_this_actor(svc: Any) ->
     _stage(svc, "file-b", command_id="cmd-stage-b", draft_id=DRAFT_ID)
     before = (_counts(svc), _row(svc, "file-a"), _row(svc, "file-b"))
 
-    _refused(_remove(svc, "file-missing"), "conflict")
+    # R151.D7 / P6: never staged is distinct from already released.
+    _refused(_remove(svc, "file-missing"), "not_found")
     _refused(_remove(svc, "file-a", command_id="cmd-remove-2", draft_id=DRAFT_ID), "conflict")
     _refused(_remove(svc, "file-b", command_id="cmd-remove-3", draft_id="draft-other"), "conflict")
     _refused(_remove(svc, "file-b", command_id="cmd-remove-4", actor_id=ACTOR_ID), "invalid_request")
@@ -660,9 +664,9 @@ def test_a_removed_reference_stages_again_as_the_same_row(svc: Any) -> None:
     assert row is not None and row.state == "removed"
 
 
-def test_remove_drops_the_reference_from_the_actors_drafts_in_the_same_transaction(
-    svc: Any,
-) -> None:
+def test_remove_refuses_a_file_a_draft_holds_and_names_the_draft(svc: Any) -> None:
+    """R151.D7: a held file is never released from under its holder; the caller updates
+    the draft first (the old behaviour stripped it from the draft as a side effect)."""
     revision = _seed_file(svc, "file-a")
     _seed_file(svc, "file-b", b"second")
     _stage(svc, "file-a")
@@ -670,15 +674,20 @@ def test_remove_drops_the_reference_from_the_actors_drafts_in_the_same_transacti
     _save_with(svc, [_ref("file-a", revision), _ref("file-b")])
     saved = _draft(svc, DRAFT_ID)
     assert saved is not None and len(saved.references) == 2
+    before = _counts(svc)
 
-    assert isinstance(_remove(svc, "file-a"), SuccessResponseEnvelope)
-    after = _draft(svc, DRAFT_ID)
-    assert after is not None
-    assert after.version == saved.version + 1
-    assert chat_attachments.draft_attachment_references(after.references) == (_ref("file-b"),)
+    held = _remove(svc, "file-a")
+    _refused(held, "conflict")
+    assert f"draft {DRAFT_ID}" in held.error.message
+    assert _counts(svc) == before
+    assert _draft(svc, DRAFT_ID) == saved
 
-    # And the removed reference can no longer be saved.
-    _refused(_save_with(svc, [_ref("file-a")], command_id="cmd-c5a-save-2"), "conflict")
+    # Once the draft lets go, the file is released.
+    assert isinstance(
+        _save_with(svc, [_ref("file-b")], command_id="cmd-c5a-save-2", expected_version=saved.version),
+        SuccessResponseEnvelope,
+    )
+    assert isinstance(_remove(svc, "file-a", command_id="cmd-remove-after"), SuccessResponseEnvelope)
 
 
 # --- 5. SaveDraft resolves references atomically ----------------------------------------

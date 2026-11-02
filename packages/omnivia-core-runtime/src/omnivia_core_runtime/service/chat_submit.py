@@ -155,7 +155,6 @@ from omnivia_core_runtime.storage.chat import (
     QueuedSubmission,
     StaleVersion,
     read_active_draft,
-    read_active_drafts,
     read_active_queue_for_actor,
     read_actor_view_state,
     read_branch,
@@ -178,12 +177,15 @@ from omnivia_core_runtime.storage.chat import (
 )
 from omnivia_core_runtime.storage.chat_attachments import (
     attachment_draft_entry,
+    bind_staged_attachments,
     context_queue_entry,
     count_active_staged_attachments,
+    expire_abandoned_stages,
     insert_staged_attachment,
     queued_submission_references,
     read_attachment_evidence,
     read_staged_attachment,
+    stage_holders,
     transition_staged_attachment,
 )
 from omnivia_core_runtime.storage.connection import StorageError
@@ -2449,6 +2451,18 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
                     else "human"
                 ),
             )
+        if pinned:
+            # R151.D7: the message's own commit binds its files. A bound stage stops
+            # counting toward the cap and is never released or expired, so a Retry
+            # or Regenerate of this message still resolves them.
+            bind_staged_attachments(
+                writer.connection,
+                workspace_id=writer.workspace_id,
+                conversation_id=request.conversation_id,
+                actor_id=request.actor_id,
+                reference_ids=[str(item.reference["referenceId"]) for item in pinned],
+                now_us=now,
+            )
         if first_send:
             # After the message and before the head event, because 0029 keys the
             # branch's initial head to a real message row and keys the first head
@@ -4591,41 +4605,18 @@ _ATTACHMENT_LIMIT: Final = (
     "the actor already holds the most staged attachments a conversation allows"
 )
 _ATTACHMENT_NOT_STAGED: Final = "the attachment reference is not an active staged attachment of this conversation and actor"
-_ATTACHMENT_HELD_BY_QUEUE: Final = (
-    "the staged attachment is still held by queued submission(s); update or cancel "
-    "them first:"
+_ATTACHMENT_HELD: Final = (
+    "the staged attachment is still held; update the draft or update or cancel the "
+    "queued submission first:"
+)
+_ATTACHMENT_HELD_BY_MESSAGE: Final = (
+    "the staged attachment is bound to a sent message and stays with it"
+)
+_ATTACHMENT_NEVER_STAGED: Final = (
+    "the attachment reference was never staged in this conversation by this actor"
 )
 #: How many holders a refusal names; the rest are counted, never listed.
 _HOLDERS_NAMED: Final = 8
-
-
-def _queued_rows_holding(
-    connection: sqlite3.Connection,
-    *,
-    workspace_id: str,
-    conversation_id: str,
-    actor_id: str,
-    reference_id: str,
-) -> tuple[str, ...]:
-    """The actor's `queued` rows, on any branch, whose pinned references include this file.
-
-    A waiting row needs the stage for its drain, and a drained one for its claim, so
-    neither may lose it to a release -- least of all one decided from a snapshot that,
-    since R151.C4, shows only one path's rows.
-    """
-    return tuple(
-        str(row[0])
-        for row in connection.execute(
-            "SELECT q.queued_submission_id FROM omnivia_chat_queued_submissions q "
-            "WHERE q.workspace_id = ? AND q.conversation_id = ? AND q.actor_id = ? "
-            "AND q.state = 'queued' AND EXISTS ("
-            "SELECT 1 FROM json_each(q.references_json) r "
-            "WHERE json_extract(r.value, '$.kind') = 'attachment' "
-            "AND json_extract(r.value, '$.referenceId') = ?"
-            ") ORDER BY q.queued_submission_id",
-            (workspace_id, conversation_id, actor_id, reference_id),
-        )
-    )
 _ATTACHMENT_DRAFT: Final = (
     "the draft this command names is not the draft this attachment is staged for"
 )
@@ -4733,6 +4724,15 @@ def _stage_attachment(request: _AttachmentCommand, blobs_root: Path) -> ChatComm
             raise ChatAggregateConflict(_ATTACHMENT_MEDIA)
         if attachment_unavailable(evidence, blobs_root, rehash=True):
             raise ChatAggregateConflict(_ATTACHMENT_UNAVAILABLE)
+        # R151.D7: release this actor's abandoned stages first, so one a crash or a lost
+        # answer left behind cannot hold the cap past the expiry backstop.
+        expire_abandoned_stages(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            now_us=settlement.settled_at_us,
+            conversation_id=request.conversation_id,
+            actor_id=request.actor_id,
+        )
         if (
             count_active_staged_attachments(
                 writer.connection,
@@ -4786,13 +4786,13 @@ def _stage_attachment(request: _AttachmentCommand, blobs_root: Path) -> ChatComm
 def _remove_staged_attachment(request: _AttachmentCommand) -> ChatCommand:
     """One decoded `RemoveStagedAttachmentRequest`, as the command the mutation seam runs.
 
-    Moves one active staged attachment to `removed` (the row stays, 0070 forbids DELETE)
-    and, in the same transaction, drops the reference from every draft this actor holds
-    in the conversation, advancing each such draft's version, so a draft recovered after
-    restart never lists a file the actor removed. A `draftId`, when stated, must be the
-    draft the attachment was staged for. A file any of the actor's `queued` rows holds,
-    on any branch, is refused with those rows named, so the caller updates or cancels
-    them first.
+    Moves one active, unheld staged attachment to `removed` (the row stays, 0070 forbids
+    DELETE). A `draftId`, when stated, must be the
+    draft the attachment was staged for. R151.D7: a file a sent message is bound to is
+    refused (it stays with that message); a file any of the actor's drafts or `queued`
+    rows holds, on any branch, is refused with those holders named, so the caller
+    updates them first; a reference never staged is `not_found`, distinct from one
+    already released.
     """
 
     def command(
@@ -4812,23 +4812,29 @@ def _remove_staged_attachment(request: _AttachmentCommand) -> ChatCommand:
             actor_id=request.actor_id,
             attachment_reference_id=request.attachment_reference_id,
         )
-        if row is None or row.state != "active":
+        if row is None:
+            # R151.D7 / P6: distinct from a release that already happened, so a client
+            # whose Remove overtook its own Stage does not record the file as removed.
+            raise OperationError("not_found", _ATTACHMENT_NEVER_STAGED)
+        if row.state != "active":
             raise ChatAggregateConflict(_ATTACHMENT_NOT_STAGED)
+        if row.bound_at_us is not None:
+            raise ChatAggregateConflict(_ATTACHMENT_HELD_BY_MESSAGE)
         if request.draft_id is not None and request.draft_id != row.draft_id:
             raise ChatAggregateConflict(_ATTACHMENT_DRAFT)
-        holders = _queued_rows_holding(
+        drafts, queued = stage_holders(
             writer.connection,
             workspace_id=writer.workspace_id,
             conversation_id=request.conversation_id,
             actor_id=request.actor_id,
             reference_id=request.attachment_reference_id,
         )
+        holders = (*(f"draft {draft}" for draft in drafts), *(f"queued {row_id}" for row_id in queued))
         if holders:
             named = ", ".join(holders[:_HOLDERS_NAMED])
             more = len(holders) - _HOLDERS_NAMED
             raise ChatAggregateConflict(
-                f"{_ATTACHMENT_HELD_BY_QUEUE} {named}"
-                + (f" and {more} more" if more > 0 else "")
+                f"{_ATTACHMENT_HELD} {named}" + (f" and {more} more" if more > 0 else "")
             )
         if not transition_staged_attachment(
             writer.connection,
@@ -4842,32 +4848,6 @@ def _remove_staged_attachment(request: _AttachmentCommand) -> ChatCommand:
             updated_at_us=settlement.settled_at_us,
         ):
             raise ChatAggregateConflict(_ATTACHMENT_NOT_STAGED)
-        for draft in read_active_drafts(
-            writer.connection,
-            workspace_id=writer.workspace_id,
-            conversation_id=request.conversation_id,
-            actor_id=request.actor_id,
-        ):
-            kept = tuple(
-                entry
-                for entry in draft.references
-                if not (
-                    isinstance(entry, Mapping)
-                    and entry.get("kind") == "attachment"
-                    and entry.get("referenceId") == request.attachment_reference_id
-                )
-            )
-            if len(kept) != len(draft.references):
-                writer.update_draft(
-                    draft_id=draft.draft_id,
-                    expected_version=draft.version,
-                    text_content=draft.text_content,
-                    references=kept,
-                    target=draft.target,
-                    stashed_from_draft_id=draft.stashed_from_draft_id,
-                    expires_at_us=draft.expires_at_us,
-                    updated_at_us=settlement.settled_at_us,
-                )
         return _ack(
             REMOVE_STAGED_ATTACHMENT_COMMAND,
             request.command_id,

@@ -16,7 +16,9 @@ fail closed) and any host upload or UI.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -353,8 +355,17 @@ def test_direct_submit_persists_pinned_references_in_the_message_and_the_queue_r
     assert [dict(part) for part in queue.editable_parts] == [
         {"type": "text", "visibility": "standard", "payload": {"text": "look at these"}}
     ]
-    # The staged rows are the actor's own authority, not consumed by sending.
-    assert (_row(svc, "file-a"), _row(svc, "file-b")) == staged_before
+    # R151.D7: the message's commit binds the files it pinned -- the same rows, now
+    # bound, so they stop counting toward the cap and stay with this message.
+    for before_row, after_row in zip(staged_before, (_row(svc, "file-a"), _row(svc, "file-b")), strict=True):
+        assert before_row is not None and after_row is not None
+        assert after_row.lifecycle == "bound" and after_row.bound_at_us is not None
+        assert after_row == dataclasses.replace(
+            before_row,
+            bound_at_us=after_row.bound_at_us,
+            version=before_row.version + 1,
+            updated_at_us=after_row.updated_at_us,
+        )
     _assert_no_file_material(svc)
 
     # Transcript/readback: the queue projection states the same references, in order.
@@ -870,8 +881,9 @@ def test_an_earlier_turns_attachment_is_reproved_by_evidence_not_by_the_composer
     provider = _Provider()
     assert _executor(svc, provider).execute_next() == "cmd-c7a-submit.gen"
 
-    # The actor clears the composer; the later turn still carries the file it was sent with.
-    assert isinstance(_remove(svc, "file-a", command_id="cmd-remove-a"), SuccessResponseEnvelope)
+    # The actor clears the composer: a sent file is bound to its message and is never
+    # released (R151.D7); the later turn still carries the file it was sent with.
+    _refused(_remove(svc, "file-a", command_id="cmd-remove-a"), "conflict")
     assert isinstance(_submit(svc, [], command_id="cmd-c7a-second", text="and now?"), SuccessResponseEnvelope)
     assert _executor(svc, provider).execute_next() == "cmd-c7a-second.gen"
     assert _job_outcome(svc, "cmd-c7a-second.gen")[:2] == ("succeeded", None)
@@ -892,14 +904,14 @@ def test_an_earlier_turns_attachment_is_reproved_by_evidence_not_by_the_composer
 
 # --- 5. revoked between admission and generation -----------------------------------------------
 
-_REVOCATIONS = ("removed", "tombstoned", "integrity-failed", "blob-missing", "blob-substituted")
+# "removed" is gone: since R151.D7 a sent message's file is bound and cannot be released
+# from under it (test_a_sent_files_stage_cannot_be_released_and_the_answer_resolves_it).
+_REVOCATIONS = ("tombstoned", "integrity-failed", "blob-missing", "blob-substituted")
 
 
 def _revoke(service: Any, case: str) -> None:
     digest = _digest(OTHER)
-    if case == "removed":
-        _withdraw_held(service, "file-b")
-    elif case == "tombstoned":
+    if case == "tombstoned":
         _tombstone(service, "file-b")
     elif case == "integrity-failed":
         with _fenced(service):
@@ -916,6 +928,32 @@ def _revoke(service: Any, case: str) -> None:
         blob_path(service.layout.blobs_path, digest).write_bytes(b"X" * len(OTHER))
     else:  # pragma: no cover
         raise AssertionError(case)
+
+
+def test_a_sent_files_stage_cannot_be_released_and_the_answer_resolves_it(svc: Any) -> None:
+    """R151.D7: the sent message owns its files. Neither RemoveStagedAttachment nor a
+    write underneath can release a bound stage, so its answer -- and any Retry or
+    Regenerate of it -- resolves the file from the message."""
+    revision_a = _staged(svc, "file-a")
+    assert isinstance(_submit(svc, [_ref("file-a", revision_a)]), SuccessResponseEnvelope)
+    _refused(_remove(svc, "file-a", command_id="cmd-remove-bound"), "conflict")
+    row = _row(svc, "file-a")
+    assert row is not None and row.lifecycle == "bound"
+    with pytest.raises(sqlite3.IntegrityError, match="bound"), _fenced(svc):
+        transition_staged_attachment(
+            svc.connection,
+            workspace_id=WORKSPACE_ID,
+            conversation_id=CONVERSATION_ID,
+            actor_id=PRINCIPAL,
+            attachment_reference_id="file-a",
+            expected_version=row.version,
+            state="removed",
+            draft_id=row.draft_id,
+            updated_at_us=row.updated_at_us + 1,
+        )
+    provider = _Provider()
+    assert _executor(svc, provider).execute_next() == "cmd-c7a-submit.gen"
+    assert _job_outcome(svc, "cmd-c7a-submit.gen")[:2] == ("succeeded", None)
 
 
 @pytest.mark.parametrize("case", _REVOCATIONS)

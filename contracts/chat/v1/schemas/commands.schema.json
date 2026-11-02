@@ -536,7 +536,7 @@
     },
     "StageAttachmentRequest": {
       "title": "StageAttachmentRequest",
-      "description": "Stages an already-uploaded File Reference for composition. Never accepts raw bytes on this wire boundary.",
+      "description": "Stages an already-uploaded File Reference for composition. Never accepts raw bytes on this wire boundary. Lifecycle (R151.D7): a staged file is `active` (unbound: in the tray, a draft or a waiting queue row) until the commit of the first message that pins it binds it (`bound`); only `active` unbound files count toward the 64-file cap per conversation and actor. A bound file is never released or expired and stays with its message, so a Retry or Regenerate resolves it from the message. A file is `removed` by RemoveStagedAttachment, or `expired` by the one declared backstop (`StagingExpirySeconds`: unbound, held by no draft or waiting queue row, and unchanged that long), checked at service start and inside this command before the cap is applied. Expiry and removal are accounting only: no evidence byte is deleted. Staging a file already `active` (including bound) is a conflict. `AttachmentListQuery` states each file's lifecycle, holders and availability.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "attachmentReferenceId", "commandId", "conversationId", "protocolVersion", "workspaceId"],
@@ -564,7 +564,7 @@
     },
     "RemoveStagedAttachmentRequest": {
       "title": "RemoveStagedAttachmentRequest",
-      "description": "Release one active staged attachment of this conversation and actor. Refused, writing nothing, while any of the actor's `queued` submissions -- on any branch, waiting or already dispatched -- holds the file; the refusal names those rows, and the caller updates or cancels them first.",
+      "description": "Release one active, unbound staged attachment of this conversation and actor (R151.D7). Refused with `conflict`, writing nothing, while the file is bound to a sent message (it stays with that message), or while any of the actor's drafts or `queued` submissions -- on any branch, waiting or already dispatched -- holds it; that refusal names the holders, and the caller updates the draft or updates or cancels the queued submission first. A reference this actor never staged in this conversation is `not_found`, distinct from one already released (`conflict`).",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "attachmentReferenceId", "commandId", "conversationId", "protocolVersion", "workspaceId"],

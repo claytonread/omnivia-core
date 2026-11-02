@@ -687,10 +687,11 @@ def _attachment_file_part(
     """One accepted `attachment` part as the provider contract's `file` part, revalidated.
 
     The part carries the opaque `AttachmentReference` and nothing else: no path, URL or
-    byte. The trigger Message's attachment (`current`) is re-proved as admission proved it,
-    staged row and a full re-hash included; an earlier turn's is re-proved against the
-    evidence alone, so the composer removing a long-sent file does not break every later
-    turn of the branch.
+    byte. Every attachment is re-proved against the evidence -- the trigger Message's
+    (`current`) with a full re-hash as well. None needs its staged row: since R151.D7
+    the message itself owns the files it pinned (0082 binds them in its commit), so a
+    Retry or Regenerate resolves them from the message even where an older client
+    released the stage, and only a revoked, tombstoned or corrupt file is unavailable.
     """
     reference = attachment_reference_of_part(payload)
     if reference is None:
@@ -707,7 +708,7 @@ def _attachment_file_part(
             actor_id=message.author_id,
             references=(reference,),
             blobs_root=blobs_root,
-            require_staged=current,
+            require_staged=False,
             rehash=current,
         )
     except AttachmentRefused:
