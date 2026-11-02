@@ -708,8 +708,8 @@
       "repository": "omnivia-core",
       "state": "candidate",
       "predecessor": 80,
-      "sha256": "d213da736ecf1ef029282d8f06d423c01f0b021cc9202f0fa1c47a67f39257f6",
-      "introduced_commit": "084c74b67b67510238ff34ecb7a05a442289298d",
+      "sha256": "8a5e73fd0658cc24ce7f3ea94266cf3919c9205c4a2cadba078bed0c13e71f61",
+      "introduced_commit": "d9e69ce8e5cf216f6e5b646a9eba22459494138e",
       "accepted_commit": null
     }
   ]
