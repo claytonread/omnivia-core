@@ -17,22 +17,28 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import pytest
 import test_application_audit_idempotency_migration as m1
+import test_chat_direction_admission as steer
 import test_chat_offline_queue as gb05
 import test_v06_5_s0_mutation_foundation as s0
+from omnivia_core_runtime.service.chat_snapshot import resolve_chat_snapshot
 from omnivia_core_runtime.storage import chat
 from test_chat_offline_queue import owned, seeded  # noqa: F401  (pytest fixtures)
 from test_chat_submit_message_resolver import (
     ACTOR_ID,
     BASE_US,
+    BRANCH_ID,
     CHAT_TABLES,
     CONVERSATION_ID,
+    GRAPH_REVISION,
     PRINCIPAL,
     ROOT_MESSAGE_ID,
     WORKSPACE_ID,
     _counts,
     _dispatcher,
     _request,
+    _submit_command,
 )
 
 from omnivia_core.chat_contract.v1 import PROTOCOL_VERSION
@@ -40,6 +46,7 @@ from omnivia_core.contracts.v1 import (
     ErrorResponseEnvelope,
     SuccessResponseEnvelope,
 )
+from omnivia_core.contracts.v1.generated import ChatSnapshotInput
 
 SAVE_COMMAND_ID = "cmd-c5a-save"
 DISCARD_COMMAND_ID = "cmd-c5a-discard"
@@ -106,6 +113,7 @@ def _discard(
     idempotency_key: str = f"idem-{DISCARD_COMMAND_ID}",
     request_id: str = f"req-{DISCARD_COMMAND_ID}",
     actor_id: str = PRINCIPAL,
+    expected_version: int = 1,
 ) -> Any:
     return _dispatcher(holder).dispatch(
         _request(
@@ -116,6 +124,7 @@ def _discard(
                 "conversationId": CONVERSATION_ID,
                 "actorId": actor_id,
                 "draftId": draft_id,
+                "expectedVersion": expected_version,
             },
             command_name="DiscardDraft",
             idempotency_key=idempotency_key,
@@ -185,11 +194,18 @@ def test_a_second_save_advances_the_slot_row_in_place(seeded: m1.Owned) -> None:
 
     response = _save(
         seeded,
-        _save_command(command_id="cmd-c5a-save-2", text="revised while typing"),
+        _save_command(command_id="cmd-c5a-save-2", text="revised while typing", expected_version=1),
         idempotency_key="idem-cmd-c5a-save-2",
         request_id="req-cmd-c5a-save-2",
     )
     assert isinstance(response, SuccessResponseEnvelope), response
+    # R151.D2: the result names the draft and the version it now holds.
+    assert response.result["command_result"] == {
+        "commandId": "cmd-c5a-save-2",
+        "status": "completed",
+        "resultRef": "draft:cmd-c5a-save.draft",
+        "currentVersion": 2,
+    }
 
     after = _draft(seeded, "cmd-c5a-save.draft")
     assert after is not None
@@ -201,7 +217,7 @@ def test_a_stale_expected_version_conflicts_without_writing(seeded: m1.Owned) ->
     _save(seeded, _save_command())
     _save(
         seeded,
-        _save_command(command_id="cmd-c5a-save-2", text="revised"),
+        _save_command(command_id="cmd-c5a-save-2", text="revised", expected_version=1),
         idempotency_key="idem-cmd-c5a-save-2",
         request_id="req-cmd-c5a-save-2",
     )
@@ -217,9 +233,16 @@ def test_a_stale_expected_version_conflicts_without_writing(seeded: m1.Owned) ->
         idempotency_key="idem-cmd-c5a-save-stale",
         request_id="req-cmd-c5a-save-stale",
     )
-    assert isinstance(response, ErrorResponseEnvelope), response
-    assert response.error.code == "conflict"
-    assert _counts(seeded) == before
+    # R151.D2: settled, naming the draft it lost to and that draft's version.
+    assert isinstance(response, SuccessResponseEnvelope), response
+    assert response.result["command_result"] == {
+        "commandId": "cmd-c5a-save-stale",
+        "status": "conflict",
+        "resultRef": "draft:cmd-c5a-save.draft",
+        "currentVersion": 2,
+    }
+    after = _counts(seeded)
+    assert {t: after[t] for t in CHAT_TABLES} == {t: before[t] for t in CHAT_TABLES}
     draft = _draft(seeded, "cmd-c5a-save.draft")
     assert draft is not None and draft.version == 2
 
@@ -368,7 +391,7 @@ def test_a_save_after_a_discard_overwrites_the_same_row_in_place(
 
     response = _save(
         seeded,
-        _save_command(command_id="cmd-c5a-save-3", text="started again"),
+        _save_command(command_id="cmd-c5a-save-3", text="started again", expected_version=2),
         idempotency_key="idem-cmd-c5a-save-3",
         request_id="req-cmd-c5a-save-3",
     )
@@ -511,3 +534,178 @@ def test_a_saved_draft_survives_a_restart_and_replays_against_it(
         assert after["omnivia_chat_drafts"] == before["omnivia_chat_drafts"]
     finally:
         reopened.connection.close()
+
+
+# --- R151.D2: Core owns the draft -- no silent overwrite, CAS discard, consumed by the send
+
+
+def test_a_first_save_never_overwrites_a_draft_it_did_not_see(seeded: m1.Owned) -> None:
+    _save(seeded, _save_command(text="typed in the first window"))
+    before = _counts(seeded)
+    response = _save(
+        seeded,
+        _save_command(command_id="cmd-d2-other-window", text="typed in a second window"),
+        idempotency_key="idem-cmd-d2-other-window",
+        request_id="req-cmd-d2-other-window",
+    )
+    assert isinstance(response, SuccessResponseEnvelope), response
+    assert response.result["command_result"] == {
+        "commandId": "cmd-d2-other-window",
+        "status": "conflict",
+        "resultRef": "draft:cmd-c5a-save.draft",
+        "currentVersion": 1,
+    }
+    after = _counts(seeded)
+    assert {t: after[t] for t in CHAT_TABLES} == {t: before[t] for t in CHAT_TABLES}
+    kept = _draft(seeded, "cmd-c5a-save.draft")
+    assert kept is not None and kept.text_content == "typed in the first window"
+
+
+def test_a_discard_at_a_stale_version_keeps_the_newer_draft(seeded: m1.Owned) -> None:
+    _save(seeded, _save_command(text="first"))
+    _save(
+        seeded,
+        _save_command(command_id="cmd-d2-newer", text="newer text", expected_version=1),
+        idempotency_key="idem-cmd-d2-newer",
+        request_id="req-cmd-d2-newer",
+    )
+    response = _discard(seeded, draft_id="cmd-c5a-save.draft", expected_version=1)
+    assert isinstance(response, SuccessResponseEnvelope), response
+    assert response.result["command_result"]["status"] == "conflict"
+    assert response.result["command_result"]["currentVersion"] == 2
+    kept = _draft(seeded, "cmd-c5a-save.draft")
+    assert kept is not None and (kept.text_content, kept.version) == ("newer text", 2)
+
+    emptied = _discard(
+        seeded,
+        draft_id="cmd-c5a-save.draft",
+        expected_version=2,
+        command_id="cmd-d2-discard-current",
+        idempotency_key="idem-cmd-d2-discard-current",
+        request_id="req-cmd-d2-discard-current",
+    )
+    assert isinstance(emptied, SuccessResponseEnvelope), emptied
+    assert emptied.result["command_result"] == {
+        "commandId": "cmd-d2-discard-current",
+        "status": "completed",
+        "resultRef": "draft:cmd-c5a-save.draft",
+        "currentVersion": 3,
+    }
+
+
+def _send_consuming(holder: m1.Owned, kind: str, consumes: Mapping[str, Any]) -> Any:
+    if kind == "SubmitMessage":
+        command = _submit_command(
+            command_id="cmd-d2-send",
+            message_id="cmd-d2-send.msg",
+            actorId=PRINCIPAL,
+            consumesDraft=dict(consumes),
+        )
+    elif kind == "EnqueueMessage":
+        command = gb05._enqueue_command(command_id="cmd-d2-send", consumesDraft=dict(consumes))
+    else:
+        job_id = steer._running(holder)
+        return steer._send(holder, steer._steer(job_id, command_id="cmd-d2-send", consumesDraft=dict(consumes)))
+    return _dispatcher(holder).dispatch(
+        _request(command, command_name=kind, idempotency_key="idem-cmd-d2-send", request_id="req-cmd-d2-send")
+    )
+
+
+@pytest.mark.parametrize("kind", ["SubmitMessage", "EnqueueMessage", "SubmitSteeringInput"])
+@pytest.mark.parametrize("case", ["consumed", "kept-newer", "absent"])
+def test_a_send_consumes_its_draft_in_its_own_transaction_only_at_the_version_sent(
+    seeded: m1.Owned, kind: str, case: str
+) -> None:
+    _save(seeded, _save_command(text="the text being sent"))
+    if case == "kept-newer":
+        _save(
+            seeded,
+            _save_command(command_id="cmd-d2-typed-after", text="typed after pressing send", expected_version=1),
+            idempotency_key="idem-cmd-d2-typed-after",
+            request_id="req-cmd-d2-typed-after",
+        )
+    draft_id = "cmd-c5a-save.draft" if case != "absent" else "cmd-d2-no-such.draft"
+
+    response = _send_consuming(seeded, kind, {"draftId": draft_id, "version": 1})
+    assert isinstance(response, SuccessResponseEnvelope), response
+    consumption = response.result["command_result"]["draftConsumption"]
+    draft = _draft(seeded, "cmd-c5a-save.draft")
+    assert draft is not None
+    if case == "consumed":
+        assert consumption == {"draftId": draft_id, "outcome": "consumed", "version": 2}
+        assert (draft.text_content, draft.version) == ("", 2)
+    elif case == "kept-newer":
+        assert consumption == {"draftId": draft_id, "outcome": "kept-newer", "version": 2}
+        assert (draft.text_content, draft.version) == ("typed after pressing send", 2)
+    else:
+        assert consumption == {"draftId": draft_id, "outcome": "absent"}
+        assert (draft.text_content, draft.version) == ("the text being sent", 1)
+
+
+def test_a_send_without_consumes_draft_reports_none_and_leaves_the_draft(seeded: m1.Owned) -> None:
+    _save(seeded, _save_command(text="kept"))
+    response = _dispatcher(seeded).dispatch(
+        _request(_submit_command(command_id="cmd-d2-plain", message_id="cmd-d2-plain.msg", actorId=PRINCIPAL))
+    )
+    assert isinstance(response, SuccessResponseEnvelope), response
+    assert "draftConsumption" not in response.result["command_result"]
+    kept = _draft(seeded, "cmd-c5a-save.draft")
+    assert kept is not None and kept.text_content == "kept"
+
+
+def test_a_snapshot_taken_from_a_device_shows_the_drafts_saved_without_one(seeded: m1.Owned) -> None:
+    """SaveDraft names no device, so drafts are written at device ""; a device-scoped
+    snapshot (its view state is per device) must still show them."""
+    _save(seeded, _save_command(text="saved from any window"))
+    with chat.chat_writer(
+        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation
+    ) as writer:
+        writer.insert_view_state(
+            conversation_id=CONVERSATION_ID,
+            actor_id=PRINCIPAL,
+            device_id="device-d2",
+            active_branch_id=BRANCH_ID,
+            last_seen_graph_revision=GRAPH_REVISION,
+            schema_version=1,
+            updated_at_us=BASE_US + 5,
+        )
+    query = {
+        "requestId": "req-d2-device",
+        "workspaceId": WORKSPACE_ID,
+        "conversationId": CONVERSATION_ID,
+        "actorId": PRINCIPAL,
+        "deviceId": "device-d2",
+    }
+    context = gb05._snapshot_context("req-d2-device")
+    snapshot = resolve_chat_snapshot(
+        seeded.connection,
+        ChatSnapshotInput(conversation_id=CONVERSATION_ID, snapshot_query=query),
+        context,
+    )["snapshot"]
+    assert [draft["text"] for draft in snapshot["composerDrafts"]] == ["saved from any window"]
+
+
+def test_a_send_never_consumes_another_actors_draft(seeded: m1.Owned) -> None:
+    with chat.chat_writer(
+        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation
+    ) as writer:
+        writer.insert_draft(
+            draft_id="draft-d2-someone-else",
+            conversation_id=CONVERSATION_ID,
+            actor_id=ACTOR_ID,
+            mode="normal",
+            text_content="theirs",
+            references=(),
+            source_message_id=None,
+            target=None,
+            schema_version=1,
+            updated_at_us=BASE_US + 7,
+        )
+    response = _send_consuming(seeded, "SubmitMessage", {"draftId": "draft-d2-someone-else", "version": 1})
+    assert isinstance(response, SuccessResponseEnvelope), response
+    assert response.result["command_result"]["draftConsumption"] == {
+        "draftId": "draft-d2-someone-else",
+        "outcome": "absent",
+    }
+    theirs = _draft(seeded, "draft-d2-someone-else")
+    assert theirs is not None and (theirs.text_content, theirs.version) == ("theirs", 1)

@@ -24,7 +24,7 @@
     },
     "CommandResultEnvelope": {
       "title": "CommandResultEnvelope",
-      "description": "The one stable command-result envelope frozen by the accepted technical delivery specification §10: every Chat command result is reportable through this closed shape regardless of its own richer, typed result record (`CommandAck`, `MessageSubmittedResult`, etc., which MAY be carried by reference in `resultRef`). `status` is closed to `accepted | completed | rejected | conflict`. Deterministic error/version rule: `error` is required for `rejected`; `error` and `currentVersion` are both optional for `conflict`, so a caller may see a stable error explaining the conflict, a `currentVersion` to re-read and retry, both, or neither; `error` is forbidden for `accepted` and `completed`. `error.code` is a value from the frozen, stable, shared `ErrorCode` registry (`common.schema.json#/$defs/ErrorCode`), never an arbitrary string, and `error.message` is bounded and display-safe, never a raw exception. `currentVersion` is generic command-conflict resource-version context, not itself a `ConversationViewState` optimistic-concurrency token: it uses the generic `ResourceVersion` type because the resource in conflict is not always a view-state row.",
+      "description": "The one stable command-result envelope frozen by the accepted technical delivery specification §10: every Chat command result is reportable through this closed shape regardless of its own richer, typed result record (`CommandAck`, `MessageSubmittedResult`, etc., which MAY be carried by reference in `resultRef`). `status` is closed to `accepted | completed | rejected | conflict`. Deterministic error/version rule: `error` is required for `rejected`; `error` and `currentVersion` are both optional for `conflict`, so a caller may see a stable error explaining the conflict, a `currentVersion` to re-read and retry, both, or neither; `error` is forbidden for `accepted` and `completed`. `error.code` is a value from the frozen, stable, shared `ErrorCode` registry (`common.schema.json#/$defs/ErrorCode`), never an arbitrary string, and `error.message` is bounded and display-safe, never a raw exception. `currentVersion` is generic command-conflict resource-version context, not itself a `ConversationViewState` optimistic-concurrency token: it uses the generic `ResourceVersion` type because the resource in conflict is not always a view-state row. A completed `SaveDraft` or `DiscardDraft` also states `currentVersion`: the version its draft now holds (R151.D2), and a send that stated `consumesDraft` states `draftConsumption`.",
       "type": "object",
       "additionalProperties": false,
       "required": ["commandId", "status"],
@@ -46,7 +46,18 @@
             "message": { "type": "string", "minLength": 1, "maxLength": 2048 }
           }
         },
-        "currentVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ResourceVersion" }
+        "currentVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ResourceVersion" },
+        "draftConsumption": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["draftId", "outcome"],
+          "description": "What a send's `consumesDraft` did, in the send's own transaction (R151.D2): `consumed` -- the draft was at the stated version and is now emptied (as `DiscardDraft` empties it), `version` is the version it now holds; `kept-newer` -- the draft had moved past the stated version (newer text was saved) and is untouched, `version` is that newer version; `absent` -- no draft of this conversation and actor has that id, and nothing was touched. Present only when the request stated `consumesDraft`.",
+          "properties": {
+            "draftId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/DraftId" },
+            "outcome": { "enum": ["consumed", "kept-newer", "absent"] },
+            "version": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ViewStateVersion" }
+          }
+        }
       },
       "if": {
         "properties": { "status": { "const": "rejected" } },
@@ -195,6 +206,7 @@
     },
     "SaveDraftRequest": {
       "title": "SaveDraftRequest",
+      "description": "Saves the actor's draft in one composer slot (one draft per conversation, actor and mode). An empty slot takes a new draft (the stated `draftId`, else a derived one). An occupied slot is changed only when the request names that draft (or none) AND states `expectedVersion` equal to its current version (R151.D2): a save that states no version, a stale version, or another `draftId` would overwrite a draft it never saw, so it settles as `status: \"conflict\"` with `resultRef: \"draft:<occupant id>\"` and `currentVersion`, writing nothing. On success `resultRef` names the draft and `currentVersion` is the version it now holds, so no read-back is needed.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "attachmentReferences", "commandId", "contextReferences", "conversationId", "mode", "protocolVersion", "text", "workspaceId"],
@@ -227,18 +239,31 @@
         "idempotentReplay": { "type": "boolean" }
       }
     },
-    "DiscardDraftRequest": {
-      "title": "DiscardDraftRequest",
+    "DraftConsumptionRequest": {
+      "title": "DraftConsumptionRequest",
+      "description": "`consumesDraft` on a send (R151.D2): the draft whose text this send carries, at the version the caller read. Core empties it in the send's own transaction only if it is still at that version, and reports the outcome as the result's `draftConsumption`; a separate `DiscardDraft` after a send is no longer needed.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["actorId", "commandId", "conversationId", "draftId", "protocolVersion", "workspaceId"],
+      "required": ["draftId", "version"],
+      "properties": {
+        "draftId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/DraftId" },
+        "version": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ViewStateVersion" }
+      }
+    },
+    "DiscardDraftRequest": {
+      "title": "DiscardDraftRequest",
+      "description": "Empties one draft, at the version the caller saw (R151.D2). A draft another window or device has since saved is not erased: the command settles as `status: \"conflict\"` with `resultRef: \"draft:<id>\"` and `currentVersion`, writing nothing. On success `currentVersion` is the version the emptied draft now holds.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "commandId", "conversationId", "draftId", "expectedVersion", "protocolVersion", "workspaceId"],
       "properties": {
         "protocolVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ProtocolVersion" },
         "commandId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/CommandId" },
         "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
         "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
         "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
-        "draftId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/DraftId" }
+        "draftId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/DraftId" },
+        "expectedVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ViewStateVersion" }
       }
     },
     "EnqueueMessageRequest": {
@@ -258,7 +283,8 @@
         "attachmentReferences": { "type": "array", "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/AttachmentReference" }, "maxItems": 64 },
         "contextReferences": { "type": "array", "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ContextReference" }, "maxItems": 64 },
         "targetReference": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/TargetReference" },
-        "providerRoute": { "$ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/ProviderRouteBinding" }
+        "providerRoute": { "$ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/ProviderRouteBinding" },
+        "consumesDraft": { "$ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/DraftConsumptionRequest" }
       }
     },
     "QueuedSubmissionResult": {
@@ -369,7 +395,8 @@
         "targetReference": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/TargetReference" },
         "providerRoute": { "$ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/ProviderRouteBinding" },
         "fromQueuedSubmissionId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/QueuedSubmissionId" },
-        "clientCorrelationHint": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ClientCorrelationHint" }
+        "clientCorrelationHint": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ClientCorrelationHint" },
+        "consumesDraft": { "$ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/DraftConsumptionRequest" }
       }
     },
     "MessageSubmittedResult": {
@@ -677,7 +704,8 @@
           "description": "The authored Direction content: closed, text-only `DirectionTextPart`s. Bounded to fit the Direction's durable row: at most 16 parts of at most 4000 Unicode code points each, and the canonical JSON object `{\"editableParts\": [...]}` stored as the Direction's content -- keys sorted, compact separators, non-ASCII emitted as itself, as `to_canonical_json` serializes it -- is at most 16384 UTF-8 bytes. JSON Schema cannot compare an aggregate UTF-8 byte length, so that limit is normative contract metadata enforced by the package codec (`validate_direction_content`; `DIRECTION_CONTENT_MAX_UTF8_BYTES`), not by this keyword set." },
         "attachmentReferences": { "type": "array", "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/AttachmentReference" }, "maxItems": 0 },
         "contextReferences": { "type": "array", "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ContextReference" }, "maxItems": 0 },
-        "supersedesDirectionId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/DirectionId" }
+        "supersedesDirectionId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/DirectionId" },
+        "consumesDraft": { "$ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/DraftConsumptionRequest" }
       }
     },
     "DirectionSubmittedResult": {

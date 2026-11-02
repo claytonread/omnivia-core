@@ -151,6 +151,7 @@ from omnivia_core_runtime.service.mutation import MutationSettlementContext
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.storage.chat import (
     ChatWriter,
+    Draft,
     QueuedSubmission,
     StaleVersion,
     read_active_draft,
@@ -323,6 +324,7 @@ _FIELDS: Final = frozenset(
         "providerRoute",
         "fromQueuedSubmissionId",
         "clientCorrelationHint",
+        "consumesDraft",
     }
 )
 #: `commands.schema.json#/$defs/SubmitMessageRequest`'s all-or-none expected-head
@@ -481,6 +483,7 @@ _ENQUEUE_FIELDS: Final = frozenset(
         "contextReferences",
         "targetReference",
         "providerRoute",
+        "consumesDraft",
     }
 )
 _UPDATE_QUEUE_FIELDS: Final = frozenset(
@@ -588,6 +591,14 @@ class _ProviderRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class _DraftConsumption:
+    """`consumesDraft` (R151.D2): the draft the send consumes, at the version sent."""
+
+    draft_id: str
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
 class _SubmitMessage:
     """One decoded `SubmitMessageRequest`, in the variant this build serves.
 
@@ -610,6 +621,7 @@ class _SubmitMessage:
     attachment_references: tuple[Mapping[str, Any], ...]
     provider_route: _ProviderRoute | None = None
     context_references: tuple[Mapping[str, Any], ...] = ()
+    consumes_draft: _DraftConsumption | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -631,6 +643,7 @@ class _EnqueueMessage:
     attachment_references: tuple[Mapping[str, Any], ...]
     provider_route: _ProviderRoute | None = None
     context_references: tuple[Mapping[str, Any], ...] = ()
+    consumes_draft: _DraftConsumption | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1156,6 +1169,54 @@ def _editable_part_wire(part: _Part) -> Mapping[str, Any]:
     }
 
 
+def _consumes_draft(command: Mapping[str, Any]) -> _DraftConsumption | None:
+    """The optional `consumesDraft` member: exactly `{draftId, version}`."""
+    if "consumesDraft" not in command:
+        return None
+    value = command["consumesDraft"]
+    if not isinstance(value, Mapping) or set(value) != {"draftId", "version"}:
+        raise _invalid("consumesDraft", "is not exactly a draftId and a version")
+    return _DraftConsumption(
+        draft_id=_identifier(value, "draftId"), version=_positive_integer(value, "version")
+    )
+
+
+def _consume_draft(
+    writer: ChatWriter,
+    *,
+    conversation_id: str,
+    actor_id: str,
+    consumption: _DraftConsumption | None,
+    now_us: int,
+) -> Mapping[str, Any] | None:
+    """Clear the sent draft in the send's own transaction, only at the version sent.
+
+    R151.D2: a separate DiscardDraft after the send left a crash window where sent
+    text came back, and could erase text typed meanwhile. Here the draft is emptied
+    (as DiscardDraft empties it: 0029 forbids DELETE) only if its version is still
+    the one the caller sent; newer text is kept. `absent` is a draft id that is not
+    this conversation's and actor's -- nothing is touched.
+    """
+    if consumption is None:
+        return None
+    draft = read_draft(writer.connection, workspace_id=writer.workspace_id, draft_id=consumption.draft_id)
+    if draft is None or draft.conversation_id != conversation_id or draft.actor_id != actor_id:
+        return {"draftId": consumption.draft_id, "outcome": "absent"}
+    if draft.version != consumption.version:
+        return {"draftId": draft.draft_id, "outcome": "kept-newer", "version": draft.version}
+    writer.update_draft(
+        draft_id=draft.draft_id,
+        expected_version=draft.version,
+        text_content="",
+        references=(),
+        target=None,
+        stashed_from_draft_id=draft.stashed_from_draft_id,
+        expires_at_us=draft.expires_at_us,
+        updated_at_us=now_us,
+    )
+    return {"draftId": draft.draft_id, "outcome": "consumed", "version": draft.version + 1}
+
+
 def _decode(command: Mapping[str, Any]) -> _SubmitMessage:
     """Decode one `SubmitMessageRequest`, or refuse it as an invalid request.
 
@@ -1253,6 +1314,7 @@ def _decode(command: Mapping[str, Any]) -> _SubmitMessage:
         attachment_references=attachment_references,
         provider_route=_provider_route(command),
         context_references=_context_references(contexts),
+        consumes_draft=_consumes_draft(command),
     )
 
 
@@ -1308,6 +1370,7 @@ def _decode_enqueue(command: Mapping[str, Any]) -> _EnqueueMessage:
         attachment_references=attachment_references,
         provider_route=_provider_route(command),
         context_references=_context_references(contexts),
+        consumes_draft=_consumes_draft(command),
     )
 
 
@@ -2050,6 +2113,8 @@ def _ack(
     conversation_authority: ChatConversationExpectation | None = None,
     result_ref: str | None = None,
     status: str = "completed",
+    current_version: int | None = None,
+    draft_consumption: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     """One settled command's result envelope.
 
@@ -2063,7 +2128,11 @@ def _ack(
     return ChatCommandResult(
         command_name=command_name,
         command_result=CommandResultEnvelope(
-            command_id=command_id, status=status, result_ref=result_ref
+            command_id=command_id,
+            status=status,
+            result_ref=result_ref,
+            current_version=current_version,
+            draft_consumption=draft_consumption,
         ).to_wire(),
         conversation_id=conversation_id,
         conversation_authority=conversation_authority,
@@ -2495,7 +2564,18 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
             conversation_id=request.conversation_id,
             generation_job_id=generation_job_id,
         )
-        return _ack(SUBMIT_MESSAGE_COMMAND, request.command_id, request.conversation_id)
+        return _ack(
+            SUBMIT_MESSAGE_COMMAND,
+            request.command_id,
+            request.conversation_id,
+            draft_consumption=_consume_draft(
+                writer,
+                conversation_id=request.conversation_id,
+                actor_id=request.actor_id,
+                consumption=request.consumes_draft,
+                now_us=now,
+            ),
+        )
 
     return command
 
@@ -3489,6 +3569,13 @@ def _enqueue_message(
             request.command_id,
             request.conversation_id,
             result_ref=f"{_QUEUED_SUBMISSION_RESULT_REF_PREFIX}{queued_submission_id}",
+            draft_consumption=_consume_draft(
+                writer,
+                conversation_id=request.conversation_id,
+                actor_id=request.actor_id,
+                consumption=request.consumes_draft,
+                now_us=settlement.settled_at_us,
+            ),
         )
 
     return command
@@ -4057,6 +4144,7 @@ _DISCARD_DRAFT_FIELDS: Final = frozenset(
         "conversationId",
         "actorId",
         "draftId",
+        "expectedVersion",
     }
 )
 #: `draft:<id>` names the draft row a `SaveDraft` just wrote or advanced, the same
@@ -4095,6 +4183,7 @@ class _DiscardDraft:
     conversation_id: str
     actor_id: str
     draft_id: str
+    expected_version: int
 
 
 def _decode_save_draft(command: Mapping[str, Any]) -> _SaveDraft:
@@ -4209,6 +4298,24 @@ def _decode_discard_draft(command: Mapping[str, Any]) -> _DiscardDraft:
         conversation_id=_identifier(command, "conversationId"),
         actor_id=_identifier(command, "actorId"),
         draft_id=_identifier(command, "draftId"),
+        expected_version=_positive_integer(command, "expectedVersion"),
+    )
+
+
+def _draft_conflict(command_name: str, request_command_id: str, conversation_id: str, draft: Draft) -> Mapping[str, Any]:
+    """A draft CAS refusal that names the row it lost to (R151.D2).
+
+    Settled, writing nothing, as `status: "conflict"` with `resultRef: "draft:<id>"`
+    and `currentVersion`: the occupant's identity and version, so the caller can show
+    or merge the draft another window or device saved instead of overwriting it.
+    """
+    return _ack(
+        command_name,
+        request_command_id,
+        conversation_id,
+        status="conflict",
+        result_ref=f"{_DRAFT_RESULT_REF_PREFIX}{draft.draft_id}",
+        current_version=draft.version,
     )
 
 
@@ -4281,8 +4388,8 @@ def _save_draft(request: _SaveDraft, blobs_root: Path | None) -> ChatCommand:
         if request.draft_id is not None:
             draft_id = request.draft_id
             if existing is not None and existing.draft_id != draft_id:
-                raise ChatAggregateConflict(
-                    "another draft already occupies this composer slot"
+                return _draft_conflict(
+                    SAVE_DRAFT_COMMAND, request.command_id, request.conversation_id, existing
                 )
             named = read_draft(
                 writer.connection,
@@ -4309,11 +4416,13 @@ def _save_draft(request: _SaveDraft, blobs_root: Path | None) -> ChatCommand:
         )
         now = settlement.settled_at_us
         if existing is not None and existing.draft_id == draft_id:
-            if (
-                request.expected_version is not None
-                and existing.version != request.expected_version
-            ):
-                raise ChatAggregateConflict("the draft's version moved")
+            # R151.D2: an existing row is changed only at the version the caller saw. A
+            # save that states none -- a first save from a window or device that never
+            # read this row -- would otherwise overwrite it unseen.
+            if request.expected_version is None or existing.version != request.expected_version:
+                return _draft_conflict(
+                    SAVE_DRAFT_COMMAND, request.command_id, request.conversation_id, existing
+                )
             writer.update_draft(
                 draft_id=draft_id,
                 expected_version=existing.version,
@@ -4342,6 +4451,12 @@ def _save_draft(request: _SaveDraft, blobs_root: Path | None) -> ChatCommand:
             request.command_id,
             request.conversation_id,
             result_ref=f"{_DRAFT_RESULT_REF_PREFIX}{draft_id}",
+            # R151.D2: the version this save left, so no read-back is needed.
+            current_version=(
+                existing.version + 1
+                if existing is not None and existing.draft_id == draft_id
+                else 1
+            ),
         )
 
     return command
@@ -4374,6 +4489,12 @@ def _discard_draft(request: _DiscardDraft) -> ChatCommand:
             or draft.actor_id != request.actor_id
         ):
             raise ChatAggregateConflict("the draft is not discardable")
+        # R151.D2: discard only the version the caller saw; newer text another window
+        # saved is not erased.
+        if draft.version != request.expected_version:
+            return _draft_conflict(
+                DISCARD_DRAFT_COMMAND, request.command_id, request.conversation_id, draft
+            )
         writer.update_draft(
             draft_id=request.draft_id,
             expected_version=draft.version,
@@ -4388,6 +4509,8 @@ def _discard_draft(request: _DiscardDraft) -> ChatCommand:
             DISCARD_DRAFT_COMMAND,
             request.command_id,
             request.conversation_id,
+            result_ref=f"{_DRAFT_RESULT_REF_PREFIX}{request.draft_id}",
+            current_version=draft.version + 1,
         )
 
     return command
@@ -4870,6 +4993,7 @@ class _SubmitSteeringInput:
     expected_version: int
     parts: tuple[Mapping[str, Any], ...]
     supersedes_direction_id: str | None
+    consumes_draft: _DraftConsumption | None = None
 
 
 def _decode_steering_input(command: Mapping[str, Any]) -> _SubmitSteeringInput:
@@ -4895,6 +5019,7 @@ def _decode_steering_input(command: Mapping[str, Any]) -> _SubmitSteeringInput:
             expected_version=plain["expectedControlRevision"],
             parts=tuple(plain["editableParts"]),
             supersedes_direction_id=supersedes,
+            consumes_draft=_consumes_draft(plain),
         )
     raise OperationError(
         ERROR_CODE_INVALID_REQUEST,
@@ -5093,6 +5218,13 @@ def _submit_steering_input(request: _SubmitSteeringInput) -> ChatCommand:
             request.conversation_id,
             status="accepted",
             result_ref=f"{_DIRECTION_RESULT_REF_PREFIX}{direction_id}",
+            draft_consumption=_consume_draft(
+                writer,
+                conversation_id=request.conversation_id,
+                actor_id=request.actor_id,
+                consumption=request.consumes_draft,
+                now_us=now,
+            ),
         )
 
     return command

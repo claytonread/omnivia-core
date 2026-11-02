@@ -5699,12 +5699,15 @@ def read_conversation_snapshot_inputs(
                         branch_id=branch.branch_id,
                     )
                 ),
+                # R151.D2: SaveDraft names no device, so every draft is written at
+                # device "" -- read there, or a snapshot taken with a device id
+                # (which its view state needs) would never show a saved draft.
                 drafts=read_active_drafts(
                     connection,
                     workspace_id=workspace_id,
                     conversation_id=conversation_id,
                     actor_id=actor_id,
-                    device_id=device_id,
+                    device_id="",
                 ),
                 message_feedback=read_message_feedback_for_actor(
                     connection,

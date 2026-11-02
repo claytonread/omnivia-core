@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = 'a3b8f7237d07c7ebc3588d716fb407e56271d8e4a4f6531d3931079a5059c32f'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '0a9cb4bba6194447d482774c0418b41c924fba87a6d426b54acbf24aa9dcbfc5'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -1050,6 +1050,29 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'currentVersion': {
                     '$ref': 'common.schema.json#/$defs/ResourceVersion',
                 },
+                'draftConsumption': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'draftId': {
+                            '$ref': 'common.schema.json#/$defs/DraftId',
+                        },
+                        'outcome': {
+                            'enum': [
+                                'consumed',
+                                'kept-newer',
+                                'absent',
+                            ],
+                        },
+                        'version': {
+                            '$ref': 'common.schema.json#/$defs/ViewStateVersion',
+                        },
+                    },
+                    'required': [
+                        'draftId',
+                        'outcome',
+                    ],
+                    'type': 'object',
+                },
                 'error': {
                     'additionalProperties': False,
                     'properties': {
@@ -1111,6 +1134,22 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             ],
             'type': 'object',
         },
+        'commands.schema.json#/$defs/DraftConsumptionRequest': {
+            'additionalProperties': False,
+            'properties': {
+                'draftId': {
+                    '$ref': 'common.schema.json#/$defs/DraftId',
+                },
+                'version': {
+                    '$ref': 'common.schema.json#/$defs/ViewStateVersion',
+                },
+            },
+            'required': [
+                'draftId',
+                'version',
+            ],
+            'type': 'object',
+        },
         'commands.schema.json#/$defs/SubmitSteeringInputRequest': {
             'additionalProperties': False,
             'properties': {
@@ -1126,6 +1165,9 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 },
                 'commandId': {
                     '$ref': 'common.schema.json#/$defs/CommandId',
+                },
+                'consumesDraft': {
+                    '$ref': 'commands.schema.json#/$defs/DraftConsumptionRequest',
                 },
                 'contextReferences': {
                     'items': {
@@ -1370,6 +1412,9 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             'minimum': 1,
             'type': 'integer',
         },
+        'common.schema.json#/$defs/DraftId': {
+            '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+        },
         'common.schema.json#/$defs/EffectiveDirectionBoundary': {
             'const': 'next_iteration',
         },
@@ -1565,6 +1610,11 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
         },
         'common.schema.json#/$defs/TransportEventId': {
             '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+        },
+        'common.schema.json#/$defs/ViewStateVersion': {
+            'maximum': 9007199254740991,
+            'minimum': 1,
+            'type': 'integer',
         },
         'common.schema.json#/$defs/WorkspaceId': {
             '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',

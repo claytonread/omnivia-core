@@ -442,7 +442,7 @@ def _require_governed_emission(document: Mapping[str, Any], ref: str, record: st
 
 _COMMAND_ERROR_FIELDS: Final[frozenset[str]] = frozenset({"code", "message"})
 _COMMAND_RESULT_ENVELOPE_FIELDS: Final[frozenset[str]] = frozenset(
-    {"commandId", "status", "resultRef", "error", "currentVersion"}
+    {"commandId", "status", "resultRef", "error", "currentVersion", "draftConsumption"}
 )
 
 
@@ -485,6 +485,8 @@ class CommandResultEnvelope:
     result_ref: str | None = None
     error: CommandError | None = None
     current_version: int | None = None
+    #: R151.D2: what a send's `consumesDraft` did to the draft it named.
+    draft_consumption: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         _require_strs((("commandId", self.command_id),))
@@ -504,6 +506,8 @@ class CommandResultEnvelope:
             wire["error"] = self.error.to_wire()
         if self.current_version is not None:
             wire["currentVersion"] = self.current_version
+        if self.draft_consumption is not None:
+            wire["draftConsumption"] = dict(self.draft_consumption)
         return wire
 
     @classmethod
@@ -530,12 +534,16 @@ class CommandResultEnvelope:
         current_version = None
         if "currentVersion" in mapping:
             current_version = _require_int(mapping["currentVersion"], f"{path}.currentVersion")
+        draft_consumption = None
+        if "draftConsumption" in mapping:
+            draft_consumption = dict(_require_mapping(mapping["draftConsumption"], f"{path}.draftConsumption"))
         return cls(
             command_id=command_id,
             status=status,
             result_ref=result_ref,
             error=error,
             current_version=current_version,
+            draft_consumption=draft_consumption,
         )
 
 
