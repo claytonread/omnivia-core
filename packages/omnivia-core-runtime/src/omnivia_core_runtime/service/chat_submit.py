@@ -454,7 +454,7 @@ _RESUME_QUEUE_FIELDS: Final = frozenset(
         "conversationId",
         "actorId",
         "branchId",
-        "pausedByGenerationJobId",
+        "expectedPauseRevision",
     }
 )
 _STOP_GENERATION_FIELDS: Final = frozenset(
@@ -793,7 +793,7 @@ class _ResumeQueue:
     conversation_id: str
     actor_id: str
     branch_id: str
-    paused_by_generation_job_id: str
+    expected_pause_revision: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -1840,7 +1840,7 @@ def _decode_resume_queue(command: Mapping[str, Any]) -> _ResumeQueue:
         conversation_id=_identifier(command, "conversationId"),
         actor_id=_identifier(command, "actorId"),
         branch_id=_identifier(command, "branchId"),
-        paused_by_generation_job_id=_identifier(command, "pausedByGenerationJobId"),
+        expected_pause_revision=_positive_integer(command, "expectedPauseRevision"),
     )
 
 
@@ -3802,9 +3802,11 @@ def _cancel_queued_submission(request: _CancelQueuedSubmission) -> ChatCommand:
 def _resume_queue(request: _ResumeQueue) -> ChatCommand:
     """Let a paused path's queue advance again (R151.D3).
 
-    Names the answer whose pause the caller saw (`pausedByGenerationJobId`), so a pause
-    a newer answer set after that view is not lifted unseen: that, an unpaused path,
-    and a branch or conversation that is not this one are the same governed conflict.
+    States the pause revision the caller saw (`expectedPauseRevision`, the snapshot's
+    `queuePause.pauseRevision`). Every new pause or re-pause on the path takes the next
+    revision, so a pause set after that view -- a newer answer, or the same answer
+    failing again -- is not lifted unseen: that, an unpaused path, and a branch or
+    conversation that is not this one (or not active) are the same governed conflict.
     Closes every open pause on the path and nothing else -- it drains nothing, retries
     nothing and leaves the failed answer's own Retry where it was.
     """
@@ -3833,7 +3835,7 @@ def _resume_queue(request: _ResumeQueue) -> ChatCommand:
                 branch_id=request.branch_id,
             )
         )
-        if pause is None or pause.generation_job_id != request.paused_by_generation_job_id:
+        if pause is None or pause.pause_sequence != request.expected_pause_revision:
             raise ChatAggregateConflict(_MESSAGE_QUEUE_NOT_PAUSED)
         writer.resume_queue(
             conversation_id=request.conversation_id,
@@ -5338,6 +5340,10 @@ def resolve_chat_command(
         if resume_queue.workspace_id != context.workspace_id:
             raise _invalid(
                 "workspaceId", "is not the workspace this request was authorized for"
+            )
+        if resume_queue.actor_id != context.principal:
+            raise _invalid(
+                "actorId", "is not the principal this request was authenticated as"
             )
         return _resume_queue(resume_queue)
     if request.command_name == STOP_GENERATION_COMMAND:

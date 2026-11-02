@@ -12,7 +12,10 @@
 -- projection to `failed` (policy denial included), `retryable` or `cancelled` (stopped), but only
 -- while that branch has a waiting row -- one no `SubmitMessage` has dispatched yet -- so a failure
 -- with nothing queued leaves later work alone; the same job failing again after a Resume pauses the
--- path again. An uncertain answer -- a job still `running` when the service starts, which nothing
+-- path again. Each new pause or re-pause takes the path's next `pause_sequence`, so "the latest pause"
+-- never depends on a wall clock, and `ResumeQueue` must state the one its caller saw: a pause set
+-- after that view -- a newer answer, or the same answer failing again -- is never lifted unseen.
+-- An uncertain answer -- a job still `running` when the service starts, which nothing
 -- else recovers -- is paused once by the service's startup recovery with cause `outcome_unknown`,
 -- and never again for that job once resumed, so a restart cannot undo a Resume. `ResumeQueue`
 -- stamps `resumed_at_us` on the path's open rows. Rows are never deleted.
@@ -27,13 +30,16 @@ CREATE TABLE IF NOT EXISTS omnivia_chat_queue_pauses (
     cause                   TEXT    NOT NULL,
     paused_at_us            INTEGER NOT NULL,
     resumed_at_us           INTEGER,
+    pause_sequence          INTEGER NOT NULL,
 
     PRIMARY KEY (workspace_id, conversation_id, branch_id, generation_job_id),
+    UNIQUE (workspace_id, conversation_id, branch_id, pause_sequence),
 
     CHECK (cause IN ('failed', 'stopped', 'outcome_unknown')),
     CHECK (typeof(paused_at_us) = 'integer' AND paused_at_us >= 0),
     CHECK (resumed_at_us IS NULL
            OR (typeof(resumed_at_us) = 'integer' AND resumed_at_us >= paused_at_us)),
+    CHECK (typeof(pause_sequence) = 'integer' AND pause_sequence >= 1),
 
     FOREIGN KEY (workspace_id, conversation_id, branch_id)
         REFERENCES omnivia_chat_message_branches (workspace_id, conversation_id, branch_id),
@@ -84,6 +90,8 @@ BEGIN
        OR NEW.conversation_id <> OLD.conversation_id
        OR NEW.branch_id <> OLD.branch_id
        OR NEW.generation_job_id <> OLD.generation_job_id;
+    SELECT RAISE(ABORT, 'omnivia: a queue pause sequence never goes back')
+    WHERE NEW.pause_sequence < OLD.pause_sequence;
 END;
 
 CREATE TRIGGER IF NOT EXISTS omnivia_guard_chat_queue_pauses_delete
@@ -97,10 +105,15 @@ AFTER UPDATE OF state ON omnivia_chat_generation_job_status_projection
 WHEN NEW.state IN ('failed', 'retryable', 'cancelled') AND NEW.state IS NOT OLD.state
 BEGIN
     INSERT INTO omnivia_chat_queue_pauses (
-        workspace_id, conversation_id, branch_id, generation_job_id, cause, paused_at_us)
+        workspace_id, conversation_id, branch_id, generation_job_id, cause, paused_at_us,
+        pause_sequence)
     SELECT j.workspace_id, j.conversation_id, j.branch_id, j.generation_job_id,
            CASE NEW.state WHEN 'cancelled' THEN 'stopped' ELSE 'failed' END,
-           NEW.updated_at_us
+           NEW.updated_at_us,
+           (SELECT COALESCE(MAX(p.pause_sequence), 0) + 1 FROM omnivia_chat_queue_pauses p
+            WHERE p.workspace_id = j.workspace_id
+              AND p.conversation_id = j.conversation_id
+              AND p.branch_id = j.branch_id)
     FROM omnivia_chat_generation_jobs j
     WHERE j.workspace_id = NEW.workspace_id
       AND j.generation_job_id = NEW.generation_job_id
@@ -119,5 +132,6 @@ BEGIN
     ON CONFLICT (workspace_id, conversation_id, branch_id, generation_job_id) DO UPDATE SET
         cause = excluded.cause,
         paused_at_us = excluded.paused_at_us,
-        resumed_at_us = NULL;
+        resumed_at_us = NULL,
+        pause_sequence = excluded.pause_sequence;
 END;

@@ -849,6 +849,8 @@ class QueuePause:
     generation_job_id: str
     cause: str
     paused_at_us: int
+    #: The path's monotonic pause revision: what `ResumeQueue` must state.
+    pause_sequence: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -5345,10 +5347,10 @@ def read_queue_pause(
     """The path's latest open pause, or `None` while its queue may advance (R151.D3)."""
     row = connection.execute(
         "SELECT workspace_id, conversation_id, branch_id, generation_job_id, cause, "
-        "paused_at_us FROM omnivia_chat_queue_pauses "
+        "paused_at_us, pause_sequence FROM omnivia_chat_queue_pauses "
         "WHERE workspace_id = ? AND conversation_id = ? AND branch_id = ? "
         "AND resumed_at_us IS NULL "
-        "ORDER BY paused_at_us DESC, generation_job_id DESC LIMIT 1",
+        "ORDER BY pause_sequence DESC LIMIT 1",
         (workspace_id, conversation_id, branch_id),
     ).fetchone()
     return None if row is None else QueuePause(*row)
@@ -5362,13 +5364,12 @@ def pause_queues_after_uncertain_answers(
     Nothing else recovers such a job, so its answer is uncertain. Only a path with a
     waiting row is paused -- as 0081's trigger does for a failed answer -- and each job
     at most once: a path the person already resumed past this job stays resumed, so a
-    restart cannot undo a Resume. The caller holds the fenced transaction.
+    restart cannot undo a Resume. One statement per job, so each takes its path's next
+    `pause_sequence` even when two jobs share a path. The caller holds the fenced
+    transaction.
     """
-    cursor = connection.execute(
-        "INSERT INTO omnivia_chat_queue_pauses (workspace_id, conversation_id, branch_id, "
-        "generation_job_id, cause, paused_at_us) "
-        "SELECT j.workspace_id, j.conversation_id, j.branch_id, j.generation_job_id, "
-        "'outcome_unknown', ? "
+    uncertain = connection.execute(
+        "SELECT j.conversation_id, j.branch_id, j.generation_job_id "
         "FROM omnivia_chat_generation_job_status_projection s "
         "JOIN omnivia_chat_generation_jobs j ON j.workspace_id = s.workspace_id "
         "AND j.generation_job_id = s.generation_job_id "
@@ -5379,12 +5380,34 @@ def pause_queues_after_uncertain_answers(
         "SELECT 1 FROM omnivia_chat_generation_jobs g "
         "WHERE g.workspace_id = q.workspace_id AND g.conversation_id = q.conversation_id "
         "AND g.branch_id = q.branch_id AND g.idempotency_key = q.idempotency_key)) "
-        "ON CONFLICT (workspace_id, conversation_id, branch_id, generation_job_id) "
-        "DO UPDATE SET cause = excluded.cause, paused_at_us = excluded.paused_at_us, "
-        "resumed_at_us = NULL WHERE omnivia_chat_queue_pauses.cause <> 'outcome_unknown'",
-        (now_us, workspace_id),
-    )
-    return cursor.rowcount
+        "ORDER BY j.created_at_us, j.generation_job_id",
+        (workspace_id,),
+    ).fetchall()
+    paused = 0
+    for conversation_id, branch_id, generation_job_id in uncertain:
+        cursor = connection.execute(
+            "INSERT INTO omnivia_chat_queue_pauses (workspace_id, conversation_id, "
+            "branch_id, generation_job_id, cause, paused_at_us, pause_sequence) "
+            "VALUES (?, ?, ?, ?, 'outcome_unknown', ?, ("
+            "SELECT COALESCE(MAX(pause_sequence), 0) + 1 FROM omnivia_chat_queue_pauses "
+            "WHERE workspace_id = ? AND conversation_id = ? AND branch_id = ?)) "
+            "ON CONFLICT (workspace_id, conversation_id, branch_id, generation_job_id) "
+            "DO UPDATE SET cause = excluded.cause, paused_at_us = excluded.paused_at_us, "
+            "resumed_at_us = NULL, pause_sequence = excluded.pause_sequence "
+            "WHERE omnivia_chat_queue_pauses.cause <> 'outcome_unknown'",
+            (
+                workspace_id,
+                conversation_id,
+                branch_id,
+                generation_job_id,
+                now_us,
+                workspace_id,
+                conversation_id,
+                branch_id,
+            ),
+        )
+        paused += cursor.rowcount
+    return paused
 
 
 def read_queue_order_projection(

@@ -309,10 +309,10 @@
     },
     "ResumeQueueRequest": {
       "title": "ResumeQueueRequest",
-      "description": "Lets one path's queue advance again after the answer that paused it (R151.D3). A path pauses when a job on it ends failed (a policy denial included), retryable or stopped while a row on it is still waiting, or when a job is still running at service start (uncertain outcome); the snapshot states the pause as `queuePause`, and a drain (`SubmitMessage` naming a waiting row) on a paused path is refused with `conflict`. `pausedByGenerationJobId` names the answer whose pause the caller saw, so a pause a newer answer set after that view is not lifted unseen: that, an unpaused path, and a branch or conversation that is not this one are the same governed conflict, writing nothing. Resume closes every open pause on the path and does nothing else -- it drains no row and retries no answer; Retry, likewise, never resumes.",
+      "description": "Lets one path's queue advance again after the answer that paused it (R151.D3). A path pauses when a job on it ends failed (a policy denial included), retryable or stopped while a row on it is still waiting, or when a job is still running at service start (uncertain outcome); the snapshot states the pause as `queuePause`, and a drain (`SubmitMessage` naming a waiting row) on a paused path is refused with `conflict`. `expectedPauseRevision` states the pause the caller saw (the snapshot's `queuePause.pauseRevision`). Every new pause or re-pause on a path takes that path's next revision -- never ordered by a wall clock -- so a pause set after that view, by a newer answer or by the same answer failing again, is not lifted unseen: that, an unpaused path, and a branch or conversation that is not this one or not active are the same governed conflict, writing nothing. `actorId` must be the authenticated principal. Resume closes every open pause on the path and does nothing else -- it drains no row and retries no answer; Retry, likewise, never resumes.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["actorId", "branchId", "commandId", "conversationId", "pausedByGenerationJobId", "protocolVersion", "workspaceId"],
+      "required": ["actorId", "branchId", "commandId", "conversationId", "expectedPauseRevision", "protocolVersion", "workspaceId"],
       "properties": {
         "protocolVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ProtocolVersion" },
         "commandId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/CommandId" },
@@ -320,7 +320,7 @@
         "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
         "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
         "branchId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/BranchId" },
-        "pausedByGenerationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/GenerationJobId" }
+        "expectedPauseRevision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
       }
     },
     "CancelQueuedSubmissionRequest": {
