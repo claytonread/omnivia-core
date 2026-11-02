@@ -1071,3 +1071,22 @@ def test_a_message_page_over_an_inaccessible_path_is_the_one_not_found(
     """DescendantsQuery's rule (L8 refute): a path is whole or nothing."""
     error = _refusal(db, MESSAGE_PAGE, _page_query(branchId="br-main", anchorMessageId=anchor))
     assert (error.code, error.message) == ("not_found", _refusal(db, BRANCH_LIST, _query(BRANCH_LIST, conversationId="conv-unknown")).message)
+
+
+def test_a_message_page_drops_an_accessible_messages_internal_parts(owned: m1.Owned) -> None:
+    with repo.writer(owned) as w:
+        w.append_message_part(
+            part_id="m-root-p1",
+            message_id="m-root",
+            conversation_id=C_ALPHA,
+            part_index=1,
+            part_type="text",
+            schema_version=1,
+            visibility="internal",
+            payload={"text": "internalpartneedle"},
+            content_hash=repo.digest("c"),
+            created_at_us=BASE_US + 10,
+            provenance="human",
+        )
+    (message,) = _result(owned.connection, MESSAGE_PAGE, _page_query(anchorMessageId="m-amend"))["messages"]
+    assert [part["partId"] for part in message["parts"]] == ["m-root-p0"]
