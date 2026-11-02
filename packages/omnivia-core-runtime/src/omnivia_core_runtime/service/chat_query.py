@@ -1,8 +1,8 @@
 """The production `chat.query` resolver: four closed Chat Contract v1 list reads.
 
 `chat.query` serves exactly `BranchListQuery`, `DescendantsQuery`,
-`ConversationListQuery` and `AttachmentListQuery` (R151.D7), the lists the hosted UI
-needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
+`ConversationListQuery`, `AttachmentListQuery` (R151.D7) and `MessagePageQuery`
+(R151.L8), the lists the hosted UI needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
 a closed enumeration and carries its Chat Contract document opaquely, so everything
 that decides a request lives here and is checked in this order, before any storage
 read: the document against the *exact* Chat Contract definition the name selects
@@ -51,12 +51,18 @@ from omnivia_core.contracts.v1 import (
     ERROR_CODE_INTERNAL_NON_RECOVERABLE,
     ERROR_CODE_INVALID_REQUEST,
     ERROR_CODE_NOT_FOUND,
+    ERROR_CODE_SIZE_LIMIT_EXCEEDED,
 )
+from omnivia_core.contracts.v1.canonical_json import canonical_bytes
 from omnivia_core.contracts.v1.generated import ChatQueryInput, ChatQueryResult
 from omnivia_core_runtime.service.chat_attachment_authority import (
     attachment_unavailable,
 )
-from omnivia_core_runtime.service.chat_snapshot import message_document, timestamp
+from omnivia_core_runtime.service.chat_snapshot import (
+    REPLY_BUDGET_BYTES,
+    message_document,
+    timestamp,
+)
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.service.pagination import (
     PROCESS_CONTINUATION_TOKENS,
@@ -67,10 +73,13 @@ from omnivia_core_runtime.storage.chat import (
     BranchListEntry,
     ConversationListEntry,
     read_accessible_descendants,
+    read_branch,
     read_branch_page,
     read_conversation,
     read_conversation_page,
+    read_message,
     read_message_ancestry_accessible,
+    read_message_parts,
 )
 from omnivia_core_runtime.storage.chat_attachments import (
     StagedAttachment,
@@ -86,6 +95,7 @@ BRANCH_LIST_QUERY: Final = "BranchListQuery"
 DESCENDANTS_QUERY: Final = "DescendantsQuery"
 CONVERSATION_LIST_QUERY: Final = "ConversationListQuery"
 ATTACHMENT_LIST_QUERY: Final = "AttachmentListQuery"
+MESSAGE_PAGE_QUERY: Final = "MessagePageQuery"
 
 _TOKEN_VERSION: Final = 1
 _TOKEN_KEYS: Final = frozenset({"a", "c", "v"})
@@ -449,11 +459,93 @@ def _attachment_list(
     return result
 
 
+def _message_page(
+    connection: sqlite3.Connection,
+    query: Mapping[str, Any],
+    context: OperationContext,
+    tokens: ContinuationTokenCodec,
+) -> dict[str, Any]:
+    """Older messages along one branch's path, for a snapshot that left them out (R151.L8).
+
+    Only `before` is served: a snapshot always ends at the head, so the one thing a
+    reader can be missing is what lies before its first message. A page is the
+    messages strictly before `anchorMessageId` (or from the head, without one), walked
+    through `parentMessageId` and returned oldest first, at most `pageSize` and within
+    the same bounded reply a snapshot keeps to; `nextCursor` continues further back. A
+    message's ancestors are the same on every branch that holds it, so the anchor is
+    proved to be in this conversation, and the branch names where an anchorless page
+    starts. Messages are projected exactly as the snapshot projects its path.
+    """
+    if query["direction"] != "before":
+        raise _invalid("direction", "is served only as 'before': a snapshot always ends at the head")
+    conversation_id = query["conversationId"]
+    anchor = query.get("anchorMessageId")
+    limit = query["pageSize"]
+    binding = _binding(
+        MESSAGE_PAGE_QUERY,
+        context,
+        conversation=conversation_id,
+        branch=query["branchId"],
+        anchor=anchor,
+        direction="before",
+    )
+    after = _decode_cursor(tokens, query.get("cursor"), binding, (str,))
+    _require_conversation(connection, context, conversation_id)
+    branch = read_branch(connection, workspace_id=context.workspace_id, branch_id=query["branchId"])
+    if branch is None or branch.conversation_id != conversation_id or branch.state == "tombstoned":
+        raise _not_found()
+    if after is not None:
+        next_id: str | None = after[0]
+    elif anchor is not None:
+        message = read_message(
+            connection,
+            workspace_id=context.workspace_id,
+            conversation_id=conversation_id,
+            message_id=anchor,
+        )
+        if message is None:
+            raise _not_found()
+        next_id = message.parent_message_id
+    else:
+        next_id = branch.current_head_message_id
+    page: list[Mapping[str, Any]] = []
+    room = REPLY_BUDGET_BYTES - 1024  # the result's own members around the messages
+    while next_id is not None and len(page) < limit:
+        message = read_message(
+            connection,
+            workspace_id=context.workspace_id,
+            conversation_id=conversation_id,
+            message_id=next_id,
+        )
+        if message is None:
+            raise _internal()
+        document = message_document(
+            message,
+            read_message_parts(connection, workspace_id=context.workspace_id, message_id=next_id),
+        )
+        room -= len(canonical_bytes(document)) + 1
+        if room < 0:
+            if not page:
+                raise OperationError(
+                    ERROR_CODE_SIZE_LIMIT_EXCEEDED,
+                    "this message is larger than one bounded reply can carry",
+                )
+            break
+        page.append(document)
+        next_id = message.parent_message_id
+    page.reverse()
+    result: dict[str, Any] = {"messages": page, "hasMore": next_id is not None}
+    if next_id is not None:
+        result["nextCursor"] = _encode_cursor(tokens, binding, [next_id])
+    return result
+
+
 _READS: Final[Mapping[str, Callable[..., dict[str, Any]]]] = {
     BRANCH_LIST_QUERY: _branch_list,
     DESCENDANTS_QUERY: _descendants,
     CONVERSATION_LIST_QUERY: _conversation_list,
     ATTACHMENT_LIST_QUERY: _attachment_list,
+    MESSAGE_PAGE_QUERY: _message_page,
 }
 
 

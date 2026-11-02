@@ -66,6 +66,7 @@ from omnivia_core.contracts.v1 import (
     ERROR_CODE_NOT_FOUND,
     ERROR_CODE_SIZE_LIMIT_EXCEEDED,
 )
+from omnivia_core.contracts.v1.canonical_json import canonical_bytes
 from omnivia_core.contracts.v1.generated import (
     ChatDraftInput,
     ChatDraftResult,
@@ -83,6 +84,7 @@ from omnivia_core_runtime.service.chat_tool_review import (
     validate_human_input_prompt,
 )
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
+from omnivia_core_runtime.service.ovc1 import MAXIMUM_JSON_BYTES
 from omnivia_core_runtime.storage.chat import (
     ActiveQueueEntry,
     Branch,
@@ -110,6 +112,7 @@ from omnivia_core_runtime.storage.chat_attachments import (
 from omnivia_core_runtime.storage.connection import StorageError
 
 __all__ = [
+    "REPLY_BUDGET_BYTES",
     "composer_draft",
     "message_document",
     "resolve_chat_snapshot",
@@ -153,6 +156,20 @@ _MESSAGE_DIRECTION_OVERFLOW: Final = (
 _MESSAGE_INTERNAL: Final = (
     "the conversation snapshot could not be projected from consistent durable state"
 )
+
+_MESSAGE_PATH_TOO_LARGE: Final = (
+    "the newest message on this path is larger than one bounded reply can carry; "
+    "select or create another branch to continue reading this conversation"
+)
+_MESSAGE_SNAPSHOT_TOO_LARGE: Final = (
+    "the snapshot's queue, drafts, jobs and tool calls exceed one bounded reply "
+    "before any message is added"
+)
+
+#: R151.L8: the most canonical JSON a snapshot (or a message page) may hold. One OVC1
+#: frame carries at most `MAXIMUM_JSON_BYTES` of canonical JSON, counted exactly as the
+#: frame encoder counts it; the rest is kept for the response envelope around the result.
+REPLY_BUDGET_BYTES: Final = MAXIMUM_JSON_BYTES - 64 * 1024
 
 #: The two independently governed snapshot maxima. One row past each is read so a
 #: complete set can be told apart from one the corresponding bound cannot represent.
@@ -952,7 +969,44 @@ def _read_snapshot(
             for call in inputs.tool_calls
         ]
         snapshot["toolCallsTruncated"] = inputs.tool_calls_truncated
+    _bound_path(snapshot, more_before=inputs.path[0].parent_message_id is not None)
     return snapshot
+
+
+def _bound_path(snapshot: dict[str, Any], *, more_before: bool) -> None:
+    """Keep the newest path messages that fit one bounded reply (R151.L8).
+
+    Everything else in the snapshot is complete or refused by its own rule, so it is
+    measured first, with the whole path's feedback as an upper bound, and the messages
+    fill what is left, newest first; the head is always kept. A path that lost older
+    messages -- to this budget, or to the 1024-message read -- says so with
+    `pathTruncated`, and its first message's `parentMessageId` is where a
+    `MessagePageQuery` continues. Never a partial message: a head that cannot fit is
+    a typed refusal.
+    """
+    messages = snapshot["path"]["messages"]
+    snapshot["path"]["messages"] = []
+    room = REPLY_BUDGET_BYTES - len(canonical_bytes(snapshot)) - len(b',"pathTruncated":true')
+    if room <= 0:
+        raise OperationError(ERROR_CODE_SIZE_LIMIT_EXCEEDED, _MESSAGE_SNAPSHOT_TOO_LARGE)
+    kept = 0
+    for message in reversed(messages):
+        room -= len(canonical_bytes(message)) + 1  # its separating comma
+        if room < 0:
+            break
+        kept += 1
+    if kept == 0:
+        raise OperationError(ERROR_CODE_SIZE_LIMIT_EXCEEDED, _MESSAGE_PATH_TOO_LARGE)
+    snapshot["path"]["messages"] = messages[len(messages) - kept :]
+    if kept < len(messages) or more_before:
+        snapshot["pathTruncated"] = True
+        on_path = {message["messageId"] for message in snapshot["path"]["messages"]}
+        if "messageFeedback" in snapshot:
+            feedback = [row for row in snapshot["messageFeedback"] if row["messageId"] in on_path]
+            if feedback:
+                snapshot["messageFeedback"] = feedback
+            else:
+                del snapshot["messageFeedback"]
 
 
 def resolve_chat_snapshot(

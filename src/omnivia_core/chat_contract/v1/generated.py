@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '65cf852c9b9c80a31e5aee537ac13c18cab6b44fdf8f94ef0581a09c66b1f96c'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '57ba1514d95605e004ab3c071a84048fbba4aa9e41f1ecc567094e4dfb412aff'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -969,6 +969,8 @@ RECORD_VALIDATION_REFS: Final[Mapping[str, str]] = MappingProxyType(
         'DescendantsQuery': 'queries.schema.json#/$defs/DescendantsQuery',
         'DescendantsResult': 'queries.schema.json#/$defs/DescendantsResult',
         'Direction': 'generation.schema.json#/$defs/Direction',
+        'MessagePageQuery': 'queries.schema.json#/$defs/MessagePageQuery',
+        'MessagePageResult': 'queries.schema.json#/$defs/MessagePageResult',
         'ProviderInvocationRecord': 'provider.schema.json#/$defs/ProviderInvocationRecord',
         'ProviderInvocationRequest': 'provider.schema.json#/$defs/ProviderInvocationRequest',
         'ResnapshotResponse': 'events.schema.json#/$defs/ResnapshotResponse',
@@ -4501,6 +4503,77 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             'type': 'object',
         },
         'queries.schema.json#/$defs/DescendantsResult': {
+            'additionalProperties': False,
+            'properties': {
+                'hasMore': {
+                    'type': 'boolean',
+                },
+                'messages': {
+                    'items': {
+                        '$ref': 'graph.schema.json#/$defs/Message',
+                    },
+                    'maxItems': 200,
+                    'type': 'array',
+                },
+                'nextCursor': {
+                    '$ref': 'common.schema.json#/$defs/OpaqueCursor',
+                },
+            },
+            'required': [
+                'hasMore',
+                'messages',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/MessagePageDirection': {
+            'enum': [
+                'before',
+                'after',
+            ],
+        },
+        'queries.schema.json#/$defs/MessagePageQuery': {
+            'additionalProperties': False,
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'anchorMessageId': {
+                    '$ref': 'common.schema.json#/$defs/MessageId',
+                },
+                'branchId': {
+                    '$ref': 'common.schema.json#/$defs/BranchId',
+                },
+                'conversationId': {
+                    '$ref': 'common.schema.json#/$defs/ConversationId',
+                },
+                'cursor': {
+                    '$ref': 'common.schema.json#/$defs/OpaqueCursor',
+                },
+                'direction': {
+                    '$ref': 'queries.schema.json#/$defs/MessagePageDirection',
+                },
+                'pageSize': {
+                    '$ref': 'common.schema.json#/$defs/PageSize',
+                },
+                'requestId': {
+                    '$ref': 'common.schema.json#/$defs/RequestId',
+                },
+                'workspaceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceId',
+                },
+            },
+            'required': [
+                'actorId',
+                'branchId',
+                'conversationId',
+                'direction',
+                'pageSize',
+                'requestId',
+                'workspaceId',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/MessagePageResult': {
             'additionalProperties': False,
             'properties': {
                 'hasMore': {

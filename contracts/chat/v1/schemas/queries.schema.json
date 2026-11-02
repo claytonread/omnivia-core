@@ -525,6 +525,10 @@
           "description": "This conversation's governed tool calls, oldest first by creation instant then `toolCallId` (C8). Optional and compatible: an existing snapshot consumer that has never seen this field stays valid, and its absence means the conversation has run no tool call, not that it was skipped. A call's `review` member is present ONLY for an actor the wait's own authorised-responder policy admits -- the same actor-scoped shape `composerDrafts` and `directions` already use -- so a reader who may not answer a wait learns that the turn is waiting and nothing about what it is waiting on. `toolCallsTruncated` says whether this array is the complete set.",
           "x-omnivia-bound": "CONVERSATION_SNAPSHOT_TOOL_CALL_MAXIMUM"
         },
+        "pathTruncated": {
+          "type": "boolean",
+          "description": "Present and true when older Messages on the selected path were left out of `path.messages` (R151.L8): to keep the whole snapshot within one bounded reply, measured as the canonical JSON the reply frame carries, or past the 1024-message read. The newest Messages are kept and the head always is; a Message is never shortened. `path.messages[0].parentMessageId` is where a `MessagePageQuery` (`direction: \"before\"`) continues, and `messageFeedback` covers only the Messages included. Absent when the path is complete. A head Message too large for one reply is refused as `size_limit_exceeded`, and selecting or creating another branch is the way back into the conversation."
+        },
         "toolCallsTruncated": {
           "type": "boolean",
           "description": "Whether `toolCalls` was bounded by its own `maxItems` (C8). Stated rather than inferred: a consumer cannot tell a conversation with exactly 64 calls from one with more, and a snapshot that quietly shortened is the defect this names."
@@ -549,7 +553,7 @@
     },
     "MessagePageQuery": {
       "title": "MessagePageQuery",
-      "description": "Stable-anchor Message and Message Part paging (Chat technical delivery specification §10). `anchorMessageId` absent means page from the branch head.",
+      "description": "Stable-anchor Message and Message Part paging (Chat technical delivery specification §10). `anchorMessageId` absent means page from the branch head. Core serves it on `chat.query` with `direction: \"before\"` only (R151.L8): a snapshot always ends at the head, so what a reader can be missing is what lies before its first message. A page is the messages strictly before the anchor (or from the head), walked through `parentMessageId` and returned oldest first, at most `pageSize` and within one bounded reply; `nextCursor` continues further back. `after` is refused as `invalid_request`.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "branchId", "conversationId", "direction", "pageSize", "requestId", "workspaceId"],

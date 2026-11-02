@@ -550,7 +550,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "65cf852c9b9c80a31e5aee537ac13c18cab6b44fdf8f94ef0581a09c66b1f96c"
+    "57ba1514d95605e004ab3c071a84048fbba4aa9e41f1ecc567094e4dfb412aff"
 )
 
 
@@ -807,6 +807,8 @@ VALIDATION_ROOTS: dict[str, str] = {
     "ConversationListResult": "queries.schema.json#/$defs/ConversationListResult",
     "DescendantsQuery": "queries.schema.json#/$defs/DescendantsQuery",
     "DescendantsResult": "queries.schema.json#/$defs/DescendantsResult",
+    "MessagePageQuery": "queries.schema.json#/$defs/MessagePageQuery",
+    "MessagePageResult": "queries.schema.json#/$defs/MessagePageResult",
     "Direction": "generation.schema.json#/$defs/Direction",
     "ProviderInvocationRecord": "provider.schema.json#/$defs/ProviderInvocationRecord",
     "ProviderInvocationRequest": "provider.schema.json#/$defs/ProviderInvocationRequest",

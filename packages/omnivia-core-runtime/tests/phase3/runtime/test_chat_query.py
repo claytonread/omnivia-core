@@ -1,8 +1,9 @@
 """`chat.query`: the closed Chat Contract v1 list reads, over a real migrated workspace.
 
-Four queries -- `BranchListQuery`, `DescendantsQuery`, `ConversationListQuery` and
-`AttachmentListQuery` -- served by `service/chat_query.py` over keyset reads; the
-attachment list's own behaviour is proved in `test_chat_attachment_lifecycle.py`. These tests run the
+Five queries -- `BranchListQuery`, `DescendantsQuery`, `ConversationListQuery`,
+`AttachmentListQuery` and `MessagePageQuery` -- served by `service/chat_query.py` over
+keyset reads; the attachment list's own behaviour is proved in
+`test_chat_attachment_lifecycle.py`, the message page's in `test_chat_bounded_snapshot.py`. These tests run the
 resolver against real SQLite rows rather than substituting storage, because what is
 being proved is the SQL itself: ordering under ties, bounded pages, the accessible-
 message rule and the absence of a transcript read from a branch list.
@@ -52,6 +53,7 @@ from omnivia_core.chat_contract.v1.codec import (
     validate_chat_query_result,
 )
 from omnivia_core.contracts.v1 import get_operation_metadata
+from omnivia_core.contracts.v1.canonical_json import canonical_bytes
 from omnivia_core.contracts.v1.generated import ChatQueryInput
 
 OPERATION = "chat.query"
@@ -66,6 +68,7 @@ BRANCH_LIST = "BranchListQuery"
 DESCENDANTS = "DescendantsQuery"
 CONVERSATION_LIST = "ConversationListQuery"
 ATTACHMENT_LIST = "AttachmentListQuery"
+MESSAGE_PAGE = "MessagePageQuery"
 
 C_ALPHA = "conv-q-alpha"
 C_BETA = "conv-q-beta"
@@ -368,14 +371,14 @@ _APPLICATION_CHAT_SCHEMA = (
 )
 
 
-def test_the_envelope_enumeration_is_exactly_the_codecs_four_closed_names() -> None:
+def test_the_envelope_enumeration_is_exactly_the_codecs_five_closed_names() -> None:
     definitions = json.loads(_APPLICATION_CHAT_SCHEMA.read_text(encoding="utf-8"))["$defs"]
     for envelope, field in (
         ("ChatQueryInput", "query_name"),
         ("ChatQueryResult", "query_name"),
     ):
         assert set(definitions[envelope]["properties"][field]["enum"]) == CHAT_QUERY_NAMES
-    assert CHAT_QUERY_NAMES == {BRANCH_LIST, DESCENDANTS, CONVERSATION_LIST, ATTACHMENT_LIST}
+    assert CHAT_QUERY_NAMES == {BRANCH_LIST, DESCENDANTS, CONVERSATION_LIST, ATTACHMENT_LIST, MESSAGE_PAGE}
     assert definitions["ChatQueryInput"]["unevaluatedProperties"] is False
     assert definitions["ChatQueryInput"]["required"] == ["query_name", "query"]
 
@@ -413,6 +416,10 @@ _VALID = {
     ATTACHMENT_LIST: {
         "requestId": "r", "workspaceId": "w", "actorId": "a", "conversationId": "c", "pageSize": 1,
         "lifecycle": "bound",
+    },
+    MESSAGE_PAGE: {
+        "requestId": "r", "workspaceId": "w", "actorId": "a", "conversationId": "c", "branchId": "b",
+        "direction": "before", "pageSize": 1,
     },
 }
 
@@ -976,3 +983,78 @@ def test_the_dispatcher_answers_each_query_with_its_exact_wire_result(owned: m1.
 def test_the_dispatcher_refuses_a_foreign_actor_without_reading(owned: m1.Owned) -> None:
     response = _dispatch(owned, BRANCH_LIST, _query(BRANCH_LIST, actorId="actor-someone-else"))
     assert response.error.code == "invalid_request"
+
+
+# --- MessagePageQuery: reading back what a bounded snapshot left out (R151.L8) ----------
+
+
+def _page_query(**overrides: Any) -> dict[str, Any]:
+    return _query(
+        MESSAGE_PAGE,
+        **{"conversationId": C_ALPHA, "branchId": "br-amend", "direction": "before", **overrides},
+    )
+
+
+def _page_ids(db: sqlite3.Connection, **overrides: Any) -> tuple[list[str], str | None]:
+    result = _result(db, MESSAGE_PAGE, _page_query(**overrides))
+    assert ("nextCursor" in result) == result["hasMore"]
+    return [message["messageId"] for message in result["messages"]], result.get("nextCursor")
+
+
+def test_a_message_page_walks_back_from_its_anchor_oldest_first(db: sqlite3.Connection) -> None:
+    assert _page_ids(db, anchorMessageId="m-amend-reply") == (["m-root", "m-amend"], None)
+    first, cursor = _page_ids(db, anchorMessageId="m-amend-reply", pageSize=1)
+    assert first == ["m-amend"] and cursor is not None
+    assert _page_ids(db, anchorMessageId="m-amend-reply", pageSize=1, cursor=cursor) == (["m-root"], None)
+    # The root has nothing before it.
+    assert _page_ids(db, anchorMessageId="m-root") == ([], None)
+
+
+def test_an_anchorless_page_starts_at_the_branch_head(db: sqlite3.Connection) -> None:
+    (head,) = db.execute(
+        "SELECT current_head_message_id FROM omnivia_chat_message_branches WHERE branch_id = 'br-amend'"
+    ).fetchone()
+    ids, _ = _page_ids(db)
+    assert ids[-1] == head and ids[0] == "m-root"
+
+
+def test_a_message_page_projects_messages_as_the_snapshot_does(db: sqlite3.Connection) -> None:
+    (message,) = _result(db, MESSAGE_PAGE, _page_query(anchorMessageId="m-amend"))["messages"]
+    assert message["messageId"] == "m-root"
+    assert [part["payload"] for part in message["parts"]] == [{"text": "alpha budget review"}]
+
+
+def test_a_message_page_stays_within_one_reply(db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnivia_core_runtime.service import chat_query
+
+    one = len(canonical_bytes(_result(db, MESSAGE_PAGE, _page_query(anchorMessageId="m-amend"))["messages"][0]))
+    monkeypatch.setattr(chat_query, "REPLY_BUDGET_BYTES", 1024 + one + 1 + one // 2)
+    assert _page_ids(db, anchorMessageId="m-amend-reply")[0] == ["m-amend"]
+    monkeypatch.setattr(chat_query, "REPLY_BUDGET_BYTES", 1024 + one // 2)
+    error = _refusal(db, MESSAGE_PAGE, _page_query(anchorMessageId="m-amend"))
+    assert error.code == "size_limit_exceeded"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "code"),
+    [
+        ({"direction": "after"}, "invalid_request"),
+        ({"anchorMessageId": "m-unknown"}, "not_found"),
+        ({"anchorMessageId": "b-root"}, "not_found"),
+        ({"branchId": "br-b"}, "not_found"),
+        ({"branchId": "br-tie-c"}, "not_found"),
+        ({"conversationId": C_TOMBSTONED}, "not_found"),
+    ],
+    ids=["after", "unknown-anchor", "foreign-anchor", "foreign-branch", "tombstoned-branch", "tombstoned"],
+)
+def test_a_message_page_refuses_what_it_cannot_serve(
+    db: sqlite3.Connection, overrides: dict[str, Any], code: str
+) -> None:
+    assert _refusal(db, MESSAGE_PAGE, _page_query(**overrides)).code == code
+
+
+def test_a_message_page_cursor_is_bound_to_its_anchor(db: sqlite3.Connection) -> None:
+    _, cursor = _page_ids(db, anchorMessageId="m-amend-reply", pageSize=1)
+    assert _refusal(db, MESSAGE_PAGE, _page_query(anchorMessageId="m-amend-two", pageSize=1, cursor=cursor)).code == (
+        "invalid_request"
+    )

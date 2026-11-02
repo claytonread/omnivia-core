@@ -145,7 +145,7 @@ def test_extract_vocabularies_returns_the_governed_counts() -> None:
     # 20 -> 21: explicit display-safe provider reasoning summaries.
     assert len(vocab["F2A_PROVIDER_EVENT_TYPES"]) == 21
     assert len(vocab["F2A_FINISH_REASONS"]) == 7
-    assert len(vocab["F2A_PROVIDER_ERROR_CODES"]) == 16
+    assert len(vocab["F2A_PROVIDER_ERROR_CODES"]) == 17  # + response-too-large (R151.L8)
 
 
 # --------------------------------------------------------------------------
@@ -196,6 +196,8 @@ def test_the_validation_metadata_covers_every_bounded_record() -> None:
         "DescendantsQuery",
         "DescendantsResult",
         "Direction",
+        "MessagePageQuery",
+        "MessagePageResult",
         "ProviderInvocationRecord",
         "ProviderInvocationRequest",
         "ResnapshotResponse",
