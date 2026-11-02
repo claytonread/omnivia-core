@@ -550,7 +550,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "50e8f0f6eebe79a83c069869842e0a032579c056a6c84d642a3bba08fe3c1053"
+    "f4902fc122595d439d0e9b54d3256473be1edf0db84743e6e58787734a14ec83"
 )
 
 

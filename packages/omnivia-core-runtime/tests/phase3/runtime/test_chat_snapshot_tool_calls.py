@@ -403,3 +403,38 @@ def test_the_projected_event_validates_against_the_frozen_schema(owned: Any) -> 
         # Platform's own decoder reads.
         assert "payload" not in document
         assert isinstance(document["state"], str)
+
+
+def test_the_calls_lifecycle_history_reaches_any_reader(owned: Any) -> None:
+    """B1 (R151.D9): the states a call entered, oldest first, for anyone who may read it.
+
+    The history is identity, state and timing -- exactly what `state` and `createdAt`
+    already disclose -- so it is carried whether or not the reader may answer the wait.
+    A reader who may not review learns where the call got to and still nothing about the
+    wait, which is the split this projection exists to make.
+    """
+    _call_awaiting_review(owned, policy={"actorId": REVIEWER})
+    [reviewer_view] = _tool_calls(owned, REVIEWER)
+    [bystander_view] = _tool_calls(owned, BYSTANDER)
+    for projected in (reviewer_view, bystander_view):
+        steps = projected["lifecycle"]
+        assert steps, "a recorded call always states at least where it got to"
+        sequences = [step["sequence"] for step in steps]
+        assert sequences == sorted(sequences), "the call's own append-only order"
+        assert len(steps) <= 64, "bounded"
+        for step in steps:
+            assert {"sequence", "state", "occurredAt"} <= set(step)
+            assert set(step) <= {
+                "sequence", "state", "occurredAt", "reasonCode", "waitId", "agentRunId",
+            }, "no argument, result, evidence or artifact reference rides the history"
+    # `state` is the call's POLICY state and `policyState` its policy outcome; the history is
+    # the lifecycle ledger, which is a different record — a call can read `proposed` while its
+    # ledger has only reached `prepared`. They are not asserted equal, because they are not the
+    # same thing, and this test found that out.
+    assert reviewer_view["state"] == bystander_view["state"]
+    assert [s["state"] for s in reviewer_view["lifecycle"]] == [
+        s["state"] for s in bystander_view["lifecycle"]
+    ], "the same history reaches both readers"
+    # The bystander still learns nothing about the wait.
+    assert "review" not in bystander_view
+    assert "lifecycleTruncated" not in reviewer_view

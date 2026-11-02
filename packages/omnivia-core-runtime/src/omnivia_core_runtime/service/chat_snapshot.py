@@ -171,6 +171,10 @@ _MESSAGE_SNAPSHOT_TOO_LARGE: Final = (
 #: frame carries at most `MAXIMUM_JSON_BYTES` of canonical JSON, counted exactly as the
 #: frame encoder counts it; the rest is kept for the response envelope around the result.
 REPLY_BUDGET_BYTES: Final = MAXIMUM_JSON_BYTES - 64 * 1024
+#: B1 (R151.D9): how many lifecycle states one call's projection publishes. Bounded like the
+#: call list itself, and a call past the bound says so with `lifecycleTruncated` rather than
+#: publishing a silently shortened history.
+TOOL_CALL_LIFECYCLE_MAX: Final = 64
 
 #: The two independently governed snapshot maxima. One row past each is read so a
 #: complete set can be told apart from one the corresponding bound cannot represent.
@@ -755,7 +759,47 @@ def _generation_jobs(
     return jobs
 
 
-def _tool_call(call: Any, wait: Any | None, actor_id: str) -> Mapping[str, Any]:
+def _tool_call_lifecycle(
+    call: Any, events: tuple[Any, ...]
+) -> tuple[list[dict[str, Any]], bool]:
+    """A call's states, oldest first, bounded -- identity, state and timing only.
+
+    A proposal whose ledger is empty answers the one `prepared` step the replay already
+    answers for that call, so a reader never has to tell "no ledger yet" from "no call".
+    No arguments, result, evidence or artifact reference is carried: those are refusals the
+    call's own projection already makes, and a history is not a place to reintroduce them.
+    """
+    if not events:
+        return (
+            [
+                {
+                    "sequence": 1,
+                    "state": "prepared",
+                    "occurredAt": _timestamp(call.created_at_us),
+                }
+            ],
+            False,
+        )
+    steps: list[dict[str, Any]] = []
+    for event in events[:TOOL_CALL_LIFECYCLE_MAX]:
+        step: dict[str, Any] = {
+            "sequence": event.lifecycle_sequence,
+            "state": event.state,
+            "occurredAt": _timestamp(event.occurred_at_us),
+        }
+        if event.reason_code is not None:
+            step["reasonCode"] = event.reason_code
+        if event.wait_id is not None:
+            step["waitId"] = event.wait_id
+        if event.agent_run_id is not None:
+            step["agentRunId"] = event.agent_run_id
+        steps.append(step)
+    return steps, len(events) > TOOL_CALL_LIFECYCLE_MAX
+
+
+def _tool_call(
+    call: Any, wait: Any | None, actor_id: str, lifecycle_events: tuple[Any, ...] = ()
+) -> Mapping[str, Any]:
     """One tool call, with its wait projected ONLY to an admitted responder.
 
     The split is deliberate and is the disclosure decision this projection
@@ -802,6 +846,13 @@ def _tool_call(call: Any, wait: Any | None, actor_id: str) -> Mapping[str, Any]:
         document["failureCode"] = call.failure_code
     if call.finished_at_us is not None:
         document["finishedAt"] = _timestamp(call.finished_at_us)
+    # B1: the call's own history, for a reader who may read the conversation at all. It is
+    # identity, state and timing -- the same disclosure `state` and `createdAt` already make --
+    # so it is populated before the review gate below, which decides only the WAIT.
+    steps, truncated = _tool_call_lifecycle(call, lifecycle_events)
+    document["lifecycle"] = steps
+    if truncated:
+        document["lifecycleTruncated"] = True
     if wait is None or wait.expires_at_us is None:
         return document
     if authorised_responder_basis(wait.authorised_responder_policy, actor_id) is None:
@@ -957,18 +1008,17 @@ def _read_snapshot(
     # would be a projection that disagrees with the lifecycle about which wait
     # a call is on.
     if inputs.tool_calls:
-        snapshot["toolCalls"] = [
-            _tool_call(
-                call,
-                replay_tool_call(
-                    connection,
-                    workspace_id=query.workspace_id,
-                    tool_call_id=call.tool_call_id,
-                ).wait,
-                query.actor_id,
+        projected: list[Mapping[str, Any]] = []
+        for call in inputs.tool_calls:
+            replay = replay_tool_call(
+                connection,
+                workspace_id=query.workspace_id,
+                tool_call_id=call.tool_call_id,
             )
-            for call in inputs.tool_calls
-        ]
+            projected.append(
+                _tool_call(call, replay.wait, query.actor_id, replay.events)
+            )
+        snapshot["toolCalls"] = projected
         snapshot["toolCallsTruncated"] = inputs.tool_calls_truncated
     _bound_path(snapshot, more_before=inputs.path[0].parent_message_id is not None)
     return snapshot

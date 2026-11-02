@@ -306,6 +306,13 @@
         "schemaVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/SchemaVersion" },
         "createdAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
         "finishedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp", "description": "Present only once the call reached a terminal state." },
+        "lifecycle": {
+          "type": "array",
+          "maxItems": 64,
+          "description": "Every state this call entered, oldest first (B1, R151.D9). Identity, state and timing only -- no arguments, result, evidence, artifact reference or digest of any of them. A call whose proposal is recorded but whose ledger is empty states one `prepared` step, which is what the replay already answers; a call with no proposal at all carries no member.",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ToolCallLifecycleStep" }
+        },
+        "lifecycleTruncated": { "type": "boolean", "description": "Present and true only when `lifecycle` was bounded by its own `maxItems`. Stated rather than inferred, for the reason `toolCallsTruncated` is: a reader cannot tell a call with exactly 64 states from one with more." },
         "review": {
           "type": "object",
           "additionalProperties": false,
@@ -331,6 +338,21 @@
             }
           ]
         }
+      }
+    },
+    "ToolCallLifecycleStep": {
+      "title": "ToolCallLifecycleStep",
+      "description": "One state a tool call entered, in the order it happened (B1, R151.D9). Deliberately absent: the tool's arguments in any form, its result, evidence and artifact references, and every digest -- the call's own projection already refuses all of them, and a digest of a short secret is a guessing oracle rather than a protection. `state` and `reasonCode` are open codes because the lifecycle is Core's: a consumer meeting an unfamiliar state draws it inertly rather than refusing the history, the same line the transport event draws.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["occurredAt", "sequence", "state"],
+      "properties": {
+        "sequence": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "The call's own append-only lifecycle sequence, so states within one call order independently of the job's event sequence." },
+        "state": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpenCode" },
+        "occurredAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+        "reasonCode": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpenCode", "description": "Why the call reached this state, as a code. Present only where the lifecycle recorded one." },
+        "waitId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId", "description": "The wait this state involves, where one exists. An opaque identifier only: naming it discloses nothing the state does not already say." },
+        "agentRunId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId", "description": "The agent run this state belongs to, where the lifecycle recorded one." }
       }
     },
     "ToolActionSummary": {
