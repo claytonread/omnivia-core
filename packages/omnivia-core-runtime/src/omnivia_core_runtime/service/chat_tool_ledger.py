@@ -166,6 +166,7 @@ def record_tool_lifecycle_state(
     tool_call_id: str,
     state: str,
     now_us: int,
+    advance_from: frozenset[str] | None = None,
     **fields: Any,
 ) -> bool:
     """Record one state, unless the call's ledger already ends in it. True when appended.
@@ -179,5 +180,14 @@ def record_tool_lifecycle_state(
     )
     if events and events[-1].state == state:
         return False
+    if advance_from is not None and (not events or events[-1].state not in advance_from):
+        # 0071 admits a state only from certain predecessors, and the review flow may already
+        # have advanced the call past this point. Skipping is the honest answer: this path did
+        # not perform that transition.
+        return False
+    if state == "running" and "wait_id" not in fields and events and events[-1].wait_id is not None:
+        # A run authorised by a Review decision must CITE that wait: 0071 looks the approving
+        # decision up by NEW.wait_id, so a row without one is refused as unauthorised.
+        fields["wait_id"] = events[-1].wait_id
     append_tool_lifecycle_state(writer, events, tool_call_id, state, now_us, **fields)
     return True

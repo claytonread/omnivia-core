@@ -511,13 +511,18 @@ def deny_tool_call(
         # The ledger has no `denied`: a denial is a failed call, and the durable state
         # machine only reaches `failed` through `policy_checking`.
         record_tool_lifecycle_state(
-            writer, tool_call_id=tool_call_id, state="policy_checking", now_us=now_us
+            writer,
+            tool_call_id=tool_call_id,
+            state="policy_checking",
+            now_us=now_us,
+            advance_from=frozenset({"prepared"}),
         )
         record_tool_lifecycle_state(
             writer,
             tool_call_id=tool_call_id,
             state="failed",
             now_us=now_us,
+            advance_from=frozenset({"policy_checking", "awaiting_review"}),
             reason_code=failure_code,
         )
         writer.update_chat_turn_step(
@@ -591,6 +596,13 @@ def execute_governed_tool_once(
             executed_arguments_digest=executed_digest,
             updated_at_us=now_us,
         )
+        record_tool_lifecycle_state(
+            writer,
+            tool_call_id=tool_call_id,
+            state="running",
+            now_us=now_us,
+            advance_from=frozenset({"policy_checking", "awaiting_review"}),
+        )
         writer.update_chat_turn_step(
             step_id=step.step_id,
             expected_version=step.version,
@@ -628,6 +640,14 @@ def execute_governed_tool_once(
             result_id=result_id,
             updated_at_us=now_us,
             finished_at_us=now_us,
+        )
+        record_tool_lifecycle_state(
+            writer,
+            tool_call_id=tool_call_id,
+            state="succeeded",
+            now_us=now_us,
+            advance_from=frozenset({"running"}),
+            result_id=result_id,
         )
         writer.update_chat_turn_step(
             step_id=executing_step.step_id,
@@ -708,17 +728,23 @@ def record_provider_tool_result(
             post_policy_arguments=call.proposed_arguments,
             now_us=now_us,
         )
-        # Approving IS the policy judgement: the ledger records it before `running`, which
-        # the durable state machine only permits from `policy_checking`.
-        with chat.chat_writer(
-            connection,
-            identity,
-            workspace_id=workspace_id,
-            fencing_generation=fencing_generation,
-        ) as writer:
-            record_tool_lifecycle_state(
-                writer, tool_call_id=tool_call_id, state="policy_checking", now_us=now_us
-            )
+    # Recording the policy judgement outside the `proposed` branch is what makes a crash
+    # between the approval commit and this row recoverable: the replay finds the call
+    # already approved, appends the missing `policy_checking`, and settles normally.
+    with chat.chat_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        record_tool_lifecycle_state(
+            writer,
+            tool_call_id=tool_call_id,
+            state="policy_checking",
+            now_us=now_us,
+            advance_from=frozenset({"prepared"}),
+        )
+
     if call.state == "approved":
         step = _require_step(connection, workspace_id=workspace_id, step_id=call.step_id)
         executed_digest = call.post_policy_arguments_digest
@@ -740,7 +766,11 @@ def record_provider_tool_result(
                 updated_at_us=now_us,
             )
             record_tool_lifecycle_state(
-                writer, tool_call_id=tool_call_id, state="running", now_us=now_us
+                writer,
+                tool_call_id=tool_call_id,
+                state="running",
+                now_us=now_us,
+                advance_from=frozenset({"policy_checking", "awaiting_review"}),
             )
             writer.update_chat_turn_step(
                 step_id=step.step_id,
@@ -791,7 +821,8 @@ def record_provider_tool_result(
             state=status,
             now_us=now_us,
             reason_code=PROVIDER_REPORTED_TOOL_FAILURE if is_error else None,
-            result_id=result_id,
+            advance_from=frozenset({"running"}),
+            **({} if is_error else {"result_id": result_id}),
         )
         writer.update_chat_turn_step(
             step_id=step.step_id,
