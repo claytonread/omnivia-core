@@ -583,3 +583,28 @@ def test_the_governed_execution_seam_records_running_and_its_terminal(owned: Any
         "running",
         "succeeded",
     ]
+
+
+def test_a_state_or_reason_the_contract_cannot_state_is_never_written(owned: Any) -> None:
+    """A refute INFO closed: these were handler-supplied and reached the ledger unvalidated."""
+    from omnivia_core_runtime.service.chat_tool_ledger import (
+        MalformedLifecycleState,
+        append_tool_lifecycle_state,
+    )
+
+    class _Writer:
+        connection = None
+        workspace_id = WS
+
+        def append_chat_tool_lifecycle_event(self, **_kwargs: Any) -> None:  # pragma: no cover
+            raise AssertionError("nothing unrepresentable may be appended")
+
+    for state in ["Not A Code!", "", "has space"]:
+        with pytest.raises(MalformedLifecycleState):
+            append_tool_lifecycle_state(_Writer(), (), "tc-validate", state, T)
+    for reason in ["Not A Code!", "has space"]:
+        with pytest.raises(MalformedLifecycleState):
+            append_tool_lifecycle_state(_Writer(), (), "tc-validate", "running", T, reason_code=reason)
+    for reference in ["not a scoped id", ""]:
+        with pytest.raises(MalformedLifecycleState):
+            append_tool_lifecycle_state(_Writer(), (), "tc-validate", "running", T, wait_id=reference)

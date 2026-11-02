@@ -521,7 +521,11 @@
           "properties": {
             "turnId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
             "messageId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/MessageId" },
-            "generationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" }
+            "generationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+            "generationAttemptId": {
+              "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId",
+              "description": "The attempt THIS TURN ran under, where Core records one. It is not a claim that the message belongs to that attempt: a message records its job, not its attempt, so attribution to a message stays job-level."
+            }
           }
         },
         "maxItems": 256

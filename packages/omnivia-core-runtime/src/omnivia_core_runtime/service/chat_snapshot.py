@@ -747,6 +747,11 @@ def _turns(
             "turnId": turn.turn_id,
             "messageId": message_id,
             "generationJobId": turn.generation_job_id,
+            # The attempt this TURN ran under (A3: expose attempt precision only where Core
+            # records it, never derive it). It says nothing about which attempt the MESSAGE
+            # belongs to -- a message row records its job, not its attempt -- so the
+            # attribution to a message stays job-level and is stated as such.
+            "generationAttemptId": turn.generation_attempt_id,
         })
     return out
 

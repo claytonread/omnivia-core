@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Final
 
+from omnivia_core.contracts.v1.generated import is_open_code
 from omnivia_core_runtime.storage import chat
 
 
@@ -130,6 +131,26 @@ def publish_tool_state_changed(
     )
 
 
+class MalformedLifecycleState(ValueError):
+    """A state or identifier the Chat contract cannot express.
+
+    Raised at the one choke point rather than at each caller: a state, a reason code or a
+    reference that the contract cannot state must not reach the ledger, because the ledger
+    is what every reader trusts.
+    """
+
+
+def _require_open_code(value: str, label: str) -> None:
+    if not is_open_code(value):
+        raise MalformedLifecycleState(f"{label} is not an open code the contract can state")
+
+
+def _require_scoped(value: str, label: str) -> None:
+    # WorkspaceScopedId: the same bound every scoped identifier in the contract obeys.
+    if not isinstance(value, str) or not 0 < len(value) <= 128 or not value.isprintable() or " " in value:
+        raise MalformedLifecycleState(f"{label} is not a scoped identifier")
+
+
 def append_tool_lifecycle_state(
     writer: chat.ChatWriter,
     events: Sequence[chat.ChatToolLifecycleEvent],
@@ -138,6 +159,17 @@ def append_tool_lifecycle_state(
     now_us: int,
     **fields: Any,
 ) -> None:
+    # The contract's own rules, enforced where every transition passes: an unknown state is
+    # fine (codes are open), but a state that is not a code, a reason code that is not one,
+    # or a reference that is not a scoped identifier is not expressible and never written.
+    _require_open_code(state, "lifecycle state")
+    reason_code = fields.get("reason_code")
+    if reason_code is not None:
+        _require_open_code(reason_code, "reason code")
+    for key in ("wait_id", "agent_run_id"):
+        reference = fields.get(key)
+        if reference is not None:
+            _require_scoped(reference, key)
     lifecycle_sequence = len(events) + 1
     writer.append_chat_tool_lifecycle_event(
         tool_call_id=tool_call_id,

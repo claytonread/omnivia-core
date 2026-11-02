@@ -83,6 +83,11 @@
 #     turns. The relation is published HERE rather than on `Message`, which is the canonical
 #     graph node REF-042 governs and not this track's to widen. Optional and compatible:
 #     every document that validated before still validates, and no fixture is invalidated.
+#   queries.schema.json#/$defs/ConversationSnapshotResult.turns[].generationAttemptId -- an
+#     optional scoped id naming the attempt the TURN ran under, where Core records one
+#     (A3: expose attempt precision only when recorded; never derive it). It is not a claim
+#     that the message belongs to that attempt: a message row records its job, not its
+#     attempt, so attribution to a message stays job-level. Optional and compatible.
 #     queries.schema.json#/$defs/BranchPathResult.generationJobIds gains a
 #     description stating what it always meant to publish -- the selected
 #     branch's complete durable job projection, not merely the ids the path's
@@ -576,7 +581,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "0b3dbd693e517c5189934e7b9aa56557fd85639d85ba9c5aefbb43899a3d5321"
+    "dcf37ece0c55445f6f88a95a5bf8cde18922ea1166f8082131740325e7d44a3e"
 )
 
 
