@@ -2201,6 +2201,34 @@ class ChatGenerationExecutor:
         except chat.RequestManifestConflict as error:
             raise GenerationExecutorError("the provider request manifest conflicts") from error
 
+        # A turn exists for every attempt that runs, not only for one that records a
+        # provider tool call (A4 finding 2). Opening it here, before the stream, is what
+        # makes turn-level measurement cover every started generation and what lets a run
+        # identity be linked to a turn at all; the tool-call path later finds this same
+        # turn by its attempt. The window starts at the ATTEMPT's own start rather than
+        # now, because that is when the turn began -- the row is written a few
+        # milliseconds later and backdating it is a statement of fact, not an invention.
+        #
+        # An attempt that never reached a provider has no turn: no request was sent, no
+        # assistant turn exists, and settlement does not invent one.
+        attempt_row = chat.read_generation_attempt(
+            self.connection, workspace_id=self.workspace_id, generation_attempt_id=attempt_id
+        )
+        open_chat_turn(
+            self.connection,
+            self.identity,
+            workspace_id=self.workspace_id,
+            fencing_generation=self.fencing_generation,
+            generation_job_id=job.generation_job_id,
+            generation_attempt_id=attempt_id,
+            turn_id=_stable_id("turn", attempt_id),
+            now_us=(
+                attempt_row.started_at_us
+                if attempt_row is not None
+                else _now_us(self.clock)
+            ),
+        )
+
         # What the earlier attempts of this Generation already wrote of its response: the
         # response bound is the Generation's, not each attempt's.
         prior_bytes = sum(len(hop.prior_text.encode("utf-8")) for hop in hops)

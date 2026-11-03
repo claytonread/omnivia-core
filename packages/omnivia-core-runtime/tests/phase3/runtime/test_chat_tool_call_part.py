@@ -277,10 +277,16 @@ def test_a_malformed_tool_call_event_fails_the_generation_and_records_nothing(
     run(seeded, Scripted(script))
 
     assert status(seeded).state == "failed"
-    # Nothing half-written: no proposal, no turn, no step, and no part.
+    # Nothing half-written: no proposal, no step and no part. The TURN is different: it is
+    # opened when the attempt runs, before the stream, so a stream this build cannot read
+    # leaves a failed turn rather than none -- the attempt did happen.
     assert count(seeded, "omnivia_chat_tool_calls") == 0
-    assert count(seeded, "omnivia_chat_turns") == 0
+    assert count(seeded, "omnivia_chat_turns") == 1
     assert count(seeded, "omnivia_chat_turn_steps") == 0
+    turn = chat.read_chat_turns_for_conversation(
+        seeded.connection, workspace_id=WORKSPACE_ID, conversation_id=base.CONVERSATION_ID
+    )[0]
+    assert (turn.state, turn.finished_at_us is not None) == ("failed", True)
     assert assistant_messages(seeded) == []
 
 

@@ -1545,8 +1545,9 @@ def _turns_per_job(model: Model, *, min_samples: int) -> dict[str, Any]:
         missing_tables=model.snapshot.missing_tables,
         min_samples=min_samples,
         note=(
-            "A turn is opened only when a provider tool call is recorded, so a job with no "
-            "tool call legitimately reports zero turns."
+            "Every attempt that reached a provider opens exactly one turn, so a text-only "
+            "generation reports one turn with no steps. An attempt that never started opens "
+            "none, and a job with no started attempt legitimately reports zero turns."
         ),
     )
 
@@ -1612,9 +1613,11 @@ def _concurrency(model: Model) -> dict[str, Any]:
         "overlapping_attempt_pairs": pairs,
         "attempts_with_overlap": len(overlapping),
         "note": (
-            "The plan asks for overlapping turn intervals. The turn table covers only "
-            "attempts that recorded a provider tool call, so attempt execution windows are "
-            "used: they cover every claimed generation."
+            "The plan asks for overlapping turn intervals. A turn now exists for every "
+            "attempt that reached a provider, and its window is the attempt's own by "
+            "construction (the turn is opened at the attempt's start and settled with its "
+            "end), so these attempt windows are those turn windows -- and they also name "
+            "the claimed attempts a turn does not cover."
         ),
     }
 
@@ -1923,10 +1926,10 @@ def _unmeasured(dimensions: Mapping[str, Mapping[str, Any]]) -> list[dict[str, A
 def _gaps(model: Model, dimensions: Mapping[str, Mapping[str, Any]], min_samples: int) -> list[str]:
     gaps = [
         (
-            "The turn table is created only when a provider tool call is recorded, so "
-            "turn-level dimensions cover tool-calling attempts only; attempt-level dimensions "
-            "cover every claimed generation. Settlement writes a turn's end but deliberately "
-            "creates no turn, so this scope limit survives it."
+            "A turn is opened for every attempt that reached a provider, so turn-level "
+            "dimensions cover every started generation. A claimed attempt that never started "
+            "has no turn and no end, so it is outside both turn and active-time dimensions; "
+            "settlement writes a turn's end but deliberately creates no turn."
         ),
         (
             "Attempts and turns that ended before settlement existed have no recorded end of "
