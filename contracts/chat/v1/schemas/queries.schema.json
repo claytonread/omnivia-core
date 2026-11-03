@@ -328,7 +328,22 @@
             "prompt": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/HumanInputPrompt" },
             "targetActionDigest": { "type": "string", "minLength": 71, "maxLength": 71, "pattern": "^sha256:[0-9a-f]{64}$", "description": "The action digest a decision must echo, where the wait carries one." },
             "targetResourceRef": { "type": "string", "minLength": 1, "maxLength": 512 },
-            "targetResourceRevision": { "type": "integer", "minimum": 0, "description": "The resource revision a decision must echo, where the wait carries one." }
+            "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "What the wait's decision was, where it has been decided. A receipt that showed only the wait's state could not distinguish a stale approval from current authority.",
+          "required": ["decidedAt", "outcome", "requestVersion"],
+          "properties": {
+            "outcome": { "enum": ["approved", "denied", "answered"] },
+            "decidedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+            "requestVersion": { "type": "integer", "minimum": 1, "maximum": 1000000 }
+          }
+        },
+        "validity": {
+          "enum": ["current", "stale"],
+          "description": "Whether the decision still authorises what the call would run NOW. `stale` means the action digest or resource revision the decision was about no longer matches, so the approval does not apply and must never be presented as permission."
+        },
+        "targetResourceRevision": { "type": "integer", "minimum": 0, "description": "The resource revision a decision must echo, where the wait carries one." }
           },
           "allOf": [
             {

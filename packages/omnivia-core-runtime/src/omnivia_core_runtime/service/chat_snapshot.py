@@ -104,6 +104,7 @@ from omnivia_core_runtime.storage.chat import (
     read_conversation_snapshot_inputs,
     read_draft,
     read_generation_job,
+    read_chat_wait_decision_by_wait,
     read_generation_job_status_projection,
 )
 from omnivia_core_runtime.storage.chat_attachments import (
@@ -830,7 +831,11 @@ def _tool_call_lifecycle(
 
 
 def _tool_call(
-    call: Any, wait: Any | None, actor_id: str, lifecycle_events: tuple[Any, ...] = ()
+    call: Any,
+    wait: Any | None,
+    actor_id: str,
+    lifecycle_events: tuple[Any, ...] = (),
+    connection: Any | None = None,
 ) -> Mapping[str, Any]:
     """One tool call, with its wait projected ONLY to an admitted responder.
 
@@ -914,6 +919,30 @@ def _tool_call(
         review["targetResourceRef"] = wait.target_resource_ref
     if wait.target_resource_revision is not None:
         review["targetResourceRevision"] = wait.target_resource_revision
+    # What the wait's DECISION was, and whether it still authorises anything. A receipt that
+    # showed only `state` could not tell a stale approval from current authority -- and the
+    # card that reads this must never present a revoked or superseded decision as permission.
+    decision = None if connection is None else read_chat_wait_decision_by_wait(
+        connection, workspace_id=call.workspace_id, wait_id=wait.wait_id
+    )
+    if decision is not None:
+        review["decision"] = {
+            "outcome": decision.outcome,
+            "decidedAt": _timestamp(decision.decided_at_us),
+            "requestVersion": decision.request_version,
+        }
+        # Current authority requires the decision to be about the SAME action the call would
+        # run now. A different digest or a different resource revision is a changed context,
+        # and the approval no longer applies to what would run.
+        matches_action = decision.target_action_digest is None or (
+            call.post_policy_arguments_digest is not None
+            and decision.target_action_digest == call.post_policy_arguments_digest
+        )
+        matches_resource = decision.target_resource_revision is None or (
+            wait.target_resource_revision is not None
+            and decision.target_resource_revision == wait.target_resource_revision
+        )
+        review["validity"] = "current" if matches_action and matches_resource else "stale"
     document["review"] = review
     return document
 
@@ -1052,7 +1081,9 @@ def _read_snapshot(
                 tool_call_id=call.tool_call_id,
             )
             projected.append(
-                _tool_call(call, replay.wait, query.actor_id, replay.events)
+                _tool_call(
+                    call, replay.wait, query.actor_id, replay.events, connection=connection
+                )
             )
         snapshot["toolCalls"] = projected
         snapshot["toolCallsTruncated"] = inputs.tool_calls_truncated

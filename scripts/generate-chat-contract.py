@@ -94,6 +94,14 @@
 #     this unpublished candidate, so nothing published needs deprecating; the governed
 #     fixture that carried it is corrected with it. Canonical child-run identity is
 #     unaffected -- that belongs to the B2 runtime and WorkProjection, not to this step.
+#   queries.schema.json#/$defs/ToolCallProjection.review -- two optional members: `decision`
+#     (the wait's outcome, decided time and request version) and `validity` (`current` or
+#     `stale`, computed by comparing the decided action digest and resource revision against
+#     what the call would run now). The permission row could not be expressed without them:
+#     a card built from the wait's state alone cannot tell a stale approval from current
+#     authority, and the resolution requires stale, changed-context and denial to be
+#     distinguishable rather than inferred. Shown only to an admitted responder, like the
+#     rest of `review`.
 #     queries.schema.json#/$defs/BranchPathResult.generationJobIds gains a
 #     description stating what it always meant to publish -- the selected
 #     branch's complete durable job projection, not merely the ids the path's
@@ -587,7 +595,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "4035ad87faabeb1e148b58bb0b9edfd9283263c397890e4375ad5a26ed0ca65d"
+    "e21095c774684a006f9382a5df20bcbdc7fa108d56302982783187ad57026493"
 )
 
 

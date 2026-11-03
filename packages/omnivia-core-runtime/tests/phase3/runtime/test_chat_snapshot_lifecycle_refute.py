@@ -40,6 +40,7 @@ from omnivia_core_runtime.service.chat_tool_lifecycle import (
 )
 from omnivia_core_runtime.service.chat_tool_review import (
     allow_tool_call,
+    decide_tool_review,
     begin_policy_check,
     recover_tool_calls,
     replay_tool_call,
@@ -47,6 +48,7 @@ from omnivia_core_runtime.service.chat_tool_review import (
     settle_running_tool_call,
     start_tool_run,
 )
+from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.chat import read_conversation_snapshot_inputs
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from referencing import Registry, Resource
@@ -154,7 +156,9 @@ def _project(holder: Any, actor_id: str) -> list[dict[str, Any]]:
             holder.connection, workspace_id=WS, tool_call_id=call.tool_call_id
         )
         projected.append(
-            chat_snapshot._tool_call(call, replay.wait, actor_id, replay.events)
+            chat_snapshot._tool_call(
+                call, replay.wait, actor_id, replay.events, connection=holder.connection
+            )
         )
     return projected
 
@@ -563,3 +567,31 @@ def test_a_truncated_history_keeps_the_newest_states() -> None:
     assert len(steps) == TOOL_CALL_LIFECYCLE_MAX
     assert steps[-1]["state"] == f"state-{total}", "the current state survives truncation"
     assert steps[0]["sequence"] == 2, "the earliest state is the one dropped"
+
+
+def test_the_review_states_the_decision_and_whether_it_still_applies(owned: Any) -> None:
+    """A receipt that showed only the wait's state could not tell a stale approval from
+    current authority. The projection states what was decided and whether it still applies
+    to the action the call would run now."""
+    _call_awaiting_review(owned)
+    wait = replay_tool_call(
+        owned.connection, workspace_id=WS, tool_call_id=CALL_ID
+    ).wait
+    assert wait is not None
+    decide_tool_review(
+        owned.connection,
+        owned.identity,
+        command_id="cmd-decision-1",
+        wait_id=WAIT_ID,
+        actor_id=REVIEWER,
+        decision="approved",
+        expected_request_version=wait.version,
+        target_action_digest=wait.target_action_digest,
+        target_resource_revision=wait.target_resource_revision,
+        now_us=T + 70,
+        **_kw(owned),
+    )
+    review = _only(_project(owned, REVIEWER))["review"]
+    assert review["decision"]["outcome"] == "approved"
+    assert review["decision"]["requestVersion"] == wait.version
+    assert review["validity"] == "current", "the decision is about the action this call would run"
