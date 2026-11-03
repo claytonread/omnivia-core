@@ -14,13 +14,15 @@ What it measures, and from where
 --------------------------------
 - **Turn elapsed** -- ``omnivia_chat_turns.created_at_us`` to the turn's own
   ``finished_at_us`` when Core recorded one; otherwise to its attempt's recorded
-  terminal outcome. The report counts which end basis was used. No end is
-  inferred from the current wall clock.
+  terminal outcome. Settlement writes the turn's own end from 0083 onward, so the
+  fallback is what historic rows (and a turn whose attempt ended without one) use.
+  The report counts which end basis was used. No end is inferred from the current
+  wall clock.
 - **Active time** -- ``omnivia_chat_generation_attempts.started_at_us`` to the
   attempt's ``ended_at_us`` when written, otherwise to
-  ``omnivia_chat_generation_attempt_outcomes.occurred_at_us``. Current Core
-  settlement never writes ``ended_at_us``; the basis is reported so that is not
-  hidden.
+  ``omnivia_chat_generation_attempt_outcomes.occurred_at_us``. Settlement writes
+  ``ended_at_us`` from 0083 onward; the fallback covers rows that ended before it,
+  and the basis is reported so neither case is hidden.
 - **Queue vs active** -- ``omnivia_chat_generation_jobs.created_at_us``
   (queued) to ``started_at_us`` (claimed/running). The queue's own row does not
   retain a claim timestamp, so the job's recorded start is the honest boundary
@@ -1241,8 +1243,8 @@ def _turn_elapsed(
         min_samples=min_samples,
         extras={"end_basis_counts": dict(sorted(bases.items()))},
         note=(
-            "Current Core settlement records the terminal fact on the attempt outcome and the "
-            "job, not on the turn row, so the attempt-outcome basis is the common one."
+            "Settlement writes the turn's own finished_at_us from 0083 onward, so the "
+            "attempt-outcome basis belongs to rows that ended before it."
         ),
     )
 
@@ -1284,8 +1286,8 @@ def _attempt_active(
         min_samples=min_samples,
         extras={"end_basis_counts": dict(sorted(bases.items()))},
         note=(
-            "omnivia_chat_generation_attempts.ended_at_us exists, but current Core settlement "
-            "never writes it; the outcome timestamp is the recorded terminal fact."
+            "Settlement writes this column from 0083 onward; the outcome timestamp is the "
+            "recorded terminal fact for attempts that ended before it."
         ),
     )
 
@@ -1923,16 +1925,13 @@ def _gaps(model: Model, dimensions: Mapping[str, Mapping[str, Any]], min_samples
         (
             "The turn table is created only when a provider tool call is recorded, so "
             "turn-level dimensions cover tool-calling attempts only; attempt-level dimensions "
-            "cover every claimed generation."
+            "cover every claimed generation. Settlement writes a turn's end but deliberately "
+            "creates no turn, so this scope limit survives it."
         ),
         (
-            "Current Core settlement records the terminal fact on the attempt outcome and the "
-            "retry-aware job status projection, not on the turn row. Recorded turn terminal "
-            "states are therefore not used as an outcome source."
-        ),
-        (
-            "omnivia_chat_generation_attempts.ended_at_us exists but no current Core writer "
-            "sets it; active time uses the attempt outcome time and reports which basis it used."
+            "Attempts and turns that ended before settlement existed have no recorded end of "
+            "their own; the report falls back to the attempt outcome and counts which basis it "
+            "used, so the fallback stays visible rather than being read as a missing column."
         ),
         (
             "Output size is job-level: a message records its job, not its attempt, so a "

@@ -1507,6 +1507,37 @@ class ChatWriter:
             ),
         )
 
+    def settle_generation_attempt(
+        self,
+        *,
+        generation_attempt_id: str,
+        state: str,
+        ended_at_us: int,
+    ) -> bool:
+        """Record the one end a running attempt has. False when it already ended.
+
+        The attempt row is the attempt's own statement of how and when it stopped, so it
+        is written from the same terminal fact that writes the outcome, in the same
+        transaction. 0083 admits exactly one transition -- `running` to a terminal state,
+        with an end -- so the `state = 'running'` predicate is the whole idempotence
+        argument: a replayed settlement matches no row, changes nothing, and reports it,
+        and the end already recorded is never moved.
+
+        The end may not be recorded before the start, and 0029's CHECK says so. A terminal
+        fact stamped by a caller whose clock is behind the attempt's own start therefore
+        settles at the start rather than failing the whole generation: a skew reads as a
+        zero-length tail, while refusing the write would leave the attempt `running`
+        forever -- the exact defect settlement exists to remove. The true stamp is still on
+        the outcome row, which has no ordering constraint.
+        """
+        cursor = self.connection.execute(
+            "UPDATE omnivia_chat_generation_attempts "
+            "SET state = ?, ended_at_us = MAX(?, started_at_us) "
+            "WHERE workspace_id = ? AND generation_attempt_id = ? AND state = 'running'",
+            (state, ended_at_us, self.workspace_id, generation_attempt_id),
+        )
+        return cursor.rowcount == 1
+
     def append_generation_event(
         self,
         *,

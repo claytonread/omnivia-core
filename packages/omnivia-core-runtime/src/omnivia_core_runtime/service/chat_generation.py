@@ -104,6 +104,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     PartPayloadInvalid,
     validate_registered_payload,
 )
+from omnivia_core_runtime.service.chat_turn_settlement import settle_terminal_attempt
 from omnivia_core_runtime.storage import chat
 
 __all__ = [
@@ -1119,6 +1120,18 @@ def append_provider_generation_event(
                 sanitized_error_code=code,
                 sanitized_error_detail=detail,
                 occurred_at_us=now_us,
+            )
+            # The attempt's own end, and the turn it opened, from the same terminal fact
+            # and in the same transaction: a turn that still reads `running` after its
+            # generation ended is what the A4 extractor measured, and what B2 cannot
+            # define root completion on.
+            settle_terminal_attempt(
+                connection,
+                writer,
+                generation_job_id=generation_job_id,
+                generation_attempt_id=generation_attempt_id,
+                terminal_state=terminal_state,
+                now_us=now_us,
             )
             if job.state not in _TERMINAL_JOB_STATES:
                 writer.update_generation_job(

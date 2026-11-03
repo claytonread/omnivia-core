@@ -147,6 +147,7 @@ from omnivia_core_runtime.service.chat_tool_review import (
     decide_tool_review,
     submit_human_input,
 )
+from omnivia_core_runtime.service.chat_turn_settlement import settle_terminal_attempt
 from omnivia_core_runtime.service.mutation import MutationSettlementContext
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.storage.chat import (
@@ -4036,6 +4037,16 @@ def _stop_generation(request: _StopGeneration) -> ChatCommand:
             retryable=False,
             sanitized_error_code="cancelled",
             occurred_at_us=now,
+        )
+        # A stop is a terminal fact like any other, so the attempt records its own end and
+        # its turn settles here rather than staying `running` forever.
+        settle_terminal_attempt(
+            writer.connection,
+            writer,
+            generation_job_id=request.job_id,
+            generation_attempt_id=job.current_attempt_id,
+            terminal_state="cancelled",
+            now_us=now,
         )
         writer.update_generation_job(
             generation_job_id=request.job_id,

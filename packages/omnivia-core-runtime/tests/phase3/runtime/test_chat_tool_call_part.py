@@ -719,33 +719,51 @@ def test_canonical_trace_03_replay_converges_to_the_same_rows(seeded: m1.Owned) 
     crash_between_ledger_and_message(seeded)
     assert status(seeded).state == "running"
     assert assistant_messages(seeded) == []
-    before = [
-        tuple(row)
-        for table in (
-            "omnivia_chat_tool_calls",
-            "omnivia_chat_tool_results",
-            "omnivia_chat_turn_steps",
-            "omnivia_chat_turns",
-        )
-        for row in seeded.connection.execute(f"SELECT * FROM {table} ORDER BY 1, 2, 3")
-    ]
+    ledger_tables = (
+        "omnivia_chat_tool_calls",
+        "omnivia_chat_tool_results",
+        "omnivia_chat_turn_steps",
+    )
+    before = {
+        table: [
+            tuple(row)
+            for row in seeded.connection.execute(f"SELECT * FROM {table} ORDER BY 1, 2, 3")
+        ]
+        for table in ledger_tables
+    }
+    before_turns = chat.read_chat_turns_for_conversation(
+        seeded.connection,
+        workspace_id=WORKSPACE_ID,
+        conversation_id=base.CONVERSATION_ID,
+    )
+    assert [turn.state for turn in before_turns] == ["running"]
+    assert before_turns[0].finished_at_us is None
     assert count(seeded, "omnivia_chat_tool_calls") == 2
 
     run(seeded, Scripted(canonical(TRACE_03)))
 
     assert status(seeded).state == "succeeded"
-    after = [
-        tuple(row)
-        for table in (
-            "omnivia_chat_tool_calls",
-            "omnivia_chat_tool_results",
-            "omnivia_chat_turn_steps",
-            "omnivia_chat_turns",
-        )
-        for row in seeded.connection.execute(f"SELECT * FROM {table} ORDER BY 1, 2, 3")
-    ]
     # The ledger the replay left is the one the crash left, byte for byte.
-    assert after == before
+    for table in ledger_tables:
+        assert [
+            tuple(row)
+            for row in seeded.connection.execute(f"SELECT * FROM {table} ORDER BY 1, 2, 3")
+        ] == before[table], table
+    # The turn is the one row a replay may move, and only to settle it: the crash left
+    # it `running`, and the terminal fact the replay finally delivered is its end. That
+    # it was `running` before is the A4 finding; that it moves exactly once, to the
+    # state and time of the fact that settled it, is what this now holds.
+    after_turns = chat.read_chat_turns_for_conversation(
+        seeded.connection,
+        workspace_id=WORKSPACE_ID,
+        conversation_id=base.CONVERSATION_ID,
+    )
+    assert [turn.turn_id for turn in after_turns] == [
+        turn.turn_id for turn in before_turns
+    ]
+    assert after_turns[0].state == "succeeded"
+    assert after_turns[0].finished_at_us is not None
+    assert after_turns[0].version == before_turns[0].version + 1
     assert len(assistant_messages(seeded)) == 1
     assert [part.part_type for part in parts(seeded)] == [TOOL_CALL_PART_TYPE] * 2
 
