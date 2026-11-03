@@ -211,6 +211,9 @@ _DIRECTION_REASONS: Final = {
 #: The durable event types after which no further event may be appended.
 _TERMINAL_EVENT_TYPES: Final = frozenset({_SUCCEEDED, _FAILED, _CANCELLED})
 _TERMINAL_JOB_STATES: Final = frozenset({"succeeded", "failed", "cancelled"})
+#: 0029's attempt states outside `running`: an attempt that settled has one of these and a
+#: recorded end (0083). Identical words to the job's, for the same terminal fact.
+_TERMINAL_ATTEMPT_STATES: Final = _TERMINAL_JOB_STATES
 
 #: The durable job state each terminal durable event moves the job to.
 _TERMINAL_JOB_STATE_OF: Final = {
@@ -2377,6 +2380,12 @@ def _staged_mismatch(
 
     Compared on every identity and, for the manifest, on its canonical bytes. A row that
     is absent is not a mismatch here; whether it must exist is for the caller.
+
+    The staged attempt's own LIFECYCLE is not identity. A successor staged by Phase A may
+    already have run to completion and settled (0083) by the time the same stream is
+    replayed, so its row reads a terminal state with an end rather than the `running` with
+    no end the replay would write. Both are the attempt this continuation staged; treating
+    the settled one as a different attempt made an ordinary replay conflict.
     """
     job = boundary.job
     connection_id, model_id = boundary.route
@@ -2401,17 +2410,18 @@ def _staged_mismatch(
         attempt.generation_job_id,
         attempt.attempt_number,
         attempt.retry_of_attempt_id,
-        attempt.state,
         attempt.provider_invocation_id,
-        attempt.ended_at_us,
     ) != (
         job.conversation_id,
         job.generation_job_id,
         boundary.prior.attempt_number + 1,
         boundary.prior.generation_attempt_id,
-        "running",
         identities.provider_invocation_id,
-        None,
+    ):
+        return True
+    if attempt is not None and not (
+        (attempt.state == "running" and attempt.ended_at_us is None)
+        or (attempt.state in _TERMINAL_ATTEMPT_STATES and attempt.ended_at_us is not None)
     ):
         return True
     return manifest is not None and (

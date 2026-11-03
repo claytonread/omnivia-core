@@ -492,6 +492,30 @@ def staged(holder: m1.Owned, identities: gen.ContinuationIdentities | None = Non
     }
 
 
+def reused(rows: Mapping[str, Any]) -> dict[str, Any]:
+    """What Phase A staged, minus the one thing a terminal generation legitimately settles.
+
+    A replay now delivers the terminal fact that settles its attempt (0083, A4), so the
+    attempt's own `state` and `ended_at_us` are expected to move. Everything else -- the
+    event, the invocation, the manifest, and the attempt's identity, numbering, retry link,
+    invocation link and start -- is Phase A's, the same objects rather than equal-looking
+    new ones. The settlement is asserted separately, so it cannot hide here.
+    """
+    attempt = rows["attempt"]
+    return {
+        "events": rows["events"],
+        "invocation": rows["invocation"],
+        "manifest": rows["manifest"],
+        "attempt": None if attempt is None else (
+            attempt.generation_attempt_id,
+            attempt.attempt_number,
+            attempt.retry_of_attempt_id,
+            attempt.provider_invocation_id,
+            attempt.started_at_us,
+        ),
+    }
+
+
 def assistant_messages(holder: m1.Owned) -> list[chat.Message]:
     return [
         message
@@ -1239,7 +1263,13 @@ def test_a_crash_after_phase_a_reuses_the_staged_rows_and_writes_no_second_set(
         seen = spy_on_the_seam(patch, seeded)
         run(seeded, restart, clock=clock)
 
-    assert staged(seeded) == rows_after_a  # the very rows, not equal-looking new ones
+    after = staged(seeded)
+    assert reused(after) == reused(rows_after_a)  # the very rows, not equal-looking new ones
+    # The one fact a replay adds: the attempt it finished settles, from running to its
+    # terminal state with an end (0083). Nothing else about the staged rows moves.
+    assert rows_after_a["attempt"].state == "running" and rows_after_a["attempt"].ended_at_us is None
+    assert after["attempt"].state in {"succeeded", "failed", "cancelled"}
+    assert after["attempt"].ended_at_us is not None
     staged_options = rows_after_a["manifest"].manifest_body["requestOptions"]
     assert restart.requests[1].requested_at == staged_options["requestedAt"]
     assert restart.requests[1].deadline_at == staged_options["deadlineAt"]
@@ -1296,7 +1326,9 @@ def test_a_crash_during_phase_b_rolls_back_only_phase_b_and_the_restart_replays_
     restart = Scripted(play(FIRST), play(SECOND))
     run(seeded, restart)
 
-    assert staged(seeded) == rows_after_a
+    after = staged(seeded)
+    assert reused(after) == reused(rows_after_a)
+    assert after["attempt"].state in {"succeeded", "failed", "cancelled"}
     assert direction(seeded).state == "applied"
     assert count(seeded, "omnivia_chat_generation_continuations") == 1
     assert len(events(seeded, STATE_CHANGED)) == 1
