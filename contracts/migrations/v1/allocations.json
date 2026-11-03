@@ -722,6 +722,17 @@
       "sha256": "b1e489739e4dec41affef9db8e34aba96df9f6dcdbfcb1980d29f890b9944ad4",
       "introduced_commit": "f385343573ee1949d2761146d4a75bf89cf5f200",
       "accepted_commit": null
+    },
+    {
+      "number": 83,
+      "filename": "0083_chat_attempt_settlement.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 82,
+      "sha256": "27922f6216f2b630311157bfeb58cae83470d03a855595dbe18062eadef9002f",
+      "introduced_commit": "5ac6d440f891db8f12ebf457f013412b9effcddb",
+      "accepted_commit": null
     }
   ]
 }

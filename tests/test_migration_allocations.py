@@ -194,6 +194,7 @@ EXPECTED_ALLOCATION = (
     (80, "0080_chat_generation_control_revision.sql", "Chat", "candidate"),
     (81, "0081_chat_queue_pause.sql", "Chat", "candidate"),
     (82, "0082_chat_attachment_lifecycle.sql", "Chat", "candidate"),
+    (83, "0083_chat_attempt_settlement.sql", "Chat", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
