@@ -31,8 +31,7 @@
       "state": "succeeded",
       "occurredAt": "2026-08-20T10:00:13Z",
       "reasonCode": "tool_completed",
-      "waitId": "wait-0001",
-      "agentRunId": "run-0001"
+      "waitId": "wait-0001"
     }
   ],
   "finishedAt": "2026-08-20T10:00:13Z"

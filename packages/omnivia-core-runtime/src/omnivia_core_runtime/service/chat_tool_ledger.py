@@ -166,7 +166,7 @@ def append_tool_lifecycle_state(
     reason_code = fields.get("reason_code")
     if reason_code is not None:
         _require_open_code(reason_code, "reason code")
-    for key in ("wait_id", "agent_run_id"):
+    for key in ("wait_id",):
         reference = fields.get(key)
         if reference is not None:
             _require_scoped(reference, key)

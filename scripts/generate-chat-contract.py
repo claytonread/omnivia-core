@@ -88,6 +88,12 @@
 #     (A3: expose attempt precision only when recorded; never derive it). It is not a claim
 #     that the message belongs to that attempt: a message row records its job, not its
 #     attempt, so attribution to a message stays job-level. Optional and compatible.
+#   queries.schema.json#/$defs/ToolCallLifecycleStep -- the optional `agentRunId` member is
+#     REMOVED (owner resolution, 3 November 2026): it had no production caller, and a
+#     speculative wire field is not kept because delegation may want it later. It never left
+#     this unpublished candidate, so nothing published needs deprecating; the governed
+#     fixture that carried it is corrected with it. Canonical child-run identity is
+#     unaffected -- that belongs to the B2 runtime and WorkProjection, not to this step.
 #     queries.schema.json#/$defs/BranchPathResult.generationJobIds gains a
 #     description stating what it always meant to publish -- the selected
 #     branch's complete durable job projection, not merely the ids the path's
@@ -581,7 +587,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "dcf37ece0c55445f6f88a95a5bf8cde18922ea1166f8082131740325e7d44a3e"
+    "4035ad87faabeb1e148b58bb0b9edfd9283263c397890e4375ad5a26ed0ca65d"
 )
 
 

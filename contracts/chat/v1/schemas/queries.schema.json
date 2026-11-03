@@ -351,8 +351,7 @@
         "state": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpenCode" },
         "occurredAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
         "reasonCode": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpenCode", "description": "Why the call reached this state, as a code. Present only where the lifecycle recorded one." },
-        "waitId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId", "description": "The wait this state involves, where one exists. An opaque identifier only: naming it discloses nothing the state does not already say." },
-        "agentRunId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId", "description": "The agent run this state belongs to, where the lifecycle recorded one." }
+        "waitId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId", "description": "The wait this state involves, where one exists. An opaque identifier only: naming it discloses nothing the state does not already say." }
       }
     },
     "ToolActionSummary": {

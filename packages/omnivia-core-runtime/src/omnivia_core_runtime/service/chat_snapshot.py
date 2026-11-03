@@ -825,8 +825,6 @@ def _tool_call_lifecycle(
             step["reasonCode"] = event.reason_code
         if event.wait_id is not None:
             step["waitId"] = event.wait_id
-        if event.agent_run_id is not None:
-            step["agentRunId"] = event.agent_run_id
         steps.append(step)
     return steps, len(events) > TOOL_CALL_LIFECYCLE_MAX
 
