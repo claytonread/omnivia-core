@@ -220,13 +220,14 @@ def test_the_arguments_are_recorded_in_the_ledger_and_published_nowhere(seeded: 
         assert "arguments" not in part.payload
 
 
-def test_the_denied_call_never_enters_the_c8_review_lifecycle(seeded: m1.Owned) -> None:
-    # `recover_tool_calls` reads ONLY the lifecycle-events table. A call with no
-    # row there is not "open", so a restart never tries to settle one of these
-    # and never reports it as interrupted.
+def test_the_denied_call_records_its_history_and_leaves_nothing_open(seeded: m1.Owned) -> None:
+    # `recover_tool_calls` reads ONLY the lifecycle-events table, and only rows whose state
+    # is not terminal. B1 made the provider path record its states, so a denied call now
+    # HAS a history -- and the invariant this test protects is unchanged: the history ends
+    # terminal, so a restart never tries to settle it or reports it as interrupted.
     run(seeded, Scripted(tool_stream(("provider-call-1", "read_file", ARGUMENTS))))
 
-    assert count(seeded, "omnivia_chat_tool_lifecycle_events") == 0
+    assert count(seeded, "omnivia_chat_tool_lifecycle_events") == 3
     assert count(seeded, "omnivia_chat_wait_interactions") == 0
     heads = chat.read_open_chat_tool_lifecycle_heads(seeded.connection, workspace_id=WORKSPACE_ID)
     assert heads == ()

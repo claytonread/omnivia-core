@@ -490,7 +490,7 @@ def test_core_wheel_packages_the_approved_chat_contract_resource_count() -> None
     schemas = REPO_ROOT / "contracts" / "chat" / "v1" / "schemas"
     fixtures = REPO_ROOT / "contracts" / "chat" / "v1" / "fixtures"
     assert len(list(schemas.rglob("*.schema.json"))) == 13
-    assert len(list(fixtures.rglob("*.json"))) == 280
+    assert len(list(fixtures.rglob("*.json"))) == 284
 
 
 def test_core_wheel_packages_the_trusted_runtime_corpus_in_its_categories() -> None:
