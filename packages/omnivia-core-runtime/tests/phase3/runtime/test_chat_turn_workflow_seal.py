@@ -1,9 +1,8 @@
-"""D2: only a sealable plan reaches the plan record.
+"""D2: the chat turn's plan seals, and an unsealable one never reaches the record.
 
-The seal round-trip needs an application audit event in the fixture (0027's guard requires
-the plan's ``audit_ref`` to name a real audit event of its workspace), which this module
-does not yet build -- so what is proved here is the half that matters most: an agent step
-naming an unregistered implementation is refused BEFORE anything is stored.
+0027 requires a plan's ``audit_ref`` to name a real application audit event of its
+workspace, so the fixture records one rather than passing a string -- a faked reference
+would prove the guard away instead of proving the seal.
 """
 
 from __future__ import annotations
@@ -13,12 +12,20 @@ from pathlib import Path
 
 import pytest
 import test_chat_request_manifest as manifest
+from omnivia_core_runtime.execution.implementations import CHAT_TURN_COMPONENT_ID
 from omnivia_core_runtime.execution.workflow import (
     EXECUTION_CLASS_AGENT,
     MaterialisedWorkflow,
     StepDefinition,
     WorkflowDefinition,
     materialise_workflow,
+)
+from omnivia_core_runtime.ownership.fencing import fenced_transaction
+from omnivia_core_runtime.service.chat_turn_workflow import (
+    CHAT_TURN_STEP_ID,
+    CHAT_TURN_WORKFLOW_ID,
+    CHAT_TURN_WORKFLOW_VERSION,
+    chat_turn_plan,
 )
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from omnivia_core_runtime.storage.workflow_runs import workflow_writer
@@ -37,14 +44,67 @@ def owned(tmp_path: Path) -> Iterator[m1.Owned]:
     holder.connection.close()
 
 
-def seal(holder: m1.Owned, plan: MaterialisedWorkflow):
+def seal(holder: m1.Owned, plan: MaterialisedWorkflow, *, audit_ref: str):
     with workflow_writer(
         holder.connection,
         holder.identity,
         workspace_id=WORKSPACE_ID,
         fencing_generation=holder.generation,
     ) as writer:
-        return writer.seal_plan(plan, sealed_at_us=manifest.BASE_US, audit_ref="r151-b2")
+        return writer.seal_plan(plan, sealed_at_us=manifest.BASE_US, audit_ref=audit_ref)
+
+
+def record_audit_event(holder: m1.Owned, audit_ref: str) -> None:
+    """A real audit event: 0027's plan guard requires its workspace to hold one."""
+    with fenced_transaction(
+        holder.connection,
+        holder.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=holder.generation,
+    ):
+        holder.connection.execute(
+                "INSERT INTO omnivia_application_audit_events "
+            "(audit_ref, workspace_id, principal_id, operation, purpose, request_id, "
+            "correlation_id, trace_id, granted_authority_json, outcome_class, "
+            "error_code, recorded_at_us) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', 'succeeded', NULL, ?)",
+            (
+                audit_ref,
+                WORKSPACE_ID,
+                "actor-b2",
+                "chat.turn.seal",
+                "qualification",
+                audit_ref,
+                audit_ref,
+                audit_ref,
+                manifest.BASE_US,
+            ),
+        )
+    assert holder.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_application_audit_events "
+        "WHERE audit_ref = ? AND workspace_id = ?",
+        (audit_ref, WORKSPACE_ID),
+    ).fetchone() == (1,)
+
+
+def test_the_chat_turn_plan_seals_into_the_real_plan_record(owned: m1.Owned) -> None:
+    record_audit_event(owned, "audit-chat-turn-seal")
+    stored = seal(owned, chat_turn_plan(), audit_ref="audit-chat-turn-seal")
+    assert (stored.workflow_id, stored.workflow_version) == (
+        CHAT_TURN_WORKFLOW_ID,
+        CHAT_TURN_WORKFLOW_VERSION,
+    )
+    assert stored.plan_hash == chat_turn_plan().content_hash
+    assert [
+        (step.step_id, step.component_id, step.execution_class) for step in stored.steps
+    ] == [(CHAT_TURN_STEP_ID, CHAT_TURN_COMPONENT_ID, EXECUTION_CLASS_AGENT)]
+
+
+def test_re_sealing_identical_content_is_a_replay(owned: m1.Owned) -> None:
+    record_audit_event(owned, "audit-chat-turn-seal")
+    first = seal(owned, chat_turn_plan(), audit_ref="audit-chat-turn-seal")
+    second = seal(owned, chat_turn_plan(), audit_ref="audit-chat-turn-seal")
+    assert second.plan_hash == first.plan_hash
 
 
 def test_a_plan_naming_an_unregistered_agent_implementation_is_refused_before_storage(
@@ -65,7 +125,7 @@ def test_a_plan_naming_an_unregistered_agent_implementation_is_refused_before_st
         ),
     ).sealed()
     with pytest.raises(UnsealableImplementation):
-        seal(owned, materialise_workflow(definition))
+        seal(owned, materialise_workflow(definition), audit_ref="audit-chat-turn-seal")
     # Nothing was stored: a refused seal leaves no plan row behind.
     row = owned.connection.execute(
         "SELECT COUNT(*) FROM omnivia_workflow_plans WHERE workflow_id = 'chat.unregistered'"
