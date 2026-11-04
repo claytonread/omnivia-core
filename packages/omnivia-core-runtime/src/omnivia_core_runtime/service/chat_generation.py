@@ -215,8 +215,9 @@ _DIRECTION_REASONS: Final = {
 _TERMINAL_EVENT_TYPES: Final = frozenset({_SUCCEEDED, _FAILED, _CANCELLED})
 _TERMINAL_JOB_STATES: Final = frozenset({"succeeded", "failed", "cancelled"})
 #: 0029's attempt states outside `running`: an attempt that settled has one of these and a
-#: recorded end (0083). Identical words to the job's, for the same terminal fact.
-_TERMINAL_ATTEMPT_STATES: Final = _TERMINAL_JOB_STATES
+#: recorded end (0083). The job's words for the same terminal fact, plus 0084's `continued`:
+#: an attempt that ended at a boundary its successor carries on from.
+_TERMINAL_ATTEMPT_STATES: Final = _TERMINAL_JOB_STATES | {"continued"}
 
 #: The durable job state each terminal durable event moves the job to.
 _TERMINAL_JOB_STATE_OF: Final = {

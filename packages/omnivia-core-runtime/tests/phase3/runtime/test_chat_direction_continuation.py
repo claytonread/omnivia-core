@@ -941,6 +941,46 @@ def test_a_second_direction_at_the_successors_boundary_makes_a_third_attempt(
     settled_ok(seeded)
 
 
+def test_replaying_a_boundary_whose_successor_was_itself_continued_is_a_replay(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D5: a successor that ended `continued` is still the successor its boundary staged.
+
+    `continued` (0084) is a terminal attempt state like the other three, and the staged-row
+    comparison accepted only those three -- so once the successor reached a boundary of its
+    own, replaying the FIRST boundary read it as a different attempt and conflicted.
+    """
+    real_stage = executor_module.stage_direction_continuation
+    calls: list[dict[str, Any]] = []
+
+    def recording(connection: Any, identity: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return real_stage(connection, identity, **kwargs)
+
+    monkeypatch.setattr(executor_module, "stage_direction_continuation", recording)
+    run(
+        seeded,
+        Scripted(
+            play(FIRST, before_finish=steer(seeded)),
+            play(SECOND, before_finish=steer(seeded, sequence=2, text=STEER_AGAIN)),
+            play(THIRD),
+        ),
+    )
+    first_attempt, second_attempt, _ = attempts(seeded)
+    assert second_attempt.state == "continued" and second_attempt.ended_at_us is not None
+    before = dump(seeded)
+
+    replay = real_stage(
+        seeded.connection,
+        seeded.identity,
+        **{**calls[0], "workspace_id": WORKSPACE_ID, "fencing_generation": seeded.generation},
+    )
+
+    assert replay.replayed is True
+    assert replay.attempt.generation_attempt_id == second_attempt.generation_attempt_id
+    assert dump(seeded) == before
+
+
 # --- 3: the two commits ------------------------------------------------------------
 
 
