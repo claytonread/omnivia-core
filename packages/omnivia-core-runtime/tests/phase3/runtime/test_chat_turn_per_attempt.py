@@ -122,12 +122,10 @@ def test_a_continuation_opens_a_turn_per_attempt_and_both_belong_to_the_job(
         attempt.generation_attempt_id for attempt in staged_attempts
     }
     assert {turn.generation_job_id for turn in opened} == {base.JOB_ID}
-    # The successor settles; the prior attempt does not, because a continuation records
-    # `iteration_completed` for it and never a terminal generation fact. Neither the attempt
-    # nor the turn vocabulary has a word for "completed, and the generation went on as a
-    # successor", so both rows keep saying `running`. This asserts the KNOWN GAP, not the
-    # intended end state: it is reported for a decision (settle as succeeded at the
-    # continuation boundary, or add a member through a schema rebuild).
+    # The predecessor ENDED at the boundary that continued its work, and the successor
+    # settled at its own end. Before migration 0084 the predecessor stayed `running` for
+    # ever: a vocabulary that could not say "this attempt finished and the generation went
+    # on". `continued` is that word, and it is not `succeeded` -- the Run is still going.
     prior = next(
         turn
         for turn in opened
@@ -142,7 +140,18 @@ def test_a_continuation_opens_a_turn_per_attempt_and_both_belong_to_the_job(
         "succeeded",
         True,
     )
-    assert (prior.state, prior.finished_at_us) == ("running", None)
+    assert (prior.state, prior.finished_at_us is not None) == ("continued", True)
+    prior_attempt = next(
+        attempt
+        for attempt in staged_attempts
+        if attempt.generation_attempt_id == prior.generation_attempt_id
+    )
+    assert (prior_attempt.state, prior_attempt.ended_at_us is not None) == (
+        "continued",
+        True,
+    )
+    # The successor's turn was NOT opened early: each opens at its own attempt's start.
+    assert successor.created_at_us >= prior_attempt.ended_at_us
 
 
 def test_an_attempt_that_never_reached_a_provider_opens_no_turn(

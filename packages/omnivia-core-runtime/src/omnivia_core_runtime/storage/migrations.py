@@ -14,6 +14,24 @@ storage lock and the sole exclusive SQLite connection, only against a database
 whose schema fingerprint exactly matches the frozen Phase 0 artifact, and only
 inside one atomic transaction. Every later migration runs under the tuple this
 establishes.
+
+Foreign-key enforcement and table rebuilds
+------------------------------------------
+
+SQLite cannot alter a CHECK constraint in place; the only route is a table rebuild, and
+this schema has migrations that need one (0072 rebuilt a table nothing references; 0084
+rebuilds two that other tables do). A rebuild of a *referenced* parent cannot run with
+enforcement on: `DROP TABLE` on a parent with children is a violation, and
+`defer_foreign_keys` cannot carry it across the rebuild because the drop's implicit delete
+queues violations that the re-insert does not cancel. `PRAGMA foreign_keys` is also a
+no-op inside a transaction, so the migration script cannot switch it off itself.
+
+So `apply_pending_migrations` opens the window: enforcement off for the migration batch
+only, and every migration's own transaction ends with an explicit `foreign_key_check`
+before its ledger row is written, so a migration that would orphan a reference rolls back
+whole and is recorded as failed. Enforcement is restored whatever happens, and the whole
+window is refused if it cannot be opened -- a migration that ran with enforcement on
+when it meant to be off would fail at the rebuild, not silently succeed.
 """
 
 from __future__ import annotations
@@ -36,6 +54,7 @@ from omnivia_core_runtime.storage.connection import (
     execute_script,
     fingerprint_schema,
     fingerprint_sql_script,
+    foreign_key_check,
     immediate_transaction,
 )
 
@@ -374,6 +393,35 @@ def apply_pending_migrations(
     recorded = applied_migrations(connection)
     applied: list[Migration] = []
 
+    # The window a referenced-table rebuild needs. See the module docstring: enforcement
+    # is off for the batch, each migration proves its own references before it commits,
+    # and enforcement is restored even when a migration raises.
+    enforcement = _foreign_keys_enabled(connection)
+    _set_foreign_keys(connection, False)
+    try:
+        _apply_unapplied(
+            connection,
+            recorded=recorded,
+            applied=applied,
+            workspace_id=workspace_id,
+            fencing_generation=fencing_generation,
+            service_instance_id=service_instance_id,
+        )
+    finally:
+        _set_foreign_keys(connection, enforcement)
+    return applied
+
+
+def _apply_unapplied(
+    connection: sqlite3.Connection,
+    *,
+    recorded: dict[int, str],
+    applied: list[Migration],
+    workspace_id: str,
+    fencing_generation: int,
+    service_instance_id: str,
+) -> None:
+    """Every migration this database has not applied, in order."""
     for migration in load_migrations():
         known = recorded.get(migration.version)
         if known is not None:
@@ -400,6 +448,16 @@ def apply_pending_migrations(
             ):
                 _assert_authority(connection, workspace_id, fencing_generation)
                 execute_script(connection, migration.sql)
+                # A rebuild cannot be allowed to orphan a reference silently. Enforcement
+                # is off for the window above, so this is the check that replaces it --
+                # and it runs before the ledger row, so a violation leaves no record of a
+                # migration that did not really take.
+                violations = foreign_key_check(connection)
+                if violations:
+                    raise StorageError(
+                        f"migration {migration.version} ({migration.name}) would leave "
+                        f"{len(violations)} reference violation(s): {violations[0]}"
+                    )
                 connection.execute(
                     "INSERT INTO omnivia_schema_migrations "
                     "(version, name, checksum, applied_at, "
@@ -436,7 +494,30 @@ def apply_pending_migrations(
             )
         applied.append(migration)
 
-    return applied
+
+def _foreign_keys_enabled(connection: sqlite3.Connection) -> bool:
+    row = connection.execute("PRAGMA foreign_keys").fetchone()
+    return row is not None and int(row[0]) == 1
+
+
+def _set_foreign_keys(connection: sqlite3.Connection, enabled: bool) -> None:
+    """Turn enforcement on or off, refusing the case SQLite would silently ignore.
+
+    `PRAGMA foreign_keys` is a no-op inside a transaction, so a caller holding one would
+    believe the window opened when it had not, and the rebuild would fail at `DROP TABLE`
+    instead. That is why this refuses rather than proceeds.
+    """
+    if connection.in_transaction:
+        raise StorageError(
+            "foreign-key enforcement cannot be changed inside a transaction, and a "
+            "migration window that only looks open is worse than none"
+        )
+    connection.execute(f"PRAGMA foreign_keys = {'ON' if enabled else 'OFF'}")
+    if _foreign_keys_enabled(connection) is not enabled:
+        raise StorageError(
+            "foreign-key enforcement could not be "
+            f"{'enabled' if enabled else 'disabled'} for the migration window"
+        )
 
 
 def _assert_authority(

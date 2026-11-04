@@ -2998,6 +2998,20 @@ def _apply(
         schema_version=1,
         created_at_us=at_us,
     )
+    # D5: the predecessor attempt ENDED here, at this boundary, and the same logical work
+    # continues in the successor this transaction just linked. Leaving it `running` would
+    # say an attempt that reached its boundary and was continued is still going -- the
+    # defect migration 0084 removes. The turn 7805cbdb opened for it ends with it. Both are
+    # written in this transaction, so a replay finds them already settled and changes
+    # nothing (`settle_terminal_attempt` is idempotent in both rows).
+    settle_terminal_attempt(
+        connection,
+        writer,
+        generation_job_id=generation_job_id,
+        generation_attempt_id=prior_attempt_id,
+        terminal_state="continued",
+        now_us=at_us,
+    )
     writer.append_generation_event(
         event_id=_event_id(generation_job_id, sequence),
         conversation_id=job.conversation_id,

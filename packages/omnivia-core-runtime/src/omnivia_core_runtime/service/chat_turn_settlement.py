@@ -41,9 +41,13 @@ from omnivia_core_runtime.storage import chat
 
 __all__ = ["settle_terminal_attempt"]
 
-#: The states a terminal generation can leave its rows in. Shared by the attempt row and
-#: the turn row because 0032's turn CHECK uses the same three words for the same fact.
-_TERMINAL_STATES: Final = frozenset({"succeeded", "failed", "cancelled"})
+#: The states that END an attempt and its turn. Shared, because 0032's turn CHECK and 0084's
+#: attempt CHECK use the same words for the same fact. `continued` (0084) is one of them: a
+#: predecessor attempt ends at the boundary that continues the same work in a successor, and
+#: reporting it `running` for ever is the defect that state exists to remove. It is not
+#: `succeeded` -- the Run is still going.
+_TERMINAL_STATES: Final = frozenset({"succeeded", "failed", "cancelled", "continued"})
+
 
 
 def settle_terminal_attempt(
@@ -66,7 +70,7 @@ def settle_terminal_attempt(
     version and recorded end untouched).
     """
     if terminal_state not in _TERMINAL_STATES:
-        raise ValueError(f"{terminal_state!r} is not a terminal generation state")
+        raise ValueError(f"{terminal_state!r} is not a terminal attempt state")
 
     writer.settle_generation_attempt(
         generation_attempt_id=generation_attempt_id,

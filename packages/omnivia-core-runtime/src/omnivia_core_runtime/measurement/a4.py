@@ -162,6 +162,11 @@ PERCENTILE_METHOD: Final = "nearest-rank on the sorted observations, no interpol
 
 #: The closed terminal states of a generation job / attempt.
 TERMINAL_STATES: Final = frozenset({"succeeded", "failed", "cancelled"})
+#: Terminal for a TURN or ATTEMPT row. 0084 adds `continued`: the attempt ended at a
+#: boundary that continued the same work in an identified successor. It is an end, not an
+#: outcome -- a continued attempt neither succeeded nor failed, and counting it as either
+#: would misreport the work.
+TERMINAL_RECORD_STATES: Final = TERMINAL_STATES | {"continued"}
 
 #: Ledger states after which no further tool-call event can be appended.
 LEDGER_TERMINAL_STATES: Final = frozenset(
@@ -209,6 +214,7 @@ TURN_STRATA: Final = (
     "outcome.succeeded",
     "outcome.failed",
     "outcome.cancelled",
+    "outcome.continued",
     "outcome.unsettled",
     "attempt.first",
     "attempt.retry",
@@ -225,6 +231,7 @@ ATTEMPT_STRATA: Final = (
     "outcome.succeeded",
     "outcome.failed",
     "outcome.cancelled",
+    "outcome.continued",
     "outcome.unsettled",
     "attempt.first",
     "attempt.retry",
@@ -1110,7 +1117,7 @@ def _turn_strata(
     for turn in model.snapshot.turns:
         subject = turn.turn_id
         outcome = _turn_outcome_state(model, turn)
-        if outcome in TERMINAL_STATES:
+        if outcome in TERMINAL_RECORD_STATES:
             strata[f"outcome.{outcome}"].add(subject)
         else:
             strata["outcome.unsettled"].add(subject)
@@ -1135,7 +1142,7 @@ def _attempt_strata(
     for attempt in model.snapshot.attempts:
         subject = attempt.generation_attempt_id
         outcome = _attempt_outcome_state(model, attempt)
-        if outcome in TERMINAL_STATES:
+        if outcome in TERMINAL_RECORD_STATES:
             strata[f"outcome.{outcome}"].add(subject)
         else:
             strata["outcome.unsettled"].add(subject)
