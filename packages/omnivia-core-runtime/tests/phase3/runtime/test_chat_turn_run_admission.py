@@ -121,7 +121,19 @@ def test_a_retry_shares_the_runs_identity_with_the_attempt_it_retried(sealed) ->
             started_at_us=manifest.BASE_US + 50,
             retry_of_attempt_id=manifest.ATTEMPT_ID,
         )
-    for attempt_id in (manifest.ATTEMPT_ID, "attempt-retry-1"):
+        # A successor of the successor: the same shape a continuation stages, which is
+        # why one Run must cover the whole chain and not merely one retry.
+        writer.append_generation_attempt(
+            generation_attempt_id="attempt-continue-1",
+            conversation_id=manifest.CONVERSATION_ID,
+            generation_job_id=manifest.JOB_ID,
+            attempt_number=3,
+            state="running",
+            schema_version=1,
+            started_at_us=manifest.BASE_US + 90,
+            retry_of_attempt_id="attempt-retry-1",
+        )
+    for attempt_id in (manifest.ATTEMPT_ID, "attempt-retry-1", "attempt-continue-1"):
         with fenced_transaction(
             sealed.connection, sealed.identity, workspace_id=WS,
             fencing_generation=sealed.generation,
@@ -133,7 +145,7 @@ def test_a_retry_shares_the_runs_identity_with_the_attempt_it_retried(sealed) ->
             )
     assert sealed.connection.execute(
         "SELECT COUNT(DISTINCT run_id), COUNT(*) FROM omnivia_chat_turn_run_links"
-    ).fetchone() == (1, 2)
+    ).fetchone() == (1, 3)
 
 
 def test_an_attempt_links_to_its_run_once_and_cannot_be_relinked(sealed) -> None:
