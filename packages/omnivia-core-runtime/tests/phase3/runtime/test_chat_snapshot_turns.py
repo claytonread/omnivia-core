@@ -63,3 +63,21 @@ def test_the_attempt_is_the_turns_own_and_never_claimed_for_the_message() -> Non
     [entry] = _turns([_turn("turn-a", "job-1")], path)
     assert entry["generationAttemptId"] == "job-1.attempt-1"
     assert entry["generationJobId"] == "job-1"
+
+
+def test_the_bound_keeps_the_newest_turns_on_the_path() -> None:
+    """A long conversation keeps its newest visible turns, not its oldest turns anywhere.
+
+    The bound used to be taken over every turn of the conversation BEFORE the path filter,
+    so once 256 older turns existed -- on other branches, or superseded -- the turns the
+    reader can actually see were cut.
+    """
+    path = [_message("msg-old", "job-old"), _message("msg-new", "job-new")]
+    turns = [_turn(f"turn-off-path-{index}", "job-elsewhere") for index in range(TOOL_TURN_LINK_MAX)]
+    turns += [_turn(f"turn-old-{index}", "job-old") for index in range(TOOL_TURN_LINK_MAX)]
+    turns.append(_turn("turn-newest", "job-new"))
+    linked = _turns(turns, path)
+    assert len(linked) == TOOL_TURN_LINK_MAX
+    assert linked[-1]["turnId"] == "turn-newest"
+    assert linked[0]["turnId"] == "turn-old-1"  # the oldest one on the path is the one cut
+    assert all(entry["generationJobId"] != "job-elsewhere" for entry in linked)

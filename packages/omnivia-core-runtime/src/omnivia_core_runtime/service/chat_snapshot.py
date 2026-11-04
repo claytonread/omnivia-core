@@ -805,17 +805,20 @@ def _turns(
     from storage rather than invented. A retry re-runs work under the SAME job, so two
     turns can name the same message: the attribution is job-level, and this states it
     that way instead of guessing which attempt survived.
+
+    `turns` is the whole conversation, oldest first, so the path filter runs BEFORE the
+    bound and the bound keeps the NEWEST: bounding first dropped exactly the visible turns
+    of a long conversation, behind old ones on other branches.
     """
     messages_by_job = {
         message.generation_job_id: message.message_id
         for message in path
         if message.generation_job_id is not None
     }
+    on_path = [turn for turn in turns if turn.generation_job_id in messages_by_job]
     out: list[dict[str, Any]] = []
-    for turn in turns[:TOOL_TURN_LINK_MAX]:
-        message_id = messages_by_job.get(turn.generation_job_id)
-        if message_id is None:
-            continue
+    for turn in on_path[-TOOL_TURN_LINK_MAX:]:
+        message_id = messages_by_job[turn.generation_job_id]
         out.append({
             "turnId": turn.turn_id,
             "messageId": message_id,
