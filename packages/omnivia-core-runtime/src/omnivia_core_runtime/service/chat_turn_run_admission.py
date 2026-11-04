@@ -51,13 +51,13 @@ def _timestamp(microseconds: int) -> str:
 
 
 class ChatTurnUnadmitted(Exception):
-    """A chat Generation Job reached execution with no admitted submission behind it.
+    """A chat Generation Job cannot be admitted as the execution it claims to be.
 
-    Raised at the claim boundary, inside the claim's own transaction, so the refusal writes
-    nothing: the submission stays claimable and no attempt, turn or provider call exists.
-    The cause is always one of two things, and both are refusals rather than bugs to route
-    around -- no recorded `chat.command` claim names this job's idempotency key, or that key
-    names more than one, which is a submission identity this workspace cannot resolve.
+    Raised by admission, before it writes: the job already carries another Run (one job
+    admits one execution), or the admitting claim does not exist. Execution never raises
+    it -- a job that reaches dispatch with no Run is settled there as a refusal (see
+    `ChatGenerationExecutor._execute_attempt`), because a refusal that writes nothing
+    leaves the job claimable for ever.
     """
 
 

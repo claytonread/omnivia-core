@@ -14,7 +14,7 @@ import test_application_audit_idempotency_migration as m1
 import test_v06_5_s0_mutation_foundation as s0
 from jsonschema import Draft202012Validator
 from omnivia_core_runtime.ownership.identity import FakeClock, SystemClock
-from omnivia_core_runtime.service import chat_provider_route
+from omnivia_core_runtime.service import chat_provider_route, chat_submit
 from omnivia_core_runtime.service.application import (
     CHAT_FAMILY_PURPOSES,
     build_chat_application_dispatcher,
@@ -1468,6 +1468,166 @@ def test_retry_generation_refuses_before_writing_when_executor_is_absent(
     assert isinstance(response, ErrorResponseEnvelope), response
     assert response.error.code == "dependency_unavailable"
     assert _counts(seeded) == before
+
+
+def _pre_admission_send(
+    seeded: m1.Owned,
+    monkeypatch: pytest.MonkeyPatch,
+    command_id: str,
+    *,
+    execute_generation: Any = _UNSET,
+) -> str:
+    """A `SubmitMessage` committed by a build from before B2 admission (a0fb439f).
+
+    The same command with the one write that build did not have -- the Run -- so what it
+    leaves is what an upgraded workspace holds: claim, audit, queue row, job, and no Run.
+    The patch ends with the send: everything after it is the upgraded build.
+    """
+    with monkeypatch.context() as old_build:
+        old_build.setattr(chat_submit, "admit_chat_generation", lambda *_a, **_k: None)
+        response = _dispatcher(seeded, execute_generation=execute_generation).dispatch(
+            _request(
+                _submit_command(command_id=command_id),
+                idempotency_key=f"idem-{command_id}",
+                request_id=f"req-{command_id}",
+            )
+        )
+    assert isinstance(response, SuccessResponseEnvelope), response
+    job_id = f"{command_id}.gen"
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_runtime_runs WHERE job_id = ?", (job_id,)
+    ).fetchone() == (0,)
+    return job_id
+
+
+def _never_invoked(request: Any) -> Iterator[Any]:
+    raise AssertionError("a generation nothing admitted must never reach the provider")
+
+
+def test_a_job_queued_before_admission_is_refused_durably_and_its_queue_moves_on(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2 D2 upgrade path: the refusal settles the job instead of stalling the queue.
+
+    It used to raise before the claim and write nothing, so the drain met the same row on
+    every wake, the worker swallowed the error, and the conversation's queue never moved.
+    """
+    job_id = _pre_admission_send(seeded, monkeypatch, "cmd-pre-admission-queued")
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=_never_invoked,
+        config=_executor_config(),
+    )
+
+    assert executor.execute_next() == job_id
+    # Settled, not stalled: the next drain finds nothing left to run.
+    assert executor.execute_next() is None
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.sanitized_error_code) == ("failed", "invalid-request")
+    assert status.finished_at_us is not None
+    assert [
+        (attempt.state, attempt.ended_at_us is not None)
+        for attempt in chat.read_generation_attempts(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    ] == [("failed", True)]
+    assert [
+        (outcome.terminal_state, outcome.retryable)
+        for outcome in chat.read_generation_attempt_outcomes(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    ] == [("failed", False)]
+    assert seeded.connection.execute(
+        "SELECT state FROM omnivia_chat_queued_submissions WHERE idempotency_key = ?",
+        ("cmd-pre-admission-queued",),
+    ).fetchone() == ("submitted",)
+    # No Run was invented for it, and no request or invocation exists.
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_runtime_runs"
+    ).fetchone() == (0,)
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_provider_invocations"
+    ).fetchone() == (0,)
+
+
+def test_a_retry_of_a_failure_from_before_admission_ends_failed_not_running(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2 D2 upgrade path: RetryGeneration on a pre-admission failure ends in a real state.
+
+    The retry opened an attempt and the status went `running`; the executor then refused
+    without settling it, and StopGeneration refuses a job whose own row reads `failed` --
+    so the generation read `running` for ever with nothing that could end it.
+    """
+    unreachable = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=_never_invoked,
+        config=_executor_config(connection_id=""),
+    )
+    with monkeypatch.context() as old_build:
+        # The old build ran it, too: no admission check, an unreachable route, retryable.
+        old_build.setattr(
+            ChatGenerationExecutor, "_execute_attempt",
+            lambda self, **fields: self._run_attempt(**fields),
+        )
+        job_id = _pre_admission_send(
+            seeded, monkeypatch, "cmd-pre-admission-retry",
+            execute_generation=unreachable.execute,
+        )
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None and status.state == "retryable"
+
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=_never_invoked,
+        config=_executor_config(),
+    )
+    retry_command_id = "cmd-pre-admission-retry-after-upgrade"
+    response = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(command_id=retry_command_id, job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key="idem-pre-admission-retry-after-upgrade",
+            request_id="req-pre-admission-retry-after-upgrade",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(response, SuccessResponseEnvelope), response
+    retry_attempt_id = retry_generation_attempt_id(retry_command_id, job_id)
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id, status.sanitized_error_code) == (
+        "failed", retry_attempt_id, "invalid-request",
+    )
+    assert status.finished_at_us is not None
+    retried = chat.read_generation_attempt(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_attempt_id=retry_attempt_id
+    )
+    assert retried is not None
+    assert (retried.state, retried.ended_at_us is not None) == ("failed", True)
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_runtime_runs"
+    ).fetchone() == (0,)
 
 
 def test_gb01_submit_replay_returns_stored_result_without_duplicate_rows(

@@ -8,8 +8,8 @@ valid admission must refuse" actually constrains:
   and audit event -- so the Run exists before anything can dispatch the job;
 * two submissions in one workspace are two Runs, and two distinct bindings (a plan-derived
   binding id collided on the second one, which this pins);
-* an execution whose job nothing admitted refuses before the claim, before any attempt, and
-  before any provider call.
+* an execution whose job nothing admitted refuses before any provider call, and the refusal
+  is durable: its one attempt ends as a non-retryable failure, so its queue moves on.
 
 What is deliberately not here: the worker's own claim path, which the offline-queue and
 worker suites exercise end to end, and the fork commands, which create their jobs and their
@@ -194,10 +194,14 @@ def test_one_job_cannot_be_admitted_under_a_second_identity(seeded: Any) -> None
 # --- dispatch refuses ----------------------------------------------------------------
 
 
-def test_a_generation_nothing_admitted_refuses_before_it_claims(
+def test_a_generation_nothing_admitted_is_refused_durably_before_any_provider_call(
     tmp_path: Path,
 ) -> None:
-    """No admission, no execution -- and the refusal writes nothing at all."""
+    """No admission, no provider call -- and the refusal ends the job instead of stalling it.
+
+    It used to raise before the claim and write nothing, which left the queue row
+    claimable for ever: every drain met it again and the queue behind it never moved.
+    """
     path = tmp_path / "unadmitted.sqlite"
     materialise_phase0_baseline(path)
     manifest.m1.bootstrap_and_migrate(path, workspace_id=WS)
@@ -252,27 +256,32 @@ def test_a_generation_nothing_admitted_refuses_before_it_claims(
                 service_actor_id="actor-core-chat",
             ),
         )
-        with pytest.raises(ChatTurnUnadmitted, match="no admitted Run"):
-            executor.execute_submission(
-                queued_submission_id=manifest.QUEUE_ID,
-                generation_job_id=manifest.JOB_ID,
-                trigger_message_id=manifest.TRIGGER_MESSAGE_ID,
-            )
-        # Refused BEFORE the claim: no attempt, no lifecycle event, no provider call.
+        executor.execute_submission(
+            queued_submission_id=manifest.QUEUE_ID,
+            generation_job_id=manifest.JOB_ID,
+            trigger_message_id=manifest.TRIGGER_MESSAGE_ID,
+        )
+        # Refused before any request existed: no provider call, no invocation, no Run.
         assert invoked == []
         assert holder.connection.execute(
-            "SELECT COUNT(*) FROM omnivia_chat_generation_attempts"
+            "SELECT COUNT(*) FROM omnivia_provider_invocations"
         ).fetchone() == (0,)
+        assert _runs(holder) == []
+        # ...and settled: one attempt, ended failed and not retryable, so nothing waits on it.
         assert holder.connection.execute(
-            "SELECT COUNT(*) FROM omnivia_chat_generation_events"
-        ).fetchone() == (0,)
+            "SELECT state, ended_at_us IS NOT NULL FROM omnivia_chat_generation_attempts"
+        ).fetchall() == [("failed", 1)]
+        assert holder.connection.execute(
+            "SELECT terminal_state, retryable, sanitized_error_code "
+            "FROM omnivia_chat_generation_attempt_outcomes"
+        ).fetchall() == [("failed", 0, "invalid-request")]
         assert holder.connection.execute(
             "SELECT state FROM omnivia_chat_generation_jobs WHERE generation_job_id = ?",
             (manifest.JOB_ID,),
-        ).fetchone() == ("queued",)
+        ).fetchone() == ("failed",)
         assert holder.connection.execute(
             "SELECT state FROM omnivia_chat_queued_submissions WHERE queued_submission_id = ?",
             (manifest.QUEUE_ID,),
-        ).fetchone() == ("queued",)
+        ).fetchone() == ("submitted",)
     finally:
         holder.connection.close()
