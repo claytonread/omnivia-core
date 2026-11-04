@@ -40,15 +40,14 @@ from omnivia_core_runtime.service.chat_tool_lifecycle import (
 )
 from omnivia_core_runtime.service.chat_tool_review import (
     allow_tool_call,
-    decide_tool_review,
     begin_policy_check,
+    decide_tool_review,
     recover_tool_calls,
     replay_tool_call,
     request_tool_review,
     settle_running_tool_call,
     start_tool_run,
 )
-from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.chat import read_conversation_snapshot_inputs
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from referencing import Registry, Resource
@@ -187,6 +186,7 @@ def _call_awaiting_review(holder: Any) -> None:
         tool=REVIEW_TOOL,
         wait_id=WAIT_ID,
         requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         authorised_responder_policy={"actorId": REVIEWER},
         resume_token=f"resume-{WAIT_ID}",
         target_resource_ref=RESOURCE,

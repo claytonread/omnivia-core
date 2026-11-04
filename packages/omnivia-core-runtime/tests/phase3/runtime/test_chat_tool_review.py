@@ -153,6 +153,7 @@ def _review(
         tool=_registered_tool(lambda _arguments: {}),
         wait_id=wait_id,
         requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         authorised_responder_policy={"actorId": REVIEWER},
         resume_token=f"resume-{wait_id}",
         expires_at_us=expires,
@@ -472,6 +473,7 @@ def test_the_two_commands_do_not_answer_each_others_waits(owned: manifest.m1.Own
     human = open_human_input_request(
         owned.connection, owned.identity, conversation_id=manifest.CONVERSATION_ID,
         wait_id="wait-human-1", requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         authorised_responder_policy={"actorId": REVIEWER},
         prompt={
             "promptId": "choose-file",
@@ -769,6 +771,7 @@ def _human(holder: manifest.m1.Owned, **prompt: Any) -> Any:
     return open_human_input_request(
         holder.connection, holder.identity, conversation_id=manifest.CONVERSATION_ID,
         wait_id="wait-human-1", requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         authorised_responder_policy={"actorIds": [REVIEWER, "actor-second"]},
         prompt={
             "promptId": "choose-file",
@@ -822,6 +825,7 @@ def test_tool_human_input_is_projectable_and_settles_the_linked_wait(
         tool_call_id=CALL_ID,
         wait_id="wait-tool-human-1",
         requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         authorised_responder_policy={"actorId": REVIEWER},
         prompt={
             "promptId": "tool-details",
@@ -898,6 +902,7 @@ def test_human_input_bounds_are_validated_when_it_is_requested(owned: manifest.m
         open_human_input_request(
             owned.connection, owned.identity, conversation_id=manifest.CONVERSATION_ID,
             wait_id="wait-human-2", requester_actor_id="actor-core-chat",
+            requester_kind="agent",
             authorised_responder_policy={"actorId": REVIEWER}, prompt={
                 "promptId": "p",
                 "title": "t",
@@ -912,6 +917,7 @@ def test_open_chat_wait_target_pair_is_validated(owned: manifest.m1.Owned) -> No
         open_chat_wait(
             owned.connection, owned.identity, conversation_id=manifest.CONVERSATION_ID,
             wait_id="wait-x", kind="approval", requester_actor_id="a",
+            requester_kind="agent",
             authorised_responder_policy={"actorId": "b"}, prompt={"t": 1}, resume_token="r",
             now_us=T + 1, target_resource_ref="only-a-ref", **_kw(owned),
         )

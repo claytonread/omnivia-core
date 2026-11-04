@@ -7,7 +7,7 @@ import json
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError, to_canonical_json
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
@@ -26,6 +26,13 @@ __all__ = [
 ]
 
 
+#: D6: the parties a wait may name as its requester. The resolution's own distinction --
+#: the human or automation that initiated the Run, the Agent/component that requested the
+#: tool operation, and the service acting on its own behalf. A row written before this
+#: vocabulary existed carries NULL, which is `unrecorded`, not a fourth kind.
+_REQUESTER_KINDS: Final = frozenset({"human", "agent", "automation", "system"})
+
+
 class ChatWaitConflict(Exception):
     """A wait transition or replay disagrees with durable state."""
 
@@ -42,6 +49,10 @@ class ChatWaitInteraction:
     kind: str
     state: str
     requester_actor_id: str
+    #: D6: WHICH party requested this wait. `None` is a row written before provenance was
+    #: recorded, and it stays unknown -- the projection says `unrecorded` rather than
+    #: guessing, and never substitutes the current viewer for the requester.
+    requester_kind: str | None
     authorised_responder_policy: Mapping[str, Any]
     prompt: Mapping[str, Any]
     resume_token_digest: str
@@ -98,6 +109,9 @@ def _row_to_wait(workspace_id: str, row: sqlite3.Row) -> ChatWaitInteraction:
         kind=str(row["kind"]),
         state=str(row["state"]),
         requester_actor_id=str(row["requester_actor_id"]),
+        requester_kind=(
+            None if row["requester_kind"] is None else str(row["requester_kind"])
+        ),
         authorised_responder_policy=json.loads(str(row["authorised_responder_policy_json"])),
         prompt=json.loads(str(row["prompt_json"])),
         resume_token_digest=str(row["resume_token_digest"]),
@@ -156,6 +170,7 @@ def _same_open_wait(
     conversation_id: str,
     kind: str,
     requester_actor_id: str,
+    requester_kind: str | None,
     policy: Mapping[str, Any],
     prompt: Mapping[str, Any],
     resume_token_digest: str,
@@ -172,6 +187,7 @@ def _same_open_wait(
         existing.conversation_id == conversation_id
         and existing.kind == kind
         and existing.requester_actor_id == requester_actor_id
+        and existing.requester_kind == requester_kind
         and dict(existing.authorised_responder_policy) == dict(policy)
         and dict(existing.prompt) == dict(prompt)
         and existing.resume_token_digest == resume_token_digest
@@ -196,6 +212,7 @@ def open_chat_wait(
     wait_id: str,
     kind: str,
     requester_actor_id: str,
+    requester_kind: str,
     authorised_responder_policy: Mapping[str, Any],
     prompt: Mapping[str, Any],
     resume_token: str,
@@ -217,6 +234,8 @@ def open_chat_wait(
     """
     if kind not in {"approval", "human_input", "policy_pause"}:
         raise ChatWaitConflict("unsupported chat wait kind")
+    if requester_kind not in _REQUESTER_KINDS:
+        raise ChatWaitConflict("a wait states which party requested it")
     if not wait_id or not requester_actor_id or not resume_token:
         raise ChatWaitConflict("chat wait identity fields are required")
     conversation = chat.read_conversation(
@@ -236,6 +255,7 @@ def open_chat_wait(
             conversation_id=conversation_id,
             kind=kind,
             requester_actor_id=requester_actor_id,
+            requester_kind=requester_kind,
             policy=policy,
             prompt=safe_prompt,
             resume_token_digest=resume_digest,
@@ -257,17 +277,18 @@ def open_chat_wait(
         writer.connection.execute(
             "INSERT INTO omnivia_chat_wait_interactions "
             "(workspace_id, conversation_id, wait_id, kind, state, requester_actor_id, "
-            "authorised_responder_policy_json, prompt_json, resume_token_digest, "
-            "generation_job_id, turn_id, tool_call_id, agent_run_id, version, schema_version, "
-            "created_at_us, updated_at_us, expires_at_us, target_action_digest, "
-            "target_resource_ref, target_resource_revision) "
-            "VALUES (?, ?, ?, ?, 'asked', ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?)",
+            "requester_kind, authorised_responder_policy_json, prompt_json, "
+            "resume_token_digest, generation_job_id, turn_id, tool_call_id, agent_run_id, "
+            "version, schema_version, created_at_us, updated_at_us, expires_at_us, "
+            "target_action_digest, target_resource_ref, target_resource_revision) "
+            "VALUES (?, ?, ?, ?, 'asked', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?)",
             (
                 workspace_id,
                 conversation_id,
                 wait_id,
                 kind,
                 requester_actor_id,
+                requester_kind,
                 _canonical_json(policy),
                 _canonical_json(safe_prompt),
                 resume_digest,

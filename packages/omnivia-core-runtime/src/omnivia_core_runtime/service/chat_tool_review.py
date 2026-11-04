@@ -37,6 +37,7 @@ and a `policy_checking` call, and repeating `request_tool_review` converges.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -52,6 +53,9 @@ from omnivia_core_runtime.service.chat_interactions import (
     _digest,
     open_chat_wait,
     read_chat_wait,
+)
+from omnivia_core_runtime.service.chat_tool_ledger import (
+    append_tool_lifecycle_state as _append,
 )
 from omnivia_core_runtime.service.chat_tool_lifecycle import (
     ChatToolLifecycleConflict,
@@ -70,10 +74,12 @@ from omnivia_core_runtime.storage.connection import StorageError
 __all__ = [
     "MAX_ANSWER_BYTES",
     "MAX_PROMPT_FIELDS",
+    "ChatToolReviewRevoked",
     "ChatToolReviewStale",
     "ChatWaitExpired",
     "ToolCallReplay",
     "ToolNotExecuted",
+    "ToolReviewRevocation",
     "allow_tool_call",
     "authorised_responder_basis",
     "begin_policy_check",
@@ -81,11 +87,14 @@ __all__ = [
     "decide_tool_review",
     "deny_prepared_tool_call",
     "open_human_input_request",
+    "read_tool_review_revocation",
+    "read_tool_review_revocation_by_command",
     "recover_tool_calls",
     "replay_tool_call",
     "replay_turn_tool_calls",
     "request_tool_human_input",
     "request_tool_review",
+    "revoke_tool_review",
     "run_governed_tool",
     "settle_running_tool_call",
     "start_tool_run",
@@ -124,6 +133,35 @@ class ChatWaitExpired(ChatWaitConflict):
 
 class ChatToolReviewStale(ChatWaitConflict):
     """The request version, action or resource revision moved since the actor looked."""
+
+
+class ChatToolReviewRevoked(ChatWaitConflict):
+    """The authorisation was withdrawn before it could be consumed.
+
+    A DENIAL refuses a pending request; a revocation withdraws an authorisation that was
+    already given. They are different facts about different moments, and this exception is
+    what keeps the dispatch boundary from treating the second as the first: the call is
+    cancelled with `authorisation_revoked`, never with a denial reason.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class ToolReviewRevocation:
+    """One recorded withdrawal of one Review authorisation (D6)."""
+
+    workspace_id: str
+    revocation_id: str
+    wait_id: str
+    command_id: str
+    revocation_scope: str
+    revoked_by_actor_id: str
+    authorised_actor_id: str
+    authorised_version: int
+    reason_code: str | None
+    revocation_digest: str
+    audit_ref: str | None
+    revoked_at_us: int
+    schema_version: int
 
 
 class ToolNotExecuted(Exception):
@@ -209,14 +247,6 @@ def _events(
 def _state(events: Sequence[chat.ChatToolLifecycleEvent]) -> str | None:
     return events[-1].state if events else None
 
-
-#: The generation event types that CLOSE a job's stream. Appending after one of
-#: these would contradict the invariant the steering path checks, so a tool call
-#: whose state changes after its generation ended publishes no transport event.
-from omnivia_core_runtime.service.chat_tool_ledger import (
-    TOOL_CALL_STATE_CHANGED as _TOOL_CALL_STATE_CHANGED,
-    append_tool_lifecycle_state as _append,
-)
 
 
 def _refs(value: Any, label: str) -> tuple[str, ...]:
@@ -358,6 +388,172 @@ def _close_wait(
         raise ChatWaitConflict("chat wait is no longer open")
 
 
+_REVOCATION_SCOPE: Final = "call"
+#: Reason codes a revocation may carry. A CODE, not a sentence: prose written by a caller
+#: would reach a reviewer as though an authority had said it, and 0087 refuses anything
+#: outside this shape at the table as well.
+_REASON_CODE: Final = re.compile(r"[a-z0-9_.-]{1,64}")
+
+
+def _revocation_from_row(workspace_id: str, row: sqlite3.Row) -> ToolReviewRevocation:
+    return ToolReviewRevocation(
+        workspace_id=workspace_id,
+        revocation_id=str(row["revocation_id"]),
+        wait_id=str(row["wait_id"]),
+        command_id=str(row["command_id"]),
+        revocation_scope=str(row["revocation_scope"]),
+        revoked_by_actor_id=str(row["revoked_by_actor_id"]),
+        authorised_actor_id=str(row["authorised_actor_id"]),
+        authorised_version=int(row["authorised_version"]),
+        reason_code=None if row["reason_code"] is None else str(row["reason_code"]),
+        revocation_digest=str(row["revocation_digest"]),
+        audit_ref=None if row["audit_ref"] is None else str(row["audit_ref"]),
+        revoked_at_us=int(row["revoked_at_us"]),
+        schema_version=int(row["schema_version"]),
+    )
+
+
+def read_tool_review_revocation(
+    connection: sqlite3.Connection, *, workspace_id: str, wait_id: str
+) -> ToolReviewRevocation | None:
+    """The withdrawal recorded against this authorisation, if one was recorded."""
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        row = connection.execute(
+            "SELECT * FROM omnivia_chat_tool_review_revocations "
+            "WHERE workspace_id = ? AND wait_id = ?",
+            (workspace_id, wait_id),
+        ).fetchone()
+        return None if row is None else _revocation_from_row(workspace_id, row)
+    finally:
+        connection.row_factory = previous
+
+
+def read_tool_review_revocation_by_command(
+    connection: sqlite3.Connection, *, workspace_id: str, command_id: str
+) -> ToolReviewRevocation | None:
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        row = connection.execute(
+            "SELECT * FROM omnivia_chat_tool_review_revocations "
+            "WHERE workspace_id = ? AND command_id = ?",
+            (workspace_id, command_id),
+        ).fetchone()
+        return None if row is None else _revocation_from_row(workspace_id, row)
+    finally:
+        connection.row_factory = previous
+
+
+def revoke_tool_review(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity | None,
+    *,
+    workspace_id: str,
+    fencing_generation: int | None,
+    command_id: str,
+    wait_id: str,
+    actor_id: str,
+    expected_authorised_version: int,
+    now_us: int,
+    reason_code: str | None = None,
+    audit_ref: str | None = None,
+    writer: chat.ChatWriter | None = None,
+) -> ToolReviewRevocation:
+    """Withdraw one recorded approval, as its own append-only fact (D6).
+
+    THE APPROVAL IS NOT TOUCHED. `omnivia_chat_wait_decisions` is immutable, and rewriting
+    it would destroy the evidence of what was approved and by whom -- the two facts are
+    different moments and each is kept. This appends a revocation that references the exact
+    authorisation: its wait, its scope (one reviewed call), the authorisation revision it
+    withdraws, the actor whose authority is withdrawn, who withdrew it, and when.
+
+    Refused without a write: a wait this workspace does not hold, an actor the wait's own
+    responder policy does not admit, a wait that is not a Review decision, a request that
+    was never approved (a denial needs no revocation -- denying a pending request is what
+    `ReviewDecision` already does), a stale authorisation version, and a second revocation
+    of one authorisation.
+
+    WHOEVER MAY DECIDE MAY WITHDRAW. The authority to revoke is the same predicate that
+    admits a decision, imported rather than restated; the recorded approver is published in
+    the fact so a reader can tell who gave the authority and who took it back. The Platform
+    exposes no Revoke control: no approved native-broker operation path names one yet, and
+    the resolution forbids inventing UI authority.
+    """
+    if not command_id or not actor_id:
+        raise ChatWaitConflict("a revocation names its command id and actor")
+    if reason_code is not None and _REASON_CODE.fullmatch(reason_code) is None:
+        raise ChatWaitConflict("a revocation reason is a short lower-case code")
+    if expected_authorised_version < 1:
+        raise ChatWaitConflict("a revocation names the authorisation revision it withdraws")
+    revocation_digest = _digest(
+        {
+            "scope": _REVOCATION_SCOPE,
+            "waitId": wait_id,
+            "actorId": actor_id,
+            "authorisedVersion": expected_authorised_version,
+            "reasonCode": reason_code,
+        }
+    )
+    recorded = read_tool_review_revocation_by_command(
+        connection, workspace_id=workspace_id, command_id=command_id
+    )
+    if recorded is not None:
+        if recorded.revocation_digest == revocation_digest:
+            return recorded
+        raise ChatWaitConflict("command id already names a different revocation")
+    wait = read_chat_wait(connection, workspace_id=workspace_id, wait_id=wait_id)
+    if wait is None:
+        raise ChatWaitConflict("chat wait is unknown")
+    if wait.kind not in _REVIEW_KINDS:
+        raise ChatWaitConflict("only a Review decision carries an authorisation to withdraw")
+    if _authorisation_basis(wait.authorised_responder_policy, actor_id) is None:
+        raise ChatWaitUnauthorized("actor is not authorised to withdraw this authorisation")
+    decision = chat.read_chat_wait_decision_by_wait(
+        connection, workspace_id=workspace_id, wait_id=wait_id
+    )
+    if decision is None or decision.outcome != "approved":
+        raise ChatWaitConflict(
+            "a revocation withdraws a recorded approval; a denial refuses a pending request"
+        )
+    if decision.request_version != expected_authorised_version:
+        raise ChatToolReviewStale("the authorisation revision is stale")
+    if read_tool_review_revocation(
+        connection, workspace_id=workspace_id, wait_id=wait_id
+    ) is not None:
+        raise ChatWaitConflict("this authorisation has already been revoked")
+    revocation_id = _digest({"commandId": command_id})
+    with _fenced(connection, identity, workspace_id, fencing_generation, writer) as fenced:
+        fenced.connection.execute(
+            "INSERT INTO omnivia_chat_tool_review_revocations "
+            "(workspace_id, revocation_id, wait_id, command_id, revocation_scope, "
+            "revoked_by_actor_id, authorised_actor_id, authorised_version, reason_code, "
+            "revocation_digest, audit_ref, revoked_at_us, schema_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            (
+                workspace_id,
+                revocation_id,
+                wait_id,
+                command_id,
+                _REVOCATION_SCOPE,
+                actor_id,
+                decision.actor_id,
+                expected_authorised_version,
+                reason_code,
+                revocation_digest,
+                audit_ref,
+                now_us,
+            ),
+        )
+    stored = read_tool_review_revocation(
+        connection, workspace_id=workspace_id, wait_id=wait_id
+    )
+    if stored is None:  # pragma: no cover - committed above
+        raise StorageError(f"revocation of wait {wait_id!r} did not settle")
+    return stored
+
+
 def replay_tool_call(
     connection: sqlite3.Connection, *, workspace_id: str, tool_call_id: str
 ) -> ToolCallReplay:
@@ -427,6 +623,7 @@ def request_tool_review(
     tool: GovernedTool,
     wait_id: str,
     requester_actor_id: str,
+    requester_kind: str,
     authorised_responder_policy: Mapping[str, Any],
     resume_token: str,
     expires_at_us: int,
@@ -484,6 +681,7 @@ def request_tool_review(
         wait_id=wait_id,
         kind="approval",
         requester_actor_id=requester_actor_id,
+        requester_kind=requester_kind,
         authorised_responder_policy=authorised_responder_policy,
         # The wait's `prompt_json` column holds the closed document for its kind:
         # the derived action summary for a Review, a `HumanInputPrompt` for an
@@ -522,6 +720,7 @@ def request_tool_human_input(
     tool_call_id: str,
     wait_id: str,
     requester_actor_id: str,
+    requester_kind: str,
     authorised_responder_policy: Mapping[str, Any],
     prompt: Mapping[str, Any],
     resume_token: str,
@@ -566,6 +765,7 @@ def request_tool_human_input(
         wait_id=wait_id,
         kind="human_input",
         requester_actor_id=requester_actor_id,
+        requester_kind=requester_kind,
         authorised_responder_policy=authorised_responder_policy,
         prompt=prompt,
         resume_token=resume_token,
@@ -693,6 +893,32 @@ def start_tool_run(
         )
         if wait is None or decision is None or decision.outcome != "approved":
             raise ChatToolLifecycleConflict("tool call is awaiting an approving Review decision")
+        # D6: the authorisation is re-evaluated HERE, at the boundary that consumes it, in
+        # the same statement sequence that would write `running`. A revocation committed
+        # before this point wins and the call is cancelled without executing; one committed
+        # after it loses the race, and the recorded revocation then says only that the
+        # authority was withdrawn -- never that the operation was prevented. Cancelling with
+        # its own reason is the whole of the claim: `authorisation_revoked` is not a denial.
+        if (
+            read_tool_review_revocation(
+                connection, workspace_id=workspace_id, wait_id=str(wait_id)
+            )
+            is not None
+        ):
+            _terminal(
+                connection,
+                identity,
+                workspace_id=workspace_id,
+                fencing_generation=fencing_generation,
+                tool_call_id=tool_call_id,
+                state="cancelled",
+                reason_code="authorisation_revoked",
+                wait_id=wait_id,
+                now_us=now_us,
+            )
+            raise ChatToolReviewRevoked(
+                "the authorisation for this call was revoked before it was consumed"
+            )
         if (
             wait.target_action_digest != call.post_policy_arguments_digest
             or wait.target_resource_revision != current_resource_revision
@@ -1176,6 +1402,7 @@ def open_human_input_request(
     conversation_id: str,
     wait_id: str,
     requester_actor_id: str,
+    requester_kind: str,
     authorised_responder_policy: Mapping[str, Any],
     prompt: Mapping[str, Any],
     resume_token: str,
@@ -1203,6 +1430,7 @@ def open_human_input_request(
         wait_id=wait_id,
         kind="human_input",
         requester_actor_id=requester_actor_id,
+        requester_kind=requester_kind,
         authorised_responder_policy=authorised_responder_policy,
         prompt=prompt,
         resume_token=resume_token,

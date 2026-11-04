@@ -37,6 +37,9 @@ from __future__ import annotations
 import sqlite3
 from typing import Final
 
+from omnivia_core_runtime.service.chat_turn_run_admission import (
+    link_attempt_to_run_once,
+)
 from omnivia_core_runtime.storage import chat
 
 __all__ = ["settle_terminal_attempt"]
@@ -82,6 +85,22 @@ def settle_terminal_attempt(
         workspace_id=writer.workspace_id,
         generation_job_id=generation_job_id,
         generation_attempt_id=generation_attempt_id,
+    )
+    # B2 D2: an attempt that reached an end is also the moment its Run membership is known
+    # for certain -- and, for a CONTINUATION boundary, the call the resolution names: the
+    # predecessor ends inside the transaction that stages and applies its successor, so the
+    # attempt that was running before the successor existed is linked here with the turn the
+    # settlement just ended. An attempt that already linked when its turn opened is a replay
+    # (same Run, nothing written); a job with no admitted Run leaves nothing to link and
+    # nothing is invented for it. Both live in the caller's transaction, so a crash cannot
+    # leave an attempt ended and unlinked.
+    link_attempt_to_run_once(
+        connection,
+        workspace_id=writer.workspace_id,
+        generation_job_id=generation_job_id,
+        generation_attempt_id=generation_attempt_id,
+        turn_id=None if turn is None else turn.turn_id,
+        linked_at_us=now_us,
     )
     if turn is None or turn.state in _TERMINAL_STATES:
         return turn

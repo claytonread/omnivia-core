@@ -5,9 +5,9 @@
   "authority": "This manifest is proposal-stage Evidence only. It is not Approved, not Published, not Effective. It lists every normative valid, invalid and canonical-trace fixture in this change set.",
   "schema_host": "https://contracts.omnivia.dev/chat/v1/",
   "counts": {
-    "total": 283,
-    "valid": 108,
-    "invalid": 175
+    "total": 288,
+    "valid": 110,
+    "invalid": 178
   },
   "fixtures": [
     {
@@ -2658,6 +2658,36 @@
       "expect": "invalid",
       "focus": "A lifecycle step whose `sequence` is 0 is refused; the call's own append-only sequence starts at 1.",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ToolCallProjection"
+    },
+    {
+      "path": "fixtures/valid/run-projection-covered-attempts.json",
+      "expect": "valid",
+      "focus": "The bounded work projection of one admitted chat execution (B2 D2): one Run, the Generation Job that performs it, and the attempts linked to it in stable order, each naming the turn it opened. `covered` states that every attempt the job recorded is here, so a reader can tell complete coverage from an empty or unavailable history.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/RunProjection"
+    },
+    {
+      "path": "fixtures/invalid/run-projection-unknown-state-rejected.json",
+      "expect": "invalid",
+      "focus": "A projection state outside the closed three is refused rather than carried to a consumer: `partial` is not a state any reader can interpret, and the value crosses a boundary where a label nobody defined is worse than a refusal.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/RunProjection"
+    },
+    {
+      "path": "fixtures/invalid/run-projection-covered-with-no-attempts-rejected.json",
+      "expect": "invalid",
+      "focus": "`covered` with no attempt is the contradiction it looks like: it would claim coverage of an execution it shows nothing of. The two states that legitimately carry an empty list are `empty` and `unavailable`, and this fixture keeps them distinguishable from a corrupted claim.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/RunProjection"
+    },
+    {
+      "path": "fixtures/valid/revoke-tool-review-request.json",
+      "expect": "valid",
+      "focus": "D6: withdrawing an approval that was already recorded, as its own command. It names the wait whose authorisation is withdrawn and the request version the approval was made against, so a withdrawal aimed at a superseded authorisation is refused rather than applied. `reasonCode` is a short code, not prose.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/RevokeToolReviewRequest"
+    },
+    {
+      "path": "fixtures/invalid/revoke-tool-review-request-prose-reason-rejected.json",
+      "expect": "invalid",
+      "focus": "A revocation reason written as a sentence is refused: a free-text reason from a caller would reach a reviewer as though an authority had said it, so only a bounded lower-case code is representable.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/RevokeToolReviewRequest"
     }
   ]
 }

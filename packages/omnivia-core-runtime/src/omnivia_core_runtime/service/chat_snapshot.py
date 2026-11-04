@@ -81,9 +81,11 @@ from omnivia_core_runtime.service.chat_tool_lifecycle import (
 )
 from omnivia_core_runtime.service.chat_tool_review import (
     authorised_responder_basis,
+    read_tool_review_revocation,
     replay_tool_call,
     validate_human_input_prompt,
 )
+from omnivia_core_runtime.service.chat_turn_run_projection import project_job_run
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.service.ovc1 import MAXIMUM_JSON_BYTES
 from omnivia_core_runtime.storage.chat import (
@@ -101,10 +103,10 @@ from omnivia_core_runtime.storage.chat import (
     ViewState,
     read_actor_directions_for_branch,
     read_branch_generation_job_ids,
+    read_chat_wait_decision_by_wait,
     read_conversation_snapshot_inputs,
     read_draft,
     read_generation_job,
-    read_chat_wait_decision_by_wait,
     read_generation_job_status_projection,
 )
 from omnivia_core_runtime.storage.chat_attachments import (
@@ -723,6 +725,61 @@ def _direction(direction: Direction) -> Mapping[str, Any]:
 
 TOOL_TURN_LINK_MAX: Final = 256
 
+#: B2 D2: how many admitted Runs one snapshot publishes. Bounded like the tool-call list, and
+#: one Run past the bound is read so a complete set can be told apart from one the bound
+#: cannot represent -- the same reason `toolCallsTruncated` exists.
+RUN_PROJECTION_MAX: Final = 64
+
+
+def _run_projections(
+    connection: sqlite3.Connection, query: _SnapshotQuery, job_ids: Sequence[str]
+) -> tuple[list[Mapping[str, Any]], bool]:
+    """The bounded work projection of this path's admitted Runs, in a stable total order.
+
+    One entry per Generation Job that has an admitted Workflow Run, in the order
+    `generationJobs` already states (`createdAt`, then `jobId` -- `job_ids` arrives in that
+    order), so a reader joins the two by `generationJobId` and gets one answer. A job with no
+    admitted Run is absent rather than reported empty: there is no execution to project, and
+    fabricating one would claim ancestry admission never recorded.
+
+    Viewer scope is the snapshot's own. The Runs are found from THIS conversation's selected
+    branch jobs, so another conversation's Run cannot arrive here even by a crafted id; and
+    the actor has already been proven to hold a view state for this conversation before any
+    of this is read. A principal or conversation switch therefore reads a different set, not
+    a wider one.
+
+    No item here is inferred from streamed text or from a job's state: `state`, `truncated`
+    and the attempt list all come from the link table and the job's own attempt rows.
+    """
+    out: list[Mapping[str, Any]] = []
+    truncated = False
+    for job_id in job_ids:
+        projected = project_job_run(
+            connection, workspace_id=query.workspace_id, generation_job_id=job_id
+        )
+        if projected is None:
+            continue
+        if len(out) >= RUN_PROJECTION_MAX:
+            # One Run past the bound: enough to know the set did not fit, never enough to
+            # publish the extra one.
+            truncated = True
+            break
+        generation_job_id, view = projected
+        attempts: list[dict[str, Any]] = []
+        for attempt_id, turn_id in view.items:
+            entry: dict[str, Any] = {"generationAttemptId": attempt_id}
+            if turn_id is not None:
+                entry["turnId"] = turn_id
+            attempts.append(entry)
+        out.append({
+            "runId": view.run_id,
+            "generationJobId": generation_job_id,
+            "state": view.state,
+            "truncated": view.truncated,
+            "attempts": attempts,
+        })
+    return out, truncated
+
 
 def _turns(
     turns: Sequence[Any], path: Sequence[Message]
@@ -865,6 +922,15 @@ def _tool_call(
     a reviewer with nothing to read cannot approve, and one unanswerable wait
     is not a reason to refuse a whole conversation.
     """
+    # B1's history is read FIRST, because its one unreadable state has to be published.
+    # 0032's call row cannot spell `outcome_unknown` at all, so a call whose effect was
+    # never confirmed is stored as `failed`; publishing the row would turn an unconfirmed
+    # result into a definite one, which D6 forbids on every surface. Every OTHER ledger
+    # state either agrees with the row or is less specific than it -- a denial's ledger ends
+    # `failed` while the row correctly says `denied` -- so the row stays authoritative
+    # everywhere else, and where the ledger has no entry the row is all there is.
+    steps, truncated = _tool_call_lifecycle(call, lifecycle_events)
+    ledger_state = None if not lifecycle_events else lifecycle_events[-1].state
     document: dict[str, Any] = {
         "toolCallId": call.tool_call_id,
         "turnId": call.turn_id,
@@ -872,7 +938,7 @@ def _tool_call(
         "toolName": call.tool_name,
         "toolVersion": call.tool_version,
         "registryRef": call.registry_ref,
-        "state": call.state,
+        "state": "outcome_unknown" if ledger_state == "outcome_unknown" else call.state,
         "policyState": call.policy_state,
         "schemaVersion": call.schema_version,
         "createdAt": _timestamp(call.created_at_us),
@@ -886,7 +952,6 @@ def _tool_call(
     # B1: the call's own history, for a reader who may read the conversation at all. It is
     # identity, state and timing -- the same disclosure `state` and `createdAt` already make --
     # so it is populated before the review gate below, which decides only the WAIT.
-    steps, truncated = _tool_call_lifecycle(call, lifecycle_events)
     if steps:
         document["lifecycle"] = steps
     if truncated:
@@ -904,6 +969,13 @@ def _tool_call(
         "state": wait.state,
         "requestVersion": wait.version,
         "expiresAt": _timestamp(wait.expires_at_us),
+    }
+    # D6: WHO asked, stated by the row that recorded it. The current viewer is not a
+    # substitute for the requester, and a row written before provenance existed says
+    # `unrecorded` -- it is never backfilled with whoever happens to be looking now.
+    review["requester"] = {
+        "kind": wait.requester_kind if wait.requester_kind is not None else "unrecorded",
+        "actorId": wait.requester_actor_id,
     }
     member = "prompt" if wait.kind == "human_input" else "actionSummary"
     check = (
@@ -925,6 +997,23 @@ def _tool_call(
     decision = None if connection is None else read_chat_wait_decision_by_wait(
         connection, workspace_id=call.workspace_id, wait_id=wait.wait_id
     )
+    # D6: a withdrawal is its own fact beside the decision, never a rewrite of it. The
+    # approval stays exactly as it was recorded -- what was approved, by whom, and when --
+    # and this says the authority it carried has since been taken back.
+    revocation = None if connection is None else read_tool_review_revocation(
+        connection, workspace_id=call.workspace_id, wait_id=wait.wait_id
+    )
+    if revocation is not None:
+        review["revocation"] = {
+            "revocationId": revocation.revocation_id,
+            "scope": revocation.revocation_scope,
+            "revokedByActorId": revocation.revoked_by_actor_id,
+            "authorisedActorId": revocation.authorised_actor_id,
+            "requestVersion": revocation.authorised_version,
+            "revokedAt": _timestamp(revocation.revoked_at_us),
+        }
+        if revocation.reason_code is not None:
+            review["revocation"]["reasonCode"] = revocation.reason_code
     if decision is not None:
         review["decision"] = {
             "outcome": decision.outcome,
@@ -942,7 +1031,12 @@ def _tool_call(
             wait.target_resource_revision is not None
             and decision.target_resource_revision == wait.target_resource_revision
         )
-        review["validity"] = "current" if matches_action and matches_resource else "stale"
+        # A withdrawn approval is not permission whatever it was about, so revocation is
+        # checked before the action/resource comparison rather than folded into it.
+        if revocation is not None:
+            review["validity"] = "revoked"
+        else:
+            review["validity"] = "current" if matches_action and matches_resource else "stale"
     document["review"] = review
     return document
 
@@ -1018,6 +1112,9 @@ def _read_snapshot(
         jobs = _generation_jobs(connection, query, inputs.branch)
         job_ids = [str(document["jobId"]) for _, document in jobs]
         directions = _directions(connection, query, inputs.branch, frozenset(job_ids))
+        run_projections, run_projections_truncated = _run_projections(
+            connection, query, job_ids
+        )
     except (StorageError, ChatContractDecodeError, ValueError, KeyError, TypeError):
         # Tampered or non-canonical stored content, an unreadable row or a document
         # the frozen contract rejects: one constant refusal, never a partial snapshot
@@ -1036,6 +1133,10 @@ def _read_snapshot(
     turns = _turns(inputs.turns, inputs.path)
     if turns:
         snapshot["turns"] = turns
+    if run_projections:
+        snapshot["runProjections"] = run_projections
+        if run_projections_truncated:
+            snapshot["runProjectionsTruncated"] = True
     if inputs.queued_submissions:
         snapshot["queuedSubmissions"] = [
             _queued_submission(entry) for entry in inputs.queued_submissions

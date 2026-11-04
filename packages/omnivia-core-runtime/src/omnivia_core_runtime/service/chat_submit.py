@@ -145,6 +145,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
 )
 from omnivia_core_runtime.service.chat_tool_review import (
     decide_tool_review,
+    revoke_tool_review,
     submit_human_input,
 )
 from omnivia_core_runtime.service.chat_turn_settlement import settle_terminal_attempt
@@ -232,6 +233,9 @@ RENAME_CONVERSATION_COMMAND: Final = "RenameConversation"
 SET_MESSAGE_FEEDBACK_COMMAND: Final = "SetMessageFeedback"
 #: C8. The two names admitted into `ChatCommandName` on 10 October 2026.
 REVIEW_DECISION_COMMAND: Final = "ReviewDecision"
+#: D6. Withdraws an approval that was already recorded. NOT a second decision command: a
+#: denial refuses a pending request, a revocation withdraws an existing authorisation.
+REVOKE_TOOL_REVIEW_COMMAND: Final = "RevokeToolReview"
 SUBMIT_HUMAN_INPUT_COMMAND: Final = "SubmitHumanInput"
 ARCHIVE_CONVERSATION_COMMAND: Final = "ArchiveConversation"
 #: A tombstone, not a row removal: 0029 forbids DELETE on the table outright.
@@ -716,6 +720,24 @@ class _ReviewDecision:
     target_action_digest: str | None
     target_resource_revision: int | None
     current_resource_revision: int | None
+    audit_ref: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _RevokeToolReview:
+    """One decoded `RevokeToolReviewRequest` (D6).
+
+    No `conversation_id` and no decision: this withdraws an approval that already exists,
+    and taking a second statement of either would admit a disagreement the revocation fact
+    could not resolve.
+    """
+
+    command_id: str
+    workspace_id: str
+    actor_id: str
+    wait_id: str
+    expected_authorised_version: int
+    reason_code: str | None
     audit_ref: str | None
 
 
@@ -1591,6 +1613,24 @@ _REVIEW_DECISION_FIELDS: Final = frozenset(
         "auditRef",
     }
 )
+
+#: 0087's own CHECK, restated here so a malformed code is refused before a grant is issued:
+#: a permitted reason is a short lower-case code, never prose.
+_REASON_CODE: Final = re.compile(r"[a-z0-9_.-]{1,64}")
+
+#: `RevokeToolReviewRequest`'s closed field set, beside the decision command's above.
+_REVOKE_TOOL_REVIEW_FIELDS: Final = frozenset(
+    {
+        "protocolVersion",
+        "commandId",
+        "workspaceId",
+        "actorId",
+        "waitId",
+        "expectedAuthorisedVersion",
+        "reasonCode",
+        "auditRef",
+    }
+)
 _SUBMIT_HUMAN_INPUT_FIELDS: Final = frozenset(
     {
         "protocolVersion",
@@ -1702,6 +1742,44 @@ def _decode_review_decision(command: Mapping[str, Any]) -> _ReviewDecision:
         current_resource_revision=_optional_revision(
             command, "currentResourceRevision"
         ),
+        audit_ref=_optional_audit_ref(command),
+    )
+
+
+def _decode_revoke_tool_review(command: Mapping[str, Any]) -> _RevokeToolReview:
+    """Decode one `RevokeToolReviewRequest`, or refuse it as an invalid request.
+
+    `expectedAuthorisedVersion` is required and is the version the APPROVAL was made
+    against -- not the wait's current version, which is one past it because deciding a wait
+    advances it. A withdrawal aimed at any other revision is refused as stale by the
+    library rather than applied to whatever the wait says now.
+    """
+    unknown = sorted(set(command) - _REVOKE_TOOL_REVIEW_FIELDS)
+    if unknown:
+        raise _invalid(unknown[0], "is not a field of this command")
+    _protocol(command)
+    authorised_version = command.get("expectedAuthorisedVersion")
+    if (
+        isinstance(authorised_version, bool)
+        or not isinstance(authorised_version, int)
+        or authorised_version < 1
+    ):
+        raise _invalid(
+            "expectedAuthorisedVersion", "is not a wait request version"
+        )
+    reason_code = command.get("reasonCode")
+    if reason_code is not None and (
+        not isinstance(reason_code, str)
+        or _REASON_CODE.fullmatch(reason_code) is None
+    ):
+        raise _invalid("reasonCode", "is not a permitted revocation reason code")
+    return _RevokeToolReview(
+        command_id=_derivable_identifier(command, "commandId"),
+        workspace_id=_identifier(command, "workspaceId"),
+        actor_id=_identifier(command, "actorId"),
+        wait_id=_identifier(command, "waitId"),
+        expected_authorised_version=authorised_version,
+        reason_code=reason_code,
         audit_ref=_optional_audit_ref(command),
     )
 
@@ -2677,6 +2755,50 @@ def _review_decision(request: _ReviewDecision) -> ChatCommand:
             raise refusal
         return _ack(
             REVIEW_DECISION_COMMAND,
+            request.command_id,
+            wait.conversation_id,
+        )
+
+    return command
+
+
+def _revoke_tool_review(request: _RevokeToolReview) -> ChatCommand:
+    """One decoded `RevokeToolReviewRequest`, as the command the seam runs.
+
+    The same lending discipline as the decision above: the revocation is appended inside the
+    seam's transaction, so it is atomic with the seam's own idempotency record and cannot
+    commit beside a grant that never landed. Nothing about the approval is rewritten.
+    """
+
+    def command(
+        writer: ChatWriter, settlement: MutationSettlementContext
+    ) -> Mapping[str, Any]:
+        wait = read_chat_wait(
+            writer.connection, workspace_id=writer.workspace_id, wait_id=request.wait_id
+        )
+        try:
+            revoke_tool_review(
+                writer.connection,
+                None,
+                workspace_id=writer.workspace_id,
+                fencing_generation=None,
+                command_id=request.command_id,
+                wait_id=request.wait_id,
+                actor_id=request.actor_id,
+                expected_authorised_version=request.expected_authorised_version,
+                reason_code=request.reason_code,
+                now_us=settlement.settled_at_us,
+                audit_ref=request.audit_ref,
+                writer=writer,
+            )
+        except ChatWaitConflict as refused:
+            raise ChatAggregateConflict(str(refused)) from refused
+        # The wait is the authorisation's own record and names the conversation the ack
+        # belongs to; `revoke_tool_review` refuses above when it does not exist.
+        if wait is None:  # pragma: no cover - the library refused before this point
+            raise ChatAggregateConflict("the revoked authorisation names no conversation")
+        return _ack(
+            REVOKE_TOOL_REVIEW_COMMAND,
             request.command_id,
             wait.conversation_id,
         )
@@ -5285,6 +5407,21 @@ def resolve_chat_command(
         if context.request.metadata.idempotency_key != review.command_id:
             raise _invalid("commandId", "is not the idempotency key of this request")
         return _review_decision(review)
+    if request.command_name == REVOKE_TOOL_REVIEW_COMMAND:
+        revocation = _decode_revoke_tool_review(request.command)
+        if revocation.workspace_id != context.workspace_id:
+            raise _invalid(
+                "workspaceId", "is not the workspace this request was authorized for"
+            )
+        if revocation.actor_id != context.principal:
+            raise _invalid(
+                "actorId", "is not the principal this request was authenticated as"
+            )
+        # Same coupling as every other command here: a revocation replayed under a fresh
+        # idempotency key would be a second withdrawal of one authorisation.
+        if context.request.metadata.idempotency_key != revocation.command_id:
+            raise _invalid("commandId", "is not the idempotency key of this request")
+        return _revoke_tool_review(revocation)
     if request.command_name == SUBMIT_HUMAN_INPUT_COMMAND:
         human = _decode_submit_human_input(request.command)
         if human.workspace_id != context.workspace_id:

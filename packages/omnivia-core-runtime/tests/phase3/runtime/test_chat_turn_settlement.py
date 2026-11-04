@@ -404,3 +404,56 @@ def test_the_attempt_guard_admits_settlement_and_nothing_else(
 
     # The refused statement wrote nothing: the row is exactly what settlement left.
     assert attempt_row(owned) == ("failed", SETTLED_US)
+
+
+# --- B2 D2: a settlement is where an attempt without a turn joins its Run ----------------
+
+
+def test_a_settled_attempt_without_a_turn_is_linked_with_none(
+    tmp_path: Path,
+) -> None:
+    """Coverage for the attempt a provider never saw: no turn exists, the link still does.
+
+    The executor links a running attempt when its turn opens, so an attempt that never
+    reached a provider -- no request sent, no assistant turn, no turn row to link to --
+    would otherwise never join the Run its job was admitted under, and the projection would
+    report that Run `unavailable` for ever. The settlement is the last fact the attempt has,
+    so it is where the link is completed, with the absence stated rather than filled in.
+    """
+    from omnivia_core_runtime.service.chat_turn_run_projection import project_job_run
+    from test_chat_turn_run_admission import WS, admit, prepare_admission
+
+    path = tmp_path / "ws.sqlite"
+    materialise_phase0_baseline(path)
+    manifest.m1.bootstrap_and_migrate(path, workspace_id=WORKSPACE_ID)
+    holder = manifest.m1.take_ownership(path)
+    try:
+        manifest.seed_running_attempt(holder)
+        prepare_admission(holder)
+        run_id = admit(holder, job_id=manifest.JOB_ID, claim_id="claim-setlement-1")
+        with chat.chat_writer(
+            holder.connection, holder.identity, workspace_id=WORKSPACE_ID,
+            fencing_generation=holder.generation,
+        ) as writer:
+            settle_terminal_attempt(
+                holder.connection,
+                writer,
+                generation_job_id=manifest.JOB_ID,
+                generation_attempt_id=manifest.ATTEMPT_ID,
+                terminal_state="failed",
+                now_us=SETTLED_US,
+            )
+        # No turn was opened, so the link names the attempt and no turn.
+        assert holder.connection.execute(
+            "SELECT run_id, generation_attempt_id, turn_id "
+            "FROM omnivia_chat_turn_run_links"
+        ).fetchall() == [(run_id, manifest.ATTEMPT_ID, None)]
+        # And the read side can now attest complete coverage instead of `unavailable`.
+        projected = project_job_run(
+            holder.connection, workspace_id=WS, generation_job_id=manifest.JOB_ID
+        )
+        assert projected is not None
+        assert projected[1].state == "covered"
+        assert projected[1].items == ((manifest.ATTEMPT_ID, None),)
+    finally:
+        holder.connection.close()

@@ -340,8 +340,39 @@
           }
         },
         "validity": {
-          "enum": ["current", "stale"],
-          "description": "Whether the decision still authorises what the call would run NOW. `stale` means the action digest or resource revision the decision was about no longer matches, so the approval does not apply and must never be presented as permission."
+          "enum": ["current", "stale", "revoked"],
+          "description": "Whether the decision still authorises what the call would run NOW. `stale` means the action digest or resource revision the decision was about no longer matches, so the approval does not apply and must never be presented as permission. `revoked` means the authorisation was withdrawn as its own recorded fact (D6); it is not permission either, and it is not a denial -- the wait was never refused, it was approved and then taken back. A `revoked` validity always carries `revocation`, and a `revocation` always means `revoked`."
+        },
+        "requester": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["actorId", "kind"],
+          "description": "D6: which party requested the operation this wait is about. `kind` is the provenance recorded when the wait opened -- `human`, `agent`, `automation` or `system` -- and `unrecorded` means the row predates provenance, in which case the actor id is stated with no kind rather than guessed from the current viewer or approver. Provenance is factual: an old row is never backfilled, and the deciding actor is never substituted for the requester.",
+          "properties": {
+            "kind": { "enum": ["human", "agent", "automation", "system", "unrecorded"] },
+            "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" }
+          }
+        },
+        "revocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["authorisedActorId", "requestVersion", "revocationId", "revokedAt", "revokedByActorId", "scope"],
+          "description": "D6: the recorded withdrawal of this authorisation, beside the approval it withdraws rather than in place of it. The decision stays immutable; this references the exact authorisation it took back -- the scope (`call`, the only member, because a session-wide grant has no model yet), the authorisation revision, the actor whose authority was withdrawn, who withdrew it, and when. A revocation does not undo an effect that already completed and does not claim the operation was prevented.",
+          "properties": {
+            "revocationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+            "scope": { "enum": ["call"] },
+            "revokedByActorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+            "authorisedActorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+            "requestVersion": { "type": "integer", "minimum": 1 },
+            "revokedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+            "reasonCode": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z0-9_.-]+$",
+              "description": "An optional permitted REASON CODE, never prose: a sentence written by a caller would reach a reviewer as though an authority had said it."
+            }
+          }
         },
         "targetResourceRevision": { "type": "integer", "minimum": 0, "description": "The resource revision a decision must echo, where the wait carries one." }
           },
@@ -350,6 +381,15 @@
               "if": { "properties": { "kind": { "const": "human_input" } }, "required": ["kind"] },
               "then": { "not": { "required": ["actionSummary"] } },
               "else": { "not": { "required": ["prompt"] } }
+            },
+            {
+              "description": "A revocation and the `revoked` validity are one fact stated twice: an authorisation that was withdrawn is never projected as `current` or `stale`, and a `revoked` validity always says what withdrew it.",
+              "if": { "required": ["revocation"] },
+              "then": { "required": ["validity"], "properties": { "validity": { "const": "revoked" } } }
+            },
+            {
+              "if": { "properties": { "validity": { "const": "revoked" } }, "required": ["validity"] },
+              "then": { "required": ["revocation"] }
             }
           ]
         }
@@ -519,6 +559,54 @@
         }
       ]
     },
+    "RunAttemptProjection": {
+      "title": "RunAttemptProjection",
+      "description": "One Generation Attempt of an admitted chat Run, as the snapshot publishes it (B2 D2). Identity only: the attempt, and the Turn that attempt opened where it opened one. An attempt that never reached a provider has no turn, and no turn is invented for it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generationAttemptId"],
+      "properties": {
+        "generationAttemptId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "turnId": {
+          "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId",
+          "description": "The turn recorded against this attempt. Absent where Core recorded none, which is an attempt that never reached a provider -- never an attempt whose turn was omitted."
+        }
+      }
+    },
+    "RunProjection": {
+      "title": "RunProjection",
+      "description": "The bounded work projection of one admitted chat execution (B2 D2): the one Workflow Run, the Generation Job that performs it, the attempts linked to that Run, and an honest statement about how complete that set is.\n\n`state` is not a synonym for emptiness. `covered` means the Run has linked attempts and every attempt its job recorded is here; `empty` means the Run is admitted and no attempt has started, so there is no work to show yet; `unavailable` means the job recorded attempts the link does not cover, so nothing may be claimed about what ran. A consumer that read the third as the second would report an unrecorded execution as a finished one.\n\nDeliberately absent: the Run's binding, policy, budget and definition. Those are admission facts addressed by digest, not display facts, and this projection is read with `chat:read` scope by anyone who may read the conversation.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attempts", "generationJobId", "runId", "state", "truncated"],
+      "properties": {
+        "runId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "generationJobId": {
+          "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId",
+          "description": "The Generation Job the Run was admitted for, which is how a reader joins this projection to `generationJobs` and to `turns`."
+        },
+        "state": { "type": "string", "enum": ["covered", "empty", "unavailable"] },
+        "truncated": {
+          "type": "boolean",
+          "description": "Whether `attempts` is the first part of a longer set. Stated rather than inferred: `attempts` at its maximum cannot tell a Run with exactly that many attempts from one with more."
+        },
+        "attempts": {
+          "type": "array",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/RunAttemptProjection" },
+          "maxItems": 64
+        }
+      },
+      "allOf": [
+        {
+          "description": "A `covered` projection with no attempt claims coverage of an execution it shows nothing of. The two states that legitimately carry an empty list are `empty` (nothing has started) and `unavailable` (nothing may be claimed).",
+          "if": {
+            "properties": { "state": { "const": "covered" } },
+            "required": ["state"]
+          },
+          "then": { "properties": { "attempts": { "minItems": 1 } } }
+        }
+      ]
+    },
     "ConversationSnapshotResult": {
       "title": "ConversationSnapshotResult",
       "type": "object",
@@ -544,6 +632,17 @@
         },
         "maxItems": 256
       },
+        "runProjections": {
+          "type": "array",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/RunProjection" },
+          "maxItems": 64,
+          "description": "B2 D2: the bounded work projection of this snapshot's selected path -- one `RunProjection` per admitted chat execution whose Generation Job is one of this path's jobs, ordered by the job's `createdAt` then `jobId` (the same order `generationJobs` states), then by `runId`. Optional and compatible: an existing snapshot consumer that has never seen this field stays valid, and its absence means Core stated no admitted Run for this path, not that the work was hidden.\n\nViewer scope is the snapshot's own: a Run appears only where this request was authorised for the conversation and the Run's job is on the selected path, so two conversations, or a principal or conversation switch, cannot read each other's Runs. Read in the same revision window as `generationJobs`, `turns` and the path, so the projection cannot describe a moment the rest of the snapshot was not taken at.\n\nA Run is never invented to fill this array. A job with no admitted Run does not appear; a Run whose linked attempts do not cover what its job recorded appears with `state: \"unavailable\"` rather than an empty attempt list. `runProjectionsTruncated` says whether the array bound cut the set, so a reader cannot mistake sixty-four Runs for all of them.",
+          "x-omnivia-bound": "CONVERSATION_SNAPSHOT_RUN_PROJECTION_MAXIMUM"
+        },
+        "runProjectionsTruncated": {
+          "type": "boolean",
+          "description": "Whether `runProjections` was bounded by its own `maxItems` (B2 D2). Stated rather than inferred, for the same reason `toolCallsTruncated` is: a path with exactly the maximum number of admitted Runs is indistinguishable from one with more unless the answer says so."
+        },
         "conversation": { "$ref": "https://contracts.omnivia.dev/chat/v1/graph.schema.json#/$defs/Conversation" },
         "path": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/BranchPathResult" },
         "branch": {

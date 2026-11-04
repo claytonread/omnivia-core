@@ -198,6 +198,7 @@ EXPECTED_ALLOCATION = (
     (84, "0084_chat_continued_settlement.sql", "Chat", "candidate"),
     (85, "0085_chat_provider_usage.sql", "Chat", "candidate"),
     (86, "0086_chat_turn_run_link.sql", "Chat", "candidate"),
+    (87, "0087_chat_review_provenance_revocation.sql", "Chat", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")

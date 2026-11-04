@@ -175,19 +175,106 @@ def link_attempt_to_run(
     )
 
 
+def run_for_generation_job(
+    connection: sqlite3.Connection, *, workspace_id: str, generation_job_id: str
+) -> str | None:
+    """The one Workflow Run admitted for this chat Generation Job, or `None`.
+
+    The JOB identity is authoritative -- admission names it (`RunAdmission.job_id`), and one
+    submission admits one Run -- so the relationship can be reconstructed from durable state
+    at the boundary that needs it rather than carried through every call between admission
+    and continuation. That is derivation from a recorded identity, not invention: a job with
+    no admitted Run answers `None` and nothing is written for it, because the linkage
+    invariant is prospective and a Run the admission never recorded must not appear.
+
+    More than one Run for one job is a state that disagrees with the admission model, and
+    picking either would be guessing which execution the attempt belonged to.
+    """
+    rows = connection.execute(
+        "SELECT run_id FROM omnivia_runtime_runs "
+        "WHERE workspace_id = ? AND job_id = ? AND definition_kind = 'workflow'",
+        (workspace_id, generation_job_id),
+    ).fetchall()
+    if len(rows) > 1:
+        raise ValueError(
+            f"generation job {generation_job_id!r} names {len(rows)} workflow Runs; "
+            "which one an attempt ran under is ambiguous"
+        )
+    return None if not rows else str(rows[0][0])
+
+
+def link_attempt_to_run_once(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    generation_job_id: str,
+    generation_attempt_id: str,
+    turn_id: str | None,
+    linked_at_us: int,
+) -> str | None:
+    """Link this attempt to the Run its job was admitted under, if it has one.
+
+    Returns the Run id the attempt is linked to, or `None` when the job was never admitted.
+
+    Idempotent by construction: an attempt already linked to the SAME Run is a replay and
+    writes nothing, so the two boundaries that call it (the attempt's turn opening, and the
+    settlement that ends it) converge rather than conflict. A link that names a different
+    Run is a conflict, never a reassignment -- and a job with no admitted Run is not given
+    one here.
+    """
+    run_id = run_for_generation_job(
+        connection, workspace_id=workspace_id, generation_job_id=generation_job_id
+    )
+    if run_id is None:
+        return None
+    existing = connection.execute(
+        "SELECT run_id FROM omnivia_chat_turn_run_links "
+        "WHERE workspace_id = ? AND generation_attempt_id = ?",
+        (workspace_id, generation_attempt_id),
+    ).fetchone()
+    if existing is not None:
+        if str(existing[0]) != run_id:
+            raise ValueError(
+                f"generation attempt {generation_attempt_id!r} is linked to Run "
+                f"{existing[0]!r}; refusing to relink it to {run_id!r}"
+            )
+        return run_id
+    link_attempt_to_run(
+        connection,
+        workspace_id=workspace_id,
+        run_id=run_id,
+        generation_job_id=generation_job_id,
+        generation_attempt_id=generation_attempt_id,
+        turn_id=turn_id,
+        linked_at_us=linked_at_us,
+    )
+    return run_id
+
+
 def links_for_run(
-    connection: sqlite3.Connection, *, workspace_id: str, run_id: str
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    run_id: str,
+    limit: int | None = None,
 ) -> tuple[tuple[str, str | None], ...]:
     """The (attempt, turn) pairs linked to one Run, in link order.
 
     The read side of the invariant, and the source a projection will use: an execution's
     attempts come from here, not from a second query that could disagree about membership.
+    `limit` bounds the READ, not only the answer, so a bounded projection cannot be made
+    unbounded by a Run with a long chain.
     """
+    sql = (
+        "SELECT generation_attempt_id, turn_id FROM omnivia_chat_turn_run_links "
+        "WHERE workspace_id = ? AND run_id = ? ORDER BY linked_at_us, generation_attempt_id"
+    )
+    parameters: tuple[object, ...] = (workspace_id, run_id)
+    if limit is not None:
+        sql += " LIMIT ?"
+        parameters = (*parameters, limit)
     return tuple(
         (str(row[0]), None if row[1] is None else str(row[1]))
-        for row in connection.execute(
-            "SELECT generation_attempt_id, turn_id FROM omnivia_chat_turn_run_links "
-            "WHERE workspace_id = ? AND run_id = ? ORDER BY linked_at_us, generation_attempt_id",
-            (workspace_id, run_id),
-        )
+        for row in connection.execute(sql, parameters)
     )
+

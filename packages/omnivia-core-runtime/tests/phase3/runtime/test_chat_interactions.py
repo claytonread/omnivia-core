@@ -53,6 +53,7 @@ def _open_wait(
         wait_id=wait_id,
         kind=kind,
         requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         authorised_responder_policy={"actorId": actor_id},
         prompt={"title": "Approve safe action?", "body": "Proceed with safe action."},
         resume_token=f"resume-{wait_id}",
@@ -78,6 +79,7 @@ def test_open_chat_wait_is_idempotent_and_identity_strict(
             wait_id=WAIT_ID,
             kind="approval",
             requester_actor_id="actor-different-requester",
+            requester_kind="agent",
             authorised_responder_policy={"actorId": ACTOR_ALLOWED},
             prompt={
                 "title": "Approve safe action?",
@@ -215,6 +217,7 @@ def test_attention_projection_only_returns_authorised_pending_waits(
         wait_id="wait-t0664-any",
         kind="human_input",
         requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         authorised_responder_policy={"anyActor": True},
         prompt={"title": "Need input", "body": "Provide a safe value."},
         resume_token="resume-wait-any",

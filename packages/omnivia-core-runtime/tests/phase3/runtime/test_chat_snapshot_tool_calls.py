@@ -119,6 +119,7 @@ def _call_awaiting_review(holder: Any, *, policy: dict[str, Any]) -> None:
         tool=REVIEW_TOOL,
         wait_id=WAIT_ID,
         requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         authorised_responder_policy=policy,
         resume_token=f"resume-{WAIT_ID}",
         target_resource_ref=RESOURCE,

@@ -2,7 +2,7 @@
 #
 # Source of truth:
 #   contracts/chat/v1/schemas/*.schema.json (13 files)
-#   contracts/chat/v1/fixtures/**           (280 files)
+#   contracts/chat/v1/fixtures/**           (285 files)
 # Approved BASELINE provenance (the governance decision this tree started from;
 # NOT a claim that these bytes are the approved copy -- they are a
 # `review-candidate`, neither Approved, Published nor Effective):
@@ -12,7 +12,7 @@
 #   baseline fixture manifest SHA-256 7936bf32da76a66c7d479217588f56c4af20b0ed01001330dd6bc2a6d1329a54;
 #   effective Architecture release tag architecture-v1.4.0;
 #   effective payload commit eb14159d73c8d9339cfeb347f8de61bd67497974;
-#   current fixture manifest SHA-256 1de6b6ccfcf5d8fd52595de8880da1fe1dd2dc16aab46ae71d6d8972fad871d0.
+#   current fixture manifest SHA-256 d9ac12acffc99383cb336249485105aa3fcd77a00c5fecdff5770984a835d5f1.
 # Generator:
 #   scripts/generate-chat-contract.py
 #
@@ -96,7 +96,7 @@ FIXTURE_MANIFEST_SHA256: Final[str] = '7936bf32da76a66c7d479217588f56c4af20b0ed0
 #: SHA-256 of the CURRENT ``fixtures/FIXTURE-MANIFEST.json`` bytes, computed by the
 #: generator from the checked-in file. It identifies this review candidate's
 #: manifest and claims nothing about approval.
-CURRENT_FIXTURE_MANIFEST_SHA256: Final[str] = '1de6b6ccfcf5d8fd52595de8880da1fe1dd2dc16aab46ae71d6d8972fad871d0'
+CURRENT_FIXTURE_MANIFEST_SHA256: Final[str] = 'd9ac12acffc99383cb336249485105aa3fcd77a00c5fecdff5770984a835d5f1'
 #: The Masterdocs Git tag the approved BASELINE was read through.
 EFFECTIVE_ARCHITECTURE_TAG: Final[str] = 'architecture-v1.4.0'
 #: The exact Masterdocs payload commit ``EFFECTIVE_ARCHITECTURE_TAG`` resolves to (baseline).
@@ -122,7 +122,7 @@ PLATFORM_CARRIER_CONTRACT_VERSION: Final[str] = '1.0'
 #: Exact packaged schema file count.
 RESOURCE_SCHEMA_COUNT: Final[int] = 13
 #: Exact packaged fixture-tree file count (FIXTURE-MANIFEST.json plus 279 governed fixtures).
-RESOURCE_FIXTURE_TREE_COUNT: Final[int] = 284
+RESOURCE_FIXTURE_TREE_COUNT: Final[int] = 289
 #: A Direction's durable content row cap: the canonical JSON object
 #: ``{"editableParts": [...]}`` (``to_canonical_json``) is at most this many UTF-8
 #: bytes. Not expressible in JSON Schema, so the codec enforces it.
@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = 'e21095c774684a006f9382a5df20bcbdc7fa108d56302982783187ad57026493'
+RESOURCE_INVENTORY_DIGEST: Final[str] = 'bcfc7ebfcb4d56871aefda3124393d5644db1236989d77f05db7f2398004fe14'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -181,7 +181,7 @@ BRIDGE_SNAPSHOT_ITEM_KINDS: Final[tuple[str, ...]] = (
     'tool_call',
 )
 
-#: The closed v1 initial Chat command registry (commands.schema.json ChatCommandName), 34 members.
+#: The closed v1 initial Chat command registry (commands.schema.json ChatCommandName), 35 members.
 CHAT_COMMAND_NAMES: Final[tuple[str, ...]] = (
     'CreateConversation',
     'CreateScopedConversation',
@@ -208,6 +208,7 @@ CHAT_COMMAND_NAMES: Final[tuple[str, ...]] = (
     'SubmitSteeringInput',
     'ReviewDecision',
     'SubmitHumanInput',
+    'RevokeToolReview',
     'InvokeTool',
     'InvokeApp',
     'StartWorkflow',

@@ -497,9 +497,20 @@ def _resolve(
     reader: _Reader,
     request: ChatSnapshotInput | None = None,
     store: _Store | None = None,
+    project: Any = None,
 ) -> Mapping[str, Any]:
     monkeypatch.setattr(chat_snapshot, "read_conversation_snapshot_inputs", reader)
     (_Store() if store is None else store).install(monkeypatch)
+    # Every other read is served from the modelled rows above; these tests are about the
+    # snapshot's SHAPE, and the empty in-memory connection holds no runtime-run table to
+    # read. The projection route has its own tests against a real migrated database
+    # (`test_chat_snapshot_run_projection.py`); here a branch with no admitted Run is the
+    # absence those documents already describe.
+    monkeypatch.setattr(
+        chat_snapshot,
+        "project_job_run",
+        project if project is not None else (lambda *args, **kwargs: None),
+    )
     connection = sqlite3.connect(":memory:")
     try:
         return chat_snapshot.resolve_chat_snapshot(
@@ -665,6 +676,71 @@ def test_a_complete_snapshot_conforms_to_the_frozen_contract_schemas(
         )
         == []
     )
+
+
+def test_the_run_projection_is_the_frozen_contract_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B2 D2: the route's output is a governed document, and the reader's absence is stated.
+
+    Validated against the exact canonical `$defs` rather than against the resolver's own
+    opinion of what it emitted, so a member the route invents fails here instead of in a
+    consumer. The second job has no admitted Run, and its absence is what the contract
+    says an absent projection means -- not an empty one.
+    """
+    from omnivia_core_runtime.service.chat_turn_run_projection import RunAttempts
+
+    def fake(connection: Any, *, workspace_id: str, generation_job_id: str):
+        del connection, workspace_id
+        if generation_job_id != JOB_1:
+            return None
+        return generation_job_id, RunAttempts(
+            run_id="run-snapshot-1",
+            items=((ATTEMPT_1, "turn-snapshot-1"), (ATTEMPT_2, None)),
+            truncated=False,
+            state="covered",
+        )
+
+    wire = _resolve(monkeypatch, _Reader(_inputs()), project=fake)
+
+    projections = wire["snapshot"]["runProjections"]
+    assert [entry["generationJobId"] for entry in projections] == [JOB_1]
+    assert "runProjectionsTruncated" not in wire["snapshot"]
+    assert (
+        _schema_errors(
+            "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/RunProjection",
+            projections[0],
+        )
+        == []
+    )
+    assert (
+        _schema_errors(
+            f"{_QUERIES_SCHEMA_ID}#/$defs/ConversationSnapshotResult", wire["snapshot"]
+        )
+        == []
+    )
+
+
+def test_a_run_projection_truncated_by_its_own_bound_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bounded array a consumer cannot tell from a complete one is the defect this names."""
+    from omnivia_core_runtime.service.chat_turn_run_projection import RunAttempts
+
+    def fake(connection: Any, *, workspace_id: str, generation_job_id: str):
+        del connection, workspace_id
+        return generation_job_id, RunAttempts(
+            run_id="run-" + generation_job_id,
+            items=((ATTEMPT_1, None),),
+            truncated=False,
+            state="covered",
+        )
+
+    monkeypatch.setattr(chat_snapshot, "RUN_PROJECTION_MAX", 1)
+    wire = _resolve(monkeypatch, _Reader(_inputs()), project=fake)
+
+    assert len(wire["snapshot"]["runProjections"]) == 1
+    assert wire["snapshot"]["runProjectionsTruncated"] is True
 
 
 def test_a_forked_and_archived_branch_carries_its_optional_provenance(

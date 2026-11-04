@@ -23,14 +23,12 @@ CONV = manifest.CONVERSATION_ID
 MSG = manifest.TRIGGER_MESSAGE_ID
 
 
-@pytest.fixture
-def sealed(tmp_path: Path) -> Iterator[manifest.m1.Owned]:
-    path = tmp_path / "ws.sqlite"
-    materialise_phase0_baseline(path)
-    manifest.m1.bootstrap_and_migrate(path, workspace_id=WS)
-    holder = manifest.m1.take_ownership(path)
-    # A real attempt to link: the link's foreign key is the attempt row itself.
-    manifest.seed_running_attempt(holder)
+def prepare_admission(holder: manifest.m1.Owned, *, audit_ref: str = "audit-run") -> None:
+    """The audit event and the sealed plan admission needs on an already-seeded workspace.
+
+    Shared with the other suites that drive a real admitted Run, so the two rows a test
+    needs are written one way rather than three slightly different ways.
+    """
     with fenced_transaction(
         holder.connection, holder.identity, workspace_id=WS,
         fencing_generation=holder.generation,
@@ -40,17 +38,28 @@ def sealed(tmp_path: Path) -> Iterator[manifest.m1.Owned]:
             "(audit_ref, workspace_id, principal_id, operation, purpose, request_id, "
             "correlation_id, trace_id, granted_authority_json, outcome_class, "
             "error_code, recorded_at_us) "
-            "VALUES ('audit-run', ?, 'actor', 'chat.command', 'pilot', 'audit-run', "
-            "'audit-run', 'audit-run', '[]', 'succeeded', NULL, ?)",
-            (WS, manifest.BASE_US),
+            "VALUES (?, ?, 'actor', 'chat.command', 'pilot', ?, "
+            "?, ?, '[]', 'succeeded', NULL, ?)",
+            (audit_ref, WS, audit_ref, audit_ref, audit_ref, manifest.BASE_US),
         )
     with workflow_writer(
         holder.connection, holder.identity, workspace_id=WS,
         fencing_generation=holder.generation,
     ) as writer:
         writer.seal_plan(
-            chat_turn_plan(), sealed_at_us=manifest.BASE_US, audit_ref="audit-run"
+            chat_turn_plan(), sealed_at_us=manifest.BASE_US, audit_ref=audit_ref
         )
+
+
+@pytest.fixture
+def sealed(tmp_path: Path) -> Iterator[manifest.m1.Owned]:
+    path = tmp_path / "ws.sqlite"
+    materialise_phase0_baseline(path)
+    manifest.m1.bootstrap_and_migrate(path, workspace_id=WS)
+    holder = manifest.m1.take_ownership(path)
+    # A real attempt to link: the link's foreign key is the attempt row itself.
+    manifest.seed_running_attempt(holder)
+    prepare_admission(holder)
     yield holder
     holder.connection.close()
 

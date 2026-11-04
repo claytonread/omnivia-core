@@ -16,7 +16,7 @@
         "SelectConversationPath", "SetDefaultConversationPath",
         "StageAttachment", "RemoveStagedAttachment",
         "RespondToWorkRequest", "SubmitSteeringInput",
-        "ReviewDecision", "SubmitHumanInput",
+        "ReviewDecision", "SubmitHumanInput", "RevokeToolReview",
         "InvokeTool", "InvokeApp", "StartWorkflow", "StartAgentRun",
         "ReviseArtifact", "PlaceArtifactVersion",
         "CreateConversationShare", "ExportConversation", "SetMessageFeedback"
@@ -596,6 +596,34 @@
         "targetResourceRevision": { "type": ["integer", "null"], "minimum": 0, "description": "The resource revision the reviewer was shown, or null. Non-negative, per 0071's CHECK." },
         "currentResourceRevision": { "type": "integer", "minimum": 0, "description": "Optional. The caller's current revision, which refuses a Review of a resource that has moved since it was shown." },
         "auditRef": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Optional caller-supplied audit reference, stored verbatim." }
+      }
+    },
+    "RevokeToolReviewRequest": {
+      "title": "RevokeToolReviewRequest",
+      "description": "D6: withdraws one recorded Review approval, as its own append-only fact. Mirrors `service/chat_tool_review.revoke_tool_review` argument for argument. A DENIAL refuses a pending request and is `ReviewDecision`'s `denied`; this withdraws an authorisation that was already given, after the fact, and leaves the decision itself untouched. `expectedAuthorisedVersion` is the request version the approval was made against, so a withdrawal aimed at a superseded authorisation is refused rather than applied to whatever the wait says now. Deliberately NO `conversationId`: the wait row names its own conversation, and a second statement of it would admit a disagreement nobody could resolve. `reasonCode`, where present, is a code from a bounded lower-case vocabulary -- never free prose, because prose written by a caller would reach a reviewer as though an authority had said it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "commandId", "expectedAuthorisedVersion", "protocolVersion", "waitId", "workspaceId"],
+      "properties": {
+        "protocolVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ProtocolVersion" },
+        "commandId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/CommandId" },
+        "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+        "waitId": {
+          "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId",
+          "description": "The wait whose approval is withdrawn. It must name a recorded `approved` decision; a pending wait is refused by `ReviewDecision`'s denial instead."
+        },
+        "expectedAuthorisedVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The wait request version the approval was made against. A withdrawal naming another version is refused as stale, never applied to the current one."
+        },
+        "reasonCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_.-]+$"
+        }
       }
     },
     "SubmitHumanInputRequest": {

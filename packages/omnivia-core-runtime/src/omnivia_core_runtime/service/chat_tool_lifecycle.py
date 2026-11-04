@@ -18,8 +18,11 @@ from typing import Any, Final
 
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError, to_canonical_json
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
-from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.service.chat_tool_ledger import record_tool_lifecycle_state
+from omnivia_core_runtime.service.chat_turn_run_admission import (
+    link_attempt_to_run_once,
+)
+from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.connection import StorageError
 
 __all__ = [
@@ -346,6 +349,20 @@ def open_chat_turn(
             turn_id=turn_id,
             created_at_us=now_us,
             updated_at_us=now_us,
+        )
+        # B2 D2: the turn opening is when an attempt's Run membership first becomes
+        # observable, and it is written in the turn's own transaction so a running attempt is
+        # linked the instant it starts -- a projection that only learned about attempts after
+        # they ended could never show work in flight. A job with no admitted Run links
+        # nothing (the invariant is prospective); a replayed open finds the same link and
+        # writes nothing.
+        link_attempt_to_run_once(
+            connection,
+            workspace_id=workspace_id,
+            generation_job_id=generation_job_id,
+            generation_attempt_id=generation_attempt_id,
+            turn_id=turn_id,
+            linked_at_us=now_us,
         )
     opened = chat.read_chat_turn(connection, workspace_id=workspace_id, turn_id=turn_id)
     if opened is None:  # pragma: no cover - transaction above just committed it

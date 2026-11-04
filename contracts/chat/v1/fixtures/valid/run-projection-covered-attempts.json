@@ -1,0 +1,16 @@
+{
+  "runId": "run-0001",
+  "generationJobId": "job-0002",
+  "state": "covered",
+  "truncated": false,
+  "attempts": [
+    {
+      "generationAttemptId": "attempt-0001",
+      "turnId": "turn-0001"
+    },
+    {
+      "generationAttemptId": "attempt-0002",
+      "turnId": "turn-0002"
+    }
+  ]
+}

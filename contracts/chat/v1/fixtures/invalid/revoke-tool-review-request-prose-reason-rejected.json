@@ -1,0 +1,9 @@
+{
+  "protocolVersion": "3.0",
+  "commandId": "command-revoke-0001",
+  "workspaceId": "ws-0001",
+  "actorId": "actor-reviewer-0001",
+  "waitId": "wait-0001",
+  "expectedAuthorisedVersion": 1,
+  "reasonCode": "the reviewer changed their mind"
+}

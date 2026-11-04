@@ -766,6 +766,17 @@
       "sha256": "4e00bbbd49ee5814fab46c4f8d458ae7d47ff3e09def109385c95a5a59d08768",
       "introduced_commit": "faf69ee714e73647b4136d573fe5257e80591e3f",
       "accepted_commit": null
+    },
+    {
+      "number": 87,
+      "filename": "0087_chat_review_provenance_revocation.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 86,
+      "sha256": "f10358a9370194a4c93bfb1da7b61e1862f169c27c20407bd111bad73e4ae076",
+      "introduced_commit": "PENDING",
+      "accepted_commit": null
     }
   ]
 }

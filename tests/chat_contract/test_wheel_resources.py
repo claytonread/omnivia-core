@@ -206,7 +206,7 @@ def test_the_installed_package_reports_the_governed_contract_identity(
     assert installed_report["approval_id"] == "GOV-CHAT-RUNTIME-CONTRACT-V1-APPROVAL-001"
     # 30 -> 32: C8's ReviewDecision and SubmitHumanInput; 33: SetMessageFeedback.
     # Proved out of the INSTALLED artifact rather than the source tree.
-    assert installed_report["command_count"] == 34  # + ResumeQueue (R151.D3)
+    assert installed_report["command_count"] == 35  # + ResumeQueue (R151.D3) + RevokeToolReview (D6)
 
 
 def test_the_packaged_schemas_import_from_the_installed_artifact(
@@ -221,7 +221,7 @@ def test_every_packaged_fixture_survives_packaging_byte_for_byte(
 ) -> None:
     digests = installed_report["digests"]
     assert isinstance(digests, dict)
-    assert installed_report["fixture_count"] == 283
+    assert installed_report["fixture_count"] == 288
     for relative, digest in digests.items():
         source = CANONICAL_ROOT / "fixtures" / relative
         assert digest == hashlib.sha256(source.read_bytes()).hexdigest(), relative
@@ -230,7 +230,7 @@ def test_every_packaged_fixture_survives_packaging_byte_for_byte(
 def test_the_packaged_manifest_declares_the_governed_counts(
     installed_report: dict[str, object]
 ) -> None:
-    assert installed_report["manifest_counts"] == {"total": 283, "valid": 108, "invalid": 175}
+    assert installed_report["manifest_counts"] == {"total": 288, "valid": 110, "invalid": 178}
 
 
 def test_the_installed_bounded_codec_still_works(installed_report: dict[str, object]) -> None:

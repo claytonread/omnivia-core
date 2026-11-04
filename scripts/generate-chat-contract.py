@@ -4,8 +4,8 @@
 #
 # Source of truth:
 #   contracts/chat/v1/schemas/*.schema.json (13 files)
-#   contracts/chat/v1/fixtures/**           (280 files: FIXTURE-MANIFEST.json
-#                                             plus 283 governed fixtures)
+#   contracts/chat/v1/fixtures/**           (285 files: FIXTURE-MANIFEST.json
+#                                             plus 288 governed fixtures)
 # Approved BASELINE provenance (the governance decision this tree started from;
 # NOT a claim that this tree's bytes are that approved copy -- they are a
 # `review-candidate` that has been widened since, and is neither Approved,
@@ -23,7 +23,7 @@
 # Regenerate: python scripts/generate-chat-contract.py
 # Verify:     python scripts/generate-chat-contract.py --check
 #
-# This never reads the Masterdocs checkout: the 13 schemas and 271 fixture
+# This never reads the Masterdocs checkout: the 13 schemas and 276 fixture
 # files under contracts/chat/v1 are this repository's own checked-in review
 # candidate (the approved baseline bytes plus the authorized widenings below),
 # and are the only source this script reads.
@@ -491,6 +491,58 @@
 #     `reasoning.summary` consumer, so this is not a declaration without a path.
 #     `ProviderEventType` is an additive-decode point by the contract's own rule:
 #     an older strict reader resnapshots instead of guessing at the new event.
+#   queries.schema.json -- the B2 D2 work projection (owner resolution, 4 November
+#     2026). One new $def, `RunProjection`: the bounded, read-only view of ONE
+#     admitted chat execution -- `runId`, the `generationJobId` that performs it,
+#     `attempts` (maxItems 64, typed by the second new $def `RunAttemptProjection`),
+#     `truncated`, and a closed `state` of `covered` / `empty` / `unavailable`.
+#     `ConversationSnapshotResult` gains two optional members typed by it:
+#     `runProjections` (maxItems 64, ordered by the job's createdAt then jobId,
+#     then runId -- the same stable order `generationJobs` already states) and
+#     `runProjectionsTruncated`. The three-state vocabulary is the point: `empty`
+#     is a Run that has started nothing, `unavailable` is a Run whose job recorded
+#     attempts the link does not cover, and a reader that collapsed the second into
+#     the first would report an unrecorded execution as a finished one. The new
+#     $def's `allOf` refuses `covered` with no attempt, the same contradiction the
+#     runtime object refuses at construction. Identity only: the Run's binding,
+#     policy, budget and definition are admission facts addressed by digest, and
+#     `WorkProjection` (generation.schema.json) remains the separate
+#     display-state record it already was, so no consumer has to choose between
+#     two meanings of one name. Optional and compatible: every document that
+#     validated before still validates and no existing fixture is invalidated.
+#     Three governed fixtures accompany it: one valid (two attempts, each naming
+#     its turn) and two invalid (`state: "partial"`, and `covered` with an empty
+#     attempt list). Counts move 283 -> 286 (valid 108 -> 109, invalid 175 -> 177)
+#     and the tree 284 -> 287.
+#   queries.schema.json#/$defs/ToolCallProjection.review and
+#     commands.schema.json -- D6 (owner resolution, 4 November 2026): requester
+#     provenance, revocation as its own fact, and an uncertain outcome that stays
+#     independent of permission. Three additions to `review`, and they are all
+#     OPTIONAL so every document that validated before still validates:
+#       `requester` -- `{kind, actorId}`, the party that actually requested the
+#         operation: `human`, `agent`, `automation` or `system`, or `unrecorded` for
+#         a row written before provenance existed. The wait already stored the
+#         requester's actor id; what was missing was WHAT it is, and the deciding
+#         actor is never a substitute for it.
+#       `revocation` -- the recorded withdrawal of the approval beside it, naming
+#         the exact authorisation it took back: scope (`call`, the only member),
+#         the authorisation revision, the actor whose authority was withdrawn, who
+#         withdrew it, when, and an optional reason CODE (never prose).
+#       `validity` -- widens by `revoked`, and an `allOf` binds the two directions:
+#         a `revocation` always means `revoked`, and `revoked` always carries one.
+#         A withdrawn authorisation is not permission and is not a denial -- the
+#         wait was approved and then taken back -- so presenting it as `current`,
+#         `stale` or as a refusal would each be a different false statement.
+#     `RevokeToolReview` joins the closed `ChatCommandName`, with the new
+#     `RevokeToolReviewRequest` $def: `waitId`, `expectedAuthorisedVersion` (the
+#     request version the APPROVAL was made against, not the wait's current
+#     version) and an optional `reasonCode`. `ReviewDecision`'s `denied` still
+#     refuses a PENDING request; this withdraws one that was already given, and
+#     the decision row stays immutable because the two facts are different
+#     moments. Two governed fixtures accompany it (one valid, one invalid -- the
+#     invalid one is a prose reason, which no schema nor table admits). Counts
+#     move 286 -> 288 (valid 109 -> 110, invalid 177 -> 178) and the tree
+#     287 -> 289.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -576,10 +628,10 @@ PROTOCOL_VERSION = "3.0"
 PROTOCOL_MAJOR = "3"
 
 EXPECTED_SCHEMA_COUNT = 13
-EXPECTED_FIXTURE_TREE_COUNT = 284  # FIXTURE-MANIFEST.json + 283 governed fixtures
-EXPECTED_FIXTURE_CASE_COUNT = 283
-EXPECTED_FIXTURE_VALID_COUNT = 108
-EXPECTED_FIXTURE_INVALID_COUNT = 175
+EXPECTED_FIXTURE_TREE_COUNT = 289  # FIXTURE-MANIFEST.json + 288 governed fixtures
+EXPECTED_FIXTURE_CASE_COUNT = 288
+EXPECTED_FIXTURE_VALID_COUNT = 110
+EXPECTED_FIXTURE_INVALID_COUNT = 178
 
 #: A Direction's durable content row is capped at 16384 bytes (migration 0069
 #: `content_json`). The cap applies to the canonical JSON object
@@ -595,7 +647,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "e21095c774684a006f9382a5df20bcbdc7fa108d56302982783187ad57026493"
+    "bcfc7ebfcb4d56871aefda3124393d5644db1236989d77f05db7f2398004fe14"
 )
 
 
@@ -1069,7 +1121,7 @@ def render_generated_module(
 #
 # Source of truth:
 #   contracts/chat/v1/schemas/*.schema.json (13 files)
-#   contracts/chat/v1/fixtures/**           (280 files)
+#   contracts/chat/v1/fixtures/**           (285 files)
 # Approved BASELINE provenance (the governance decision this tree started from;
 # NOT a claim that these bytes are the approved copy -- they are a
 # `review-candidate`, neither Approved, Published nor Effective):

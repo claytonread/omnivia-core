@@ -22,7 +22,6 @@ from typing import Any, Final
 from omnivia_core.contracts.v1.generated import is_open_code
 from omnivia_core_runtime.storage import chat
 
-
 _TERMINAL_GENERATION_EVENTS: Final = frozenset(
     {"chat.generation.succeeded", "chat.generation.failed", "chat.generation.cancelled"}
 )

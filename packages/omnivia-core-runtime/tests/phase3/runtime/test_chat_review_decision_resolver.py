@@ -156,6 +156,7 @@ def _open_review(owned: Any, *, wait_id: str = WAIT_ID, revision: int = 7) -> An
         tool=REVIEW_TOOL,
         wait_id=wait_id,
         requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         # The AUTHENTICATED principal, because the resolver holds `actorId` to
         # it and the library holds the decision to this policy. A test that
         # named a different reviewer would fail for the wrong reason.
@@ -255,6 +256,7 @@ def test_a_human_input_answer_reaches_the_library_the_same_way(holder: Any) -> N
         conversation_id=manifest.CONVERSATION_ID,
         wait_id="wait-c8-human",
         requester_actor_id="actor-core-chat",
+        requester_kind="agent",
         authorised_responder_policy={"actorId": PRINCIPAL},
         prompt={
             "promptId": "choose-branch",
@@ -366,3 +368,107 @@ def test_a_required_target_field_must_be_stated_even_when_null(holder: Any) -> N
     response = _dispatch(holder, _review_command(open_wait, targetActionDigest=None))
     assert isinstance(response, ErrorResponseEnvelope), response
     assert response.error.code == "conflict"
+
+
+# --- D6: RevokeToolReview behind the same seam ---------------------------------------
+
+
+def _revoke_command(open_wait: Any, **extra: Any) -> dict[str, Any]:
+    """A withdrawal naming the revision the APPROVAL was made against."""
+    command: dict[str, Any] = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "commandId": "cmd-c8-revoke",
+        "workspaceId": WORKSPACE_ID,
+        "actorId": PRINCIPAL,
+        "waitId": open_wait.wait_id,
+        "expectedAuthorisedVersion": open_wait.version,
+    }
+    command.update(extra)
+    return command
+
+
+def _dispatch_revoke(
+    holder: Any,
+    command: Mapping[str, Any],
+    *,
+    idempotency_key: str | None = None,
+) -> Any:
+    return _dispatch(
+        holder,
+        command,
+        command_name="RevokeToolReview",
+        idempotency_key=(
+            str(command["commandId"]) if idempotency_key is None else idempotency_key
+        ),
+    )
+
+
+def test_a_revocation_reaches_the_library_and_leaves_the_approval_alone(holder: Any) -> None:
+    _open_review(holder)
+    before = _wait(holder)
+    approved = _dispatch(holder, _review_command(before))
+    assert isinstance(approved, SuccessResponseEnvelope), approved
+
+    value = _revoke_command(before)
+    response = _dispatch_revoke(holder, value)
+    assert isinstance(response, SuccessResponseEnvelope), response
+
+    revocations = holder.connection.execute(
+        "SELECT wait_id, revoked_by_actor_id, authorised_actor_id, authorised_version "
+        "FROM omnivia_chat_tool_review_revocations"
+    ).fetchall()
+    assert revocations == [(before.wait_id, PRINCIPAL, PRINCIPAL, before.version)]
+    # The approval itself is untouched: same decision, same deciding actor, and the wait
+    # has not moved again. The two facts are different moments, and both are kept.
+    after = _wait(holder)
+    assert (after.decision, after.decided_by_actor_id, after.version) == (
+        "approved",
+        PRINCIPAL,
+        before.version + 1,
+    )
+
+
+def test_a_revocation_of_a_pending_wait_is_a_conflict(holder: Any) -> None:
+    _open_review(holder)
+    response = _dispatch_revoke(holder, _revoke_command(_wait(holder)))
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "conflict"
+    assert holder.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_chat_tool_review_revocations"
+    ).fetchone() == (0,)
+
+
+def test_a_revocations_idempotency_key_must_be_its_command_id(holder: Any) -> None:
+    _open_review(holder)
+    before = _wait(holder)
+    _dispatch(holder, _review_command(before))
+    response = _dispatch_revoke(
+        holder, _revoke_command(before), idempotency_key="cmd-c8-something-else"
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "invalid_request"
+    assert holder.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_chat_tool_review_revocations"
+    ).fetchone() == (0,)
+
+
+def test_a_revocation_actor_other_than_the_principal_is_refused(holder: Any) -> None:
+    _open_review(holder)
+    before = _wait(holder)
+    _dispatch(holder, _review_command(before))
+    response = _dispatch_revoke(
+        holder, _revoke_command(before, actorId="actor-someone-else")
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "invalid_request"
+
+
+def test_a_revocation_reason_that_is_prose_is_malformed(holder: Any) -> None:
+    _open_review(holder)
+    before = _wait(holder)
+    _dispatch(holder, _review_command(before))
+    response = _dispatch_revoke(
+        holder, _revoke_command(before, reasonCode="I changed my mind")
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "invalid_request"

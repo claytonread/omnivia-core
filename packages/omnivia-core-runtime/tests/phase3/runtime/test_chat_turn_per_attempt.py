@@ -1,5 +1,4 @@
 """One Turn per Attempt that runs (A4 finding 2).
-
 The extractor found turns opened only where a provider tool call was recorded, so a
 text-only generation had no turn at all and turn-level measurement covered a subset of the
 generations it claimed to measure. A turn is the assistant turn an attempt produces, so it
@@ -18,16 +17,25 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import test_chat_request_manifest as base
+from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service.chat_generation_executor import (
     ChatGenerationExecutor,
     GenerationExecutorConfig,
 )
+from omnivia_core_runtime.service.chat_turn_run_admission import (
+    admit_chat_turn_run,
+    links_for_run,
+)
+from omnivia_core_runtime.service.chat_turn_run_projection import project_job_run
+from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
+from omnivia_core_runtime.storage.workflow_runs import workflow_writer
 from test_chat_direction_continuation import Scripted, play, run, steer
 
 m1 = base.m1
@@ -189,3 +197,109 @@ def test_an_attempt_that_never_reached_a_provider_opens_no_turn(
     assert status is not None and status.state == "retryable", (
         "provider-unavailable retries"
     )
+
+
+# --- B2 D2: the continuation boundary links both attempts to the ONE Run -----------------
+
+
+@pytest.fixture
+def admitted(seeded: m1.Owned) -> m1.Owned:
+    """The same generation, with one Run admitted for its job before anything runs."""
+    with fenced_transaction(
+        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+    ):
+        seeded.connection.execute(
+            "INSERT INTO omnivia_application_audit_events "
+            "(audit_ref, workspace_id, principal_id, operation, purpose, request_id, "
+            "correlation_id, trace_id, granted_authority_json, outcome_class, "
+            "error_code, recorded_at_us) "
+            "VALUES ('audit-turn-link', ?, 'actor', 'chat.command', 'pilot', "
+            "'audit-turn-link', 'audit-turn-link', 'audit-turn-link', '[]', "
+            "'succeeded', NULL, ?)",
+            (WORKSPACE_ID, base.BASE_US),
+        )
+    with workflow_writer(
+        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+    ) as writer:
+        writer.seal_plan(
+            chat_turn_plan(), sealed_at_us=base.BASE_US, audit_ref="audit-turn-link"
+        )
+    admit_chat_turn_run(
+        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation, conversation_id=base.CONVERSATION_ID,
+        trigger_message_id=base.TRIGGER_MESSAGE_ID, job_id=base.JOB_ID,
+        claim_id="claim-turn-link", principal_id="principal-1",
+        idempotency_key="idem-turn-link", request_digest="sha256:" + "a" * 64,
+        audit_ref="audit-turn-link", now_us=base.BASE_US, plan=chat_turn_plan(),
+    )
+    return seeded
+
+
+def _run_id(holder: m1.Owned) -> str:
+    rows = holder.connection.execute("SELECT run_id FROM omnivia_runtime_runs").fetchall()
+    assert len(rows) == 1
+    return str(rows[0][0])
+
+
+def test_the_continuation_boundary_links_every_attempt_of_the_chain_to_one_run(
+    admitted: m1.Owned,
+) -> None:
+    """The invariant, through the real executor rather than through the link writer's shape.
+
+    A continuation stages a successor attempt and settles the predecessor as `continued` at
+    that boundary. Both must end up on the SAME Run -- the predecessor written at settlement
+    with the turn the boundary just closed, the successor when its own turn opened -- or the
+    projection would show an execution that changes identity mid-flight.
+    """
+    run_id = _run_id(admitted)
+    run(
+        admitted,
+        Scripted(play("first", before_finish=steer(admitted)), play("second")),
+    )
+
+    chain = links_for_run(admitted.connection, workspace_id=WORKSPACE_ID, run_id=run_id)
+    staged = attempts(admitted)
+    assert len(staged) == 2
+    assert {attempt_id for attempt_id, _turn_id in chain} == {
+        attempt.generation_attempt_id for attempt in staged
+    }
+    # Every link names the turn that attempt opened -- the predecessor's own turn, not the
+    # successor's, which is what tells a reader which attempt a turn ran under.
+    opened = {turn.generation_attempt_id: turn.turn_id for turn in turns(admitted)}
+    assert dict(chain) == opened
+    # And the read side agrees: one covered Run over the whole chain.
+    projected = project_job_run(
+        admitted.connection, workspace_id=WORKSPACE_ID, generation_job_id=base.JOB_ID
+    )
+    assert projected is not None
+    _job_id, view = projected
+    assert (view.run_id, view.state, view.truncated) == (run_id, "covered", False)
+    assert {attempt_id for attempt_id, _turn_id in view.items} == set(opened)
+
+
+def test_a_running_attempt_is_linked_while_it_is_still_running(
+    admitted: m1.Owned,
+) -> None:
+    """The link is not a post-mortem: work in flight is visible to the projection.
+
+    Observed from inside the provider stream, before its terminal event, so what is read is
+    the state of a RUNNING attempt. Without this, a Run could only ever report attempts that
+    had already ended, and "this execution is running" would have nothing to show.
+    """
+    during: list[list[tuple[Any, ...]]] = []
+
+    def observe() -> None:
+        during.append(
+            admitted.connection.execute(
+                "SELECT generation_attempt_id, turn_id FROM omnivia_chat_turn_run_links"
+            ).fetchall()
+        )
+
+    run(admitted, Scripted(play("hello", before_finish=observe)))
+
+    assert len(during) == 1
+    (attempt_id, turn_id), = during[0]
+    assert attempt_id == attempts(admitted)[0].generation_attempt_id
+    assert turn_id == turns(admitted)[0].turn_id
