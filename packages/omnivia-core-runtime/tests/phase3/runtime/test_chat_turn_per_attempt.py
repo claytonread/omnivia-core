@@ -21,21 +21,17 @@ from typing import Any
 
 import pytest
 import test_chat_request_manifest as base
-from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service.chat_generation_executor import (
     ChatGenerationExecutor,
     GenerationExecutorConfig,
 )
 from omnivia_core_runtime.service.chat_turn_run_admission import (
-    admit_chat_turn_run,
     links_for_run,
 )
 from omnivia_core_runtime.service.chat_turn_run_projection import project_job_run
-from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
-from omnivia_core_runtime.storage.workflow_runs import workflow_writer
 from test_chat_direction_continuation import Scripted, play, run, steer
 
 m1 = base.m1
@@ -204,36 +200,12 @@ def test_an_attempt_that_never_reached_a_provider_opens_no_turn(
 
 @pytest.fixture
 def admitted(seeded: m1.Owned) -> m1.Owned:
-    """The same generation, with one Run admitted for its job before anything runs."""
-    with fenced_transaction(
-        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID,
-        fencing_generation=seeded.generation,
-    ):
-        seeded.connection.execute(
-            "INSERT INTO omnivia_application_audit_events "
-            "(audit_ref, workspace_id, principal_id, operation, purpose, request_id, "
-            "correlation_id, trace_id, granted_authority_json, outcome_class, "
-            "error_code, recorded_at_us) "
-            "VALUES ('audit-turn-link', ?, 'actor', 'chat.command', 'pilot', "
-            "'audit-turn-link', 'audit-turn-link', 'audit-turn-link', '[]', "
-            "'succeeded', NULL, ?)",
-            (WORKSPACE_ID, base.BASE_US),
-        )
-    with workflow_writer(
-        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID,
-        fencing_generation=seeded.generation,
-    ) as writer:
-        writer.seal_plan(
-            chat_turn_plan(), sealed_at_us=base.BASE_US, audit_ref="audit-turn-link"
-        )
-    admit_chat_turn_run(
-        seeded.connection, seeded.identity, workspace_id=WORKSPACE_ID,
-        fencing_generation=seeded.generation, conversation_id=base.CONVERSATION_ID,
-        trigger_message_id=base.TRIGGER_MESSAGE_ID, job_id=base.JOB_ID,
-        claim_id="claim-turn-link", principal_id="principal-1",
-        idempotency_key="idem-turn-link", request_digest="sha256:" + "a" * 64,
-        audit_ref="audit-turn-link", now_us=base.BASE_US, plan=chat_turn_plan(),
-    )
+    """The same generation, whose submission the shared fixture already admitted.
+
+    The Run has to exist before the first dispatch now, and `seed_conversation_and_queue`
+    writes it the way the `SubmitMessage` it stands in for would, so this fixture adds no
+    second one -- re-admitting under another claim is refused, which is the point.
+    """
     return seeded
 
 

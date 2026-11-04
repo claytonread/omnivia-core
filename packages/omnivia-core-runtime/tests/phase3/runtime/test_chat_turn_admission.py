@@ -28,6 +28,7 @@ def identity(**overrides: str) -> str:
         "workspace_id": WORKSPACE,
         "conversation_id": CONVERSATION,
         "trigger_message_id": MESSAGE,
+        "generation_job_id": "job-admission-test",
         "plan_hash": chat_turn_plan().content_hash,
     }
     parts.update(overrides)
@@ -40,7 +41,13 @@ def test_the_same_logical_request_admits_the_same_run() -> None:
 
 @pytest.mark.parametrize(
     "field",
-    ["workspace_id", "conversation_id", "trigger_message_id", "plan_hash"],
+    [
+        "workspace_id",
+        "conversation_id",
+        "trigger_message_id",
+        "generation_job_id",
+        "plan_hash",
+    ],
 )
 def test_a_different_request_is_a_different_run(field: str) -> None:
     assert identity(**{field: "other-" + field}) != identity()
@@ -48,7 +55,10 @@ def test_a_different_request_is_a_different_run(field: str) -> None:
 
 def test_the_binding_names_every_artifact_by_its_own_address() -> None:
     plan = chat_turn_plan()
-    binding = chat_turn_binding(plan, bound_at_us=1_700_000_000_000_000, policy=B2_PILOT_V1)
+    binding = chat_turn_binding(
+        plan, run_id="run-admission-test", bound_at_us=1_700_000_000_000_000,
+        policy=B2_PILOT_V1,
+    )
     profile = b2_pilot_profile()
     entry = builtin(CHAT_TURN_COMPONENT_ID, "1.0.0")
     assert entry is not None
@@ -65,7 +75,9 @@ def test_the_binding_names_every_artifact_by_its_own_address() -> None:
 
 
 def test_the_resource_snapshot_binds_the_policy_bounds_not_infrastructure() -> None:
-    binding = chat_turn_binding(chat_turn_plan(), bound_at_us=1, policy=B2_PILOT_V1)
+    binding = chat_turn_binding(
+        chat_turn_plan(), run_id="run-admission-test", bound_at_us=1, policy=B2_PILOT_V1
+    )
     (snapshot,) = binding["resourceBindingSnapshots"]
     assert snapshot["resourceRequirementId"] == B2_PILOT_BOUNDS_REQUIREMENT
     assert snapshot["snapshotDigest"] == f"sha256:{B2_PILOT_V1.digest()}"
@@ -75,9 +87,12 @@ def test_the_resource_snapshot_binds_the_policy_bounds_not_infrastructure() -> N
 
 def test_a_different_policy_changes_the_bound_binding() -> None:
     plan = chat_turn_plan()
-    first = chat_turn_binding(plan, bound_at_us=1, policy=B2_PILOT_V1)
+    first = chat_turn_binding(
+        plan, run_id="run-admission-test", bound_at_us=1, policy=B2_PILOT_V1
+    )
     second = chat_turn_binding(
-        plan, bound_at_us=1, policy=replace(B2_PILOT_V1, generation_attempts=9)
+        plan, run_id="run-admission-test", bound_at_us=1,
+        policy=replace(B2_PILOT_V1, generation_attempts=9),
     )
     assert second["effectivePolicyDigest"] != first["effectivePolicyDigest"]
     assert second["resourceBindingSnapshots"] != first["resourceBindingSnapshots"]

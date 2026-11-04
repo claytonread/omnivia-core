@@ -19,12 +19,14 @@ from typing import Any
 
 import pytest
 import test_application_audit_idempotency_migration as m1
+from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service.chat_generation import claim_queued_generation
 from omnivia_core_runtime.service.chat_generation_executor import (
     ChatGenerationExecutor,
     GenerationExecutorConfig,
 )
+from omnivia_core_runtime.service.chat_turn_run_admission import admit_chat_generation
 from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.migrations import (
     load_migrations,
@@ -127,7 +129,7 @@ def _message(
     )
 
 
-def seed_conversation_and_queue(holder: m1.Owned) -> None:
+def seed_conversation_and_queue(holder: m1.Owned, *, admit: bool = True) -> None:
     with writer(holder) as w:
         w.append_conversation(
             conversation_id=CONVERSATION_ID,
@@ -214,6 +216,12 @@ def seed_conversation_and_queue(holder: m1.Owned) -> None:
             created_at_us=BASE_US + 10,
             updated_at_us=BASE_US + 10,
         )
+    # The submission this fixture stands in for is ADMITTED here, not at the claim: a real
+    # `chat.command` writes the audit event, the claim and the Run in the transaction that
+    # commits the job, so a fixture that writes the queue row directly owes the same rows.
+    # `admit=False` is for the suites that test admission itself, which must start without it.
+    if admit:
+        admit_seeded_generation(holder)
 
 
 def _config(**overrides: Any) -> GenerationExecutorConfig:
@@ -320,8 +328,88 @@ def _manifest_body() -> dict[str, Any]:
     }
 
 
-def seed_running_attempt(holder: m1.Owned) -> None:
-    seed_conversation_and_queue(holder)
+#: The idempotency key the seeded `EnqueueMessage` row was written with. A command's claim
+#: carries this key, and so does the generation job opened for it.
+QUEUE_KEY = "manifest-idem-1"
+
+
+def seed_command_claim(holder: m1.Owned, *, key: str = QUEUE_KEY) -> tuple[str, str]:
+    """The audit event and idempotency claim a `chat.command` writes before its callback.
+
+    A fixture that seeds a queue row directly stands in for the command that would have
+    written them; without these two rows a generation has no admitted submission and the
+    executor now refuses it, which is the rule rather than an inconvenience.
+    """
+    audit_ref = f"audit-{key}"
+    claim_id = f"claim-{key}"
+    with fenced_transaction(
+        holder.connection,
+        holder.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=holder.generation,
+    ):
+        holder.connection.execute(
+            "INSERT INTO omnivia_application_audit_events "
+            "(audit_ref, workspace_id, principal_id, operation, purpose, request_id, "
+            "correlation_id, trace_id, granted_authority_json, outcome_class, "
+            "error_code, recorded_at_us) "
+            "VALUES (?, ?, ?, 'chat.command', 'chat.command', ?, ?, ?, '[]', "
+            "'succeeded', NULL, ?)",
+            (audit_ref, WORKSPACE_ID, ACTOR_ID, key, key, key, BASE_US + 12),
+        )
+        holder.connection.execute(
+            "INSERT INTO omnivia_idempotency_claims "
+            "(claim_id, workspace_id, principal_id, operation, idempotency_key, "
+            "request_digest, audit_ref, claimed_at_us) "
+            "VALUES (?, ?, ?, 'chat.command', ?, ?, ?, ?)",
+            (
+                claim_id,
+                WORKSPACE_ID,
+                ACTOR_ID,
+                key,
+                "sha256:" + "0" * 64,
+                audit_ref,
+                BASE_US + 12,
+            ),
+        )
+    return claim_id, audit_ref
+
+
+def admit_seeded_generation(
+    holder: m1.Owned,
+    *,
+    job_id: str = JOB_ID,
+    conversation_id: str = CONVERSATION_ID,
+    trigger_message_id: str = TRIGGER_MESSAGE_ID,
+    key: str = QUEUE_KEY,
+    now_us: int = BASE_US + 15,
+) -> str:
+    """Admit one seeded generation job as one Run, the way its command would have.
+
+    Called by fixtures that bypass the command seam so what they leave behind is what a real
+    submission leaves: a claim, an audit event, the sealed definition and the Run.
+    """
+    claim_id, audit_ref = seed_command_claim(holder, key=key)
+    with fenced_transaction(
+        holder.connection,
+        holder.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=holder.generation,
+    ):
+        return admit_chat_generation(
+            holder.connection,
+            workspace_id=WORKSPACE_ID,
+            claim_id=claim_id,
+            audit_ref=audit_ref,
+            generation_job_id=job_id,
+            conversation_id=conversation_id,
+            trigger_message_id=trigger_message_id,
+            now_us=now_us,
+        )
+
+
+def seed_running_attempt(holder: m1.Owned, *, admit: bool = True) -> None:
+    seed_conversation_and_queue(holder, admit=admit)
     claim_queued_generation(
         holder.connection,
         holder.identity,

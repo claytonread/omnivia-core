@@ -57,8 +57,9 @@ def sealed(tmp_path: Path) -> Iterator[manifest.m1.Owned]:
     materialise_phase0_baseline(path)
     manifest.m1.bootstrap_and_migrate(path, workspace_id=WS)
     holder = manifest.m1.take_ownership(path)
-    # A real attempt to link: the link's foreign key is the attempt row itself.
-    manifest.seed_running_attempt(holder)
+    # A real attempt to link: the link's foreign key is the attempt row itself. The
+    # submission is deliberately NOT admitted here -- this suite is what tests admission.
+    manifest.seed_running_attempt(holder, admit=False)
     prepare_admission(holder)
     yield holder
     holder.connection.close()
@@ -80,7 +81,7 @@ def test_one_turn_admits_one_run_and_a_replay_returns_it(sealed) -> None:
     run_id = admit(sealed)
     assert run_id == admission_identity(
         workspace_id=WS, conversation_id=CONV, trigger_message_id=MSG,
-        plan_hash=chat_turn_plan().content_hash,
+        generation_job_id="job-run-1", plan_hash=chat_turn_plan().content_hash,
     )
     assert sealed.connection.execute(
         "SELECT run_id, definition_kind FROM omnivia_runtime_runs"
@@ -102,11 +103,27 @@ def test_a_replay_returns_the_same_run_and_writes_nothing(sealed) -> None:
     ).fetchone() == (1,)
 
 
-def test_a_different_job_under_the_same_identity_refuses(sealed) -> None:
-    """The identity names the Run; a second admission under it is a replay, not a new one."""
+def test_a_different_job_is_a_different_execution_and_keeps_its_own_run(sealed) -> None:
+    """The job is the submission's identity, so another job is another Run.
+
+    This used to refuse, and refused for the wrong reason: a regeneration is submitted
+    against the same trigger message as the generation it replaces, so an identity built
+    from the message alone made every regeneration a conflict with its own predecessor. The
+    resolution's word is "under its actual generation-job identity", and this is it.
+    """
+    first = admit(sealed)
+    second = admit(sealed, job_id="job-run-2", claim_id="claim-run-2")
+    assert first != second
+    assert sealed.connection.execute(
+        "SELECT COUNT(DISTINCT run_id) FROM omnivia_runtime_runs"
+    ).fetchone() == (2,)
+
+
+def test_a_second_claim_under_one_identity_is_refused(sealed) -> None:
+    """Same identity, different claim: a different submission wearing the first one's name."""
     admit(sealed)
     with pytest.raises(ValueError, match="refusing to re-admit"):
-        admit(sealed, job_id="job-run-2", claim_id="claim-run-2")
+        admit(sealed, claim_id="claim-second-plan")
     assert sealed.connection.execute(
         "SELECT COUNT(*) FROM omnivia_runtime_runs"
     ).fetchone() == (1,)

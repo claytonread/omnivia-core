@@ -28,7 +28,6 @@ from omnivia_core_runtime.service.chat_turn_run_projection import (
 from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.storage import chat as chat_storage
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
-from omnivia_core_runtime.storage.workflow_runs import workflow_writer
 
 WS = manifest.WORKSPACE_ID
 OTHER_WS = "ws-run-projection-other"
@@ -40,47 +39,25 @@ ATTEMPT = manifest.ATTEMPT_ID
 
 @pytest.fixture
 def admitted(tmp_path: Path) -> Iterator[manifest.m1.Owned]:
-    """A real migrated workspace with one admitted Run for the seeded generation job."""
+    """A real migrated workspace whose seeded generation job was admitted by its command.
+
+    `seed_running_attempt` claims the seeded submission, and the fixture it stands in for
+    (`test_chat_request_manifest.seed_conversation_and_queue`) writes the command's claim,
+    audit event and Run first, because a job cannot execute without them.
+    """
     path = tmp_path / "ws.sqlite"
     materialise_phase0_baseline(path)
     manifest.m1.bootstrap_and_migrate(path, workspace_id=WS)
     holder = manifest.m1.take_ownership(path)
     manifest.seed_running_attempt(holder)
-    with fenced_transaction(
-        holder.connection, holder.identity, workspace_id=WS,
-        fencing_generation=holder.generation,
-    ):
-        holder.connection.execute(
-            "INSERT INTO omnivia_application_audit_events "
-            "(audit_ref, workspace_id, principal_id, operation, purpose, request_id, "
-            "correlation_id, trace_id, granted_authority_json, outcome_class, "
-            "error_code, recorded_at_us) "
-            "VALUES ('audit-projection', ?, 'actor', 'chat.command', 'pilot', "
-            "'audit-projection', 'audit-projection', 'audit-projection', '[]', "
-            "'succeeded', NULL, ?)",
-            (WS, manifest.BASE_US),
-        )
-    with workflow_writer(
-        holder.connection, holder.identity, workspace_id=WS,
-        fencing_generation=holder.generation,
-    ) as writer:
-        writer.seal_plan(
-            chat_turn_plan(), sealed_at_us=manifest.BASE_US, audit_ref="audit-projection"
-        )
     yield holder
     holder.connection.close()
 
 
-def _admit(holder: manifest.m1.Owned, *, trigger_message_id: str = MSG,
-           job_id: str = JOB) -> str:
-    return admit_chat_turn_run(
-        holder.connection, holder.identity, workspace_id=WS,
-        fencing_generation=holder.generation, conversation_id=CONV,
-        trigger_message_id=trigger_message_id, job_id=job_id,
-        claim_id="claim-" + job_id, principal_id="principal-1",
-        idempotency_key="idem-" + job_id, request_digest="sha256:" + "a" * 64,
-        audit_ref="audit-projection", now_us=manifest.BASE_US, plan=chat_turn_plan(),
-    )
+def _admitted_run(holder: Any) -> str:
+    rows = holder.connection.execute("SELECT run_id FROM omnivia_runtime_runs").fetchall()
+    assert len(rows) == 1
+    return str(rows[0][0])
 
 
 def _link(holder: manifest.m1.Owned, *, run_id: str, attempt_id: str,
@@ -100,7 +77,7 @@ def _link(holder: manifest.m1.Owned, *, run_id: str, attempt_id: str,
 
 
 def test_a_linked_attempt_is_covered_and_names_its_turn(admitted: Any) -> None:
-    run_id = _admit(admitted)
+    run_id = _admitted_run(admitted)
     _link(admitted, run_id=run_id, attempt_id=ATTEMPT, turn_id="turn-projection-1")
     projected = project_job_run(
         admitted.connection, workspace_id=WS, generation_job_id=JOB
@@ -114,7 +91,7 @@ def test_a_linked_attempt_is_covered_and_names_its_turn(admitted: Any) -> None:
 
 def test_an_attempt_the_link_does_not_cover_is_unavailable_not_empty(admitted: Any) -> None:
     """The job recorded an attempt; the Run covers nothing. That is not "no work"."""
-    run_id = _admit(admitted)
+    run_id = _admitted_run(admitted)
     projected = project_job_run(
         admitted.connection, workspace_id=WS, generation_job_id=JOB
     )
@@ -127,7 +104,17 @@ def test_an_attempt_the_link_does_not_cover_is_unavailable_not_empty(admitted: A
 
 def test_a_run_that_has_started_nothing_is_empty(admitted: Any) -> None:
     # A Run admitted for a job with no attempt rows: admitted, and nothing has begun.
-    run_id = _admit(admitted, trigger_message_id="msg-projection-idle", job_id="job-idle")
+    # A second, genuinely different submission: another trigger message admits another Run,
+    # and this one's job has recorded no attempt at all.
+    run_id = admit_chat_turn_run(
+        admitted.connection, admitted.identity, workspace_id=WS,
+        fencing_generation=admitted.generation, conversation_id=CONV,
+        trigger_message_id="msg-projection-idle", job_id="job-idle",
+        claim_id="claim-idle", principal_id="principal-1",
+        idempotency_key="idem-idle", request_digest="sha256:" + "b" * 64,
+        audit_ref="audit-manifest-idem-1", now_us=manifest.BASE_US + 20_000,
+        plan=chat_turn_plan(),
+    )
     projected = project_job_run(
         admitted.connection, workspace_id=WS, generation_job_id="job-idle"
     )
@@ -150,14 +137,14 @@ def test_a_job_that_was_never_admitted_has_no_projection(admitted: Any) -> None:
 
 def test_another_workspaces_run_is_not_this_workspaces_projection(admitted: Any) -> None:
     """Viewer scope includes the workspace: the same job id elsewhere answers nothing."""
-    _admit(admitted)
+    _admitted_run(admitted)
     assert project_job_run(
         admitted.connection, workspace_id=OTHER_WS, generation_job_id=JOB
     ) is None
 
 
 def test_attempts_past_the_bound_are_truncated_and_the_read_is_bounded(admitted: Any) -> None:
-    run_id = _admit(admitted)
+    run_id = _admitted_run(admitted)
     with chat_storage.chat_writer(
         admitted.connection, admitted.identity, workspace_id=WS,
         fencing_generation=admitted.generation,
@@ -188,7 +175,7 @@ def test_attempts_past_the_bound_are_truncated_and_the_read_is_bounded(admitted:
 
 def test_link_order_is_a_stable_total_order(admitted: Any) -> None:
     """Same-instant links are ordered by attempt id, so two reads cannot disagree."""
-    run_id = _admit(admitted)
+    run_id = _admitted_run(admitted)
     with chat_storage.chat_writer(
         admitted.connection, admitted.identity, workspace_id=WS,
         fencing_generation=admitted.generation,
@@ -225,7 +212,7 @@ def _query() -> chat_snapshot._SnapshotQuery:
 
 def test_the_route_publishes_one_entry_per_admitted_job_in_job_order(admitted: Any) -> None:
     """The order is `generationJobs`' own, so the two are joined by position or by id."""
-    run_id = _admit(admitted)
+    run_id = _admitted_run(admitted)
     _link(admitted, run_id=run_id, attempt_id=ATTEMPT, turn_id="turn-route-1")
     projections, truncated = chat_snapshot._run_projections(
         admitted.connection, _query(), ["job-never-admitted", JOB]
@@ -241,7 +228,7 @@ def test_the_route_publishes_one_entry_per_admitted_job_in_job_order(admitted: A
 
 
 def test_the_route_names_no_turn_where_none_was_recorded(admitted: Any) -> None:
-    run_id = _admit(admitted)
+    run_id = _admitted_run(admitted)
     _link(admitted, run_id=run_id, attempt_id=ATTEMPT, turn_id=None)
     projections, _ = chat_snapshot._run_projections(admitted.connection, _query(), [JOB])
     assert projections[0]["attempts"] == [{"generationAttemptId": ATTEMPT}]

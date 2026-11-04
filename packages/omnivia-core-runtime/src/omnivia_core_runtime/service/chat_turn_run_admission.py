@@ -18,6 +18,7 @@ from omnivia_core_runtime.service.chat_turn_admission import (
     admission_identity,
     chat_turn_binding,
 )
+from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.storage.agent_runtime import (
     RunAdmission,
     transaction_local_writer,
@@ -30,12 +31,131 @@ CHAT_TURN_JOB_TYPE: Final = "chat.generation"
 CHAT_TURN_ORIGINATING_OPERATION: Final = "chat.command"
 
 
+def _whole_millisecond(microseconds: int) -> int:
+    """The first whole millisecond at or after `microseconds`.
+
+    A runtime binding's `boundAt` is a contract Timestamp in MILLISECONDS, so a
+    microsecond-precision clock would round it down and the binding would predate the run it
+    binds -- which 0035 refuses outright. Rounding UP keeps the run and its binding on one
+    instant instead of inventing a later admission, and it is the same value 0027 compares.
+    """
+    return -(-microseconds // 1000) * 1000
+
+
 def _timestamp(microseconds: int) -> str:
     """The jobs tables' TEXT timestamp, in the same rendering the jobs machinery uses."""
     from datetime import UTC, datetime
 
     moment = datetime.fromtimestamp(microseconds / 1_000_000, tz=UTC)
     return moment.isoformat(timespec="microseconds")
+
+
+class ChatTurnUnadmitted(Exception):
+    """A chat Generation Job reached execution with no admitted submission behind it.
+
+    Raised at the claim boundary, inside the claim's own transaction, so the refusal writes
+    nothing: the submission stays claimable and no attempt, turn or provider call exists.
+    The cause is always one of two things, and both are refusals rather than bugs to route
+    around -- no recorded `chat.command` claim names this job's idempotency key, or that key
+    names more than one, which is a submission identity this workspace cannot resolve.
+    """
+
+
+def _admit_job_as_run(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    run_id: str,
+    job_id: str,
+    claim_id: str,
+    audit_ref: str,
+    now_us: int,
+    plan,
+    policy: PilotPolicy,
+    job_state: str,
+    fencing_generation: int | None = None,
+    claimed_by_service_instance: str | None = None,
+) -> None:
+    """The four writes that make a claimed job a Run, in the caller's open transaction.
+
+    Order matters twice. The durable job and its application metadata come first because
+    0018 refuses a runtime run whose job has neither, and the workflow run comes last
+    because 0027 refuses a run that does not bind an already-admitted workflow run.
+    """
+    moment = _timestamp(now_us)
+    connection.execute(
+        "INSERT INTO omnivia_durable_jobs "
+        "(job_id, job_type, state, payload_json, created_at, updated_at, "
+        "fencing_generation, claimed_by_service_instance) "
+        "VALUES (?, ?, ?, '{}', ?, ?, ?, ?)",
+        (
+            job_id,
+            CHAT_TURN_JOB_TYPE,
+            job_state,
+            moment,
+            moment,
+            fencing_generation,
+            claimed_by_service_instance,
+        ),
+    )
+    connection.execute(
+        "INSERT INTO omnivia_job_application_metadata "
+        "(workspace_id, job_id, job_kind, originating_operation, audit_ref, "
+        "created_at_us, terminal_result_kind, supports_checkpoint_resume, max_attempts) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'chat.completion', 1, ?)",
+        (
+            workspace_id,
+            job_id,
+            CHAT_TURN_JOB_TYPE,
+            CHAT_TURN_ORIGINATING_OPERATION,
+            audit_ref,
+            now_us,
+            policy.generation_attempts,
+        ),
+    )
+    transaction_local_writer(connection, workspace_id=workspace_id).admit_run(
+        RunAdmission(
+            run_id=run_id,
+            job_id=job_id,
+            claim_id=claim_id,
+            definition=RunDefinitionRef(
+                definition_kind="workflow",
+                definition_id=plan.workflow_id,
+                definition_version=plan.version,
+            ),
+            logical_key=_logical_key_for(connection, workspace_id=workspace_id, claim_id=claim_id),
+            originating_operation=CHAT_TURN_ORIGINATING_OPERATION,
+            audit_ref=audit_ref,
+            admitted_at_us=now_us,
+            # The run's event stream opens at sequence zero with this entry; its identity is
+            # derived from the run so a replay cannot open a second one.
+            runtime_event_id=f"runtime-event-{run_id}",
+        )
+    )
+    transaction_local_workflow_writer(connection, workspace_id=workspace_id).admit_run(
+        BoundRunAdmission(
+            run_id=run_id,
+            workflow_id=plan.workflow_id,
+            workflow_version=plan.version,
+            plan_hash=plan.content_hash,
+            bound_at_us=now_us,
+            binding=chat_turn_binding(plan, run_id=run_id, bound_at_us=now_us, policy=policy),
+        )
+    )
+
+
+def _logical_key_for(
+    connection: sqlite3.Connection, *, workspace_id: str, claim_id: str
+) -> str:
+    """The claim's own idempotency key: 0018 requires the run's `logical_key` to be it."""
+    row = connection.execute(
+        "SELECT idempotency_key FROM omnivia_idempotency_claims "
+        "WHERE claim_id = ? AND workspace_id = ?",
+        (claim_id, workspace_id),
+    ).fetchone()
+    if row is None:  # pragma: no cover - the caller just read the same claim
+        raise ChatTurnUnadmitted("the admitting claim does not exist")
+    return str(row[0])
 
 
 def admit_chat_turn_run(
@@ -57,10 +177,12 @@ def admit_chat_turn_run(
     policy: PilotPolicy = B2_PILOT_V1,
 ) -> str:
     """Admit the turn and return its Run id. Replaying the same request returns the same id."""
+    now_us = _whole_millisecond(now_us)
     run_id = admission_identity(
         workspace_id=workspace_id,
         conversation_id=conversation_id,
         trigger_message_id=trigger_message_id,
+        generation_job_id=job_id,
         plan_hash=plan.content_hash,
     )
     # A replay is decided on the identity alone, before any write: the six rows are
@@ -80,29 +202,12 @@ def admit_chat_turn_run(
                 f"{existing[1]!r}; refusing to re-admit it for {job_id!r}/{claim_id!r}"
             )
         return run_id
-    moment = _timestamp(now_us)
     with fenced_transaction(
         connection,
         identity,
         workspace_id=workspace_id,
         fencing_generation=fencing_generation,
     ):
-        connection.execute(
-            "INSERT INTO omnivia_durable_jobs "
-            "(job_id, job_type, state, payload_json, created_at, updated_at, "
-            "fencing_generation, claimed_by_service_instance) "
-            "VALUES (?, ?, 'claimed', '{}', ?, ?, ?, ?)",
-            (job_id, CHAT_TURN_JOB_TYPE, moment, moment, fencing_generation,
-             identity.service_instance_id),
-        )
-        connection.execute(
-            "INSERT INTO omnivia_job_application_metadata "
-            "(workspace_id, job_id, job_kind, originating_operation, audit_ref, "
-            "created_at_us, terminal_result_kind, supports_checkpoint_resume, max_attempts) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'chat.completion', 1, ?)",
-            (workspace_id, job_id, CHAT_TURN_JOB_TYPE, CHAT_TURN_ORIGINATING_OPERATION,
-             audit_ref, now_us, policy.generation_attempts),
-        )
         connection.execute(
             "INSERT INTO omnivia_idempotency_claims "
             "(claim_id, workspace_id, principal_id, operation, idempotency_key, "
@@ -111,35 +216,107 @@ def admit_chat_turn_run(
             (claim_id, workspace_id, principal_id, idempotency_key, request_digest,
              audit_ref, now_us),
         )
-        transaction_local_writer(connection, workspace_id=workspace_id).admit_run(
-            RunAdmission(
-                run_id=run_id,
-                job_id=job_id,
-                claim_id=claim_id,
-                definition=RunDefinitionRef(
-                    definition_kind="workflow",
-                    definition_id=plan.workflow_id,
-                    definition_version=plan.version,
-                ),
-                logical_key=idempotency_key,
-                originating_operation=CHAT_TURN_ORIGINATING_OPERATION,
-                audit_ref=audit_ref,
-                admitted_at_us=now_us,
-                # The run's event stream opens at sequence zero with this entry; its
-                # identity is derived from the run so a replay cannot open a second one.
-                runtime_event_id=f"runtime-event-{run_id}",
-            )
+        _admit_job_as_run(
+            connection,
+            workspace_id=workspace_id,
+            run_id=run_id,
+            job_id=job_id,
+            claim_id=claim_id,
+            audit_ref=audit_ref,
+            now_us=now_us,
+            plan=plan,
+            policy=policy,
+            job_state="claimed",
+            fencing_generation=fencing_generation,
+            claimed_by_service_instance=identity.service_instance_id,
         )
-        transaction_local_workflow_writer(connection, workspace_id=workspace_id).admit_run(
-            BoundRunAdmission(
-                run_id=run_id,
-                workflow_id=plan.workflow_id,
-                workflow_version=plan.version,
-                plan_hash=plan.content_hash,
-                bound_at_us=now_us,
-                binding=chat_turn_binding(plan, bound_at_us=now_us, policy=policy),
-            )
+    return run_id
+
+
+def admit_chat_generation(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    claim_id: str,
+    audit_ref: str,
+    generation_job_id: str,
+    conversation_id: str,
+    trigger_message_id: str,
+    now_us: int,
+    job_state: str = "queued",
+    claimed_by_service_instance: str | None = None,
+    policy: PilotPolicy = B2_PILOT_V1,
+) -> str:
+    """Admit the submission that produced this chat Generation Job, and return its Run.
+
+    THE JUNCTION, and why it is the command that calls it: the mutation seam writes the
+    command's audit event and idempotency claim BEFORE its domain callback precisely so a
+    domain write can admit a Run, and every chat job is created inside exactly one such
+    callback -- a `SubmitMessage` (directly, or draining an `EnqueueMessage` row), a
+    `RegenerateResponse` or a `CommitMessageAmendment`. The callback holds `claim_id` and
+    `audit_ref` already, and it derives the job id from its own `commandId`, so admission
+    needs no lookup, no second claim and no second scheduling authority: 0018's requirement
+    that a run bind the application's own claim is satisfied by the claim the command is
+    already running under.
+
+    MUST run inside the caller's open transaction. The claim, the job and its Run are then
+    one commit, so an execution cannot exist without its admission and an admission cannot
+    exist without the rows it admits. Called again for the same submission it finds the same
+    Run and writes nothing; a different job under the same submission identity is the
+    conflict, not a replay.
+
+    `job_state` is the durable job's state at admission, and it is the caller's to state:
+    a command-created job is `queued` (the claim comes later, with its lease), and only a
+    job admitted by a claiming worker is `claimed`.
+    """
+    if job_state not in {"queued", "claimed"}:
+        raise ValueError(f"{job_state!r} is not a job state an admission may leave")
+    now_us = _whole_millisecond(now_us)
+    plan = chat_turn_plan()
+    run_id = admission_identity(
+        workspace_id=workspace_id,
+        conversation_id=conversation_id,
+        trigger_message_id=trigger_message_id,
+        generation_job_id=generation_job_id,
+        plan_hash=plan.content_hash,
+    )
+    existing = connection.execute(
+        "SELECT job_id FROM omnivia_runtime_runs WHERE workspace_id = ? AND run_id = ?",
+        (workspace_id, run_id),
+    ).fetchone()
+    if existing is not None:
+        return run_id
+    # ONE job, ONE execution. The identity includes the job, so a second plan for the same
+    # job would otherwise look like a new submission; 0018 refuses it at the table, and this
+    # names it before the write instead of surfacing a constraint as an unexpected error.
+    already = connection.execute(
+        "SELECT run_id FROM omnivia_runtime_runs WHERE workspace_id = ? AND job_id = ?",
+        (workspace_id, generation_job_id),
+    ).fetchone()
+    if already is not None:
+        raise ChatTurnUnadmitted(
+            f"generation job {generation_job_id!r} already carries run {already[0]!r}; "
+            "one job admits one execution"
         )
+    # The definition this execution dispatches under is sealed once per workspace from the
+    # command's own audit event -- a plan sealed against a made-up reference is exactly the
+    # artifact 0027's guard exists to refuse, and re-sealing identical content is a replay.
+    transaction_local_workflow_writer(connection, workspace_id=workspace_id).seal_plan(
+        plan, sealed_at_us=now_us, audit_ref=audit_ref
+    )
+    _admit_job_as_run(
+        connection,
+        workspace_id=workspace_id,
+        run_id=run_id,
+        job_id=generation_job_id,
+        claim_id=claim_id,
+        audit_ref=audit_ref,
+        now_us=now_us,
+        plan=plan,
+        policy=policy,
+        job_state=job_state,
+        claimed_by_service_instance=claimed_by_service_instance,
+    )
     return run_id
 
 

@@ -148,6 +148,7 @@ from omnivia_core_runtime.service.chat_tool_review import (
     revoke_tool_review,
     submit_human_input,
 )
+from omnivia_core_runtime.service.chat_turn_run_admission import admit_chat_generation
 from omnivia_core_runtime.service.chat_turn_settlement import settle_terminal_attempt
 from omnivia_core_runtime.service.mutation import MutationSettlementContext
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
@@ -2650,6 +2651,19 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
             state="queued",
             updated_at_us=now,
         )
+        # B2 D2: the submission is admitted here, in the transaction that commits it, so the
+        # Run exists before the outbox row that can dispatch it. The claim and audit are this
+        # command's own -- the seam wrote both before this callback for exactly this write.
+        admit_chat_generation(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            claim_id=settlement.claim_id,
+            audit_ref=settlement.audit_ref,
+            generation_job_id=generation_job_id,
+            conversation_id=request.conversation_id,
+            trigger_message_id=request.message_id,
+            now_us=now,
+        )
         payload: dict[str, Any] = {
             "conversationId": request.conversation_id,
             "branchId": branch_id,
@@ -3236,6 +3250,18 @@ def _commit_message_amendment(request: _MessageAmendment) -> ChatCommand:
             state="queued",
             updated_at_us=now,
         )
+        # B2 D2: an amendment is its own submission, so it admits its own Run -- under this
+        # command's claim and audit, in this command's transaction.
+        admit_chat_generation(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            claim_id=settlement.claim_id,
+            audit_ref=settlement.audit_ref,
+            generation_job_id=generation_job_id,
+            conversation_id=request.conversation_id,
+            trigger_message_id=request.new_message_id,
+            now_us=now,
+        )
         return _ack(
             COMMIT_MESSAGE_AMENDMENT_COMMAND,
             request.command_id,
@@ -3387,6 +3413,18 @@ def _regenerate_response(request: _RegenerateResponse) -> ChatCommand:
             conversation_id=request.conversation_id,
             state="queued",
             updated_at_us=now,
+        )
+        # B2 D2: a regeneration is a separately admitted output branch, so it creates a new
+        # Run -- one per submission, never one per retry of an existing Run.
+        admit_chat_generation(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            claim_id=settlement.claim_id,
+            audit_ref=settlement.audit_ref,
+            generation_job_id=generation_job_id,
+            conversation_id=request.conversation_id,
+            trigger_message_id=parent_message_id,
+            now_us=now,
         )
         return _ack(
             REGENERATE_RESPONSE_COMMAND,

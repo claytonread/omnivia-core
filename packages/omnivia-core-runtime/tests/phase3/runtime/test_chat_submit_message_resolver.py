@@ -3441,7 +3441,22 @@ def test_the_cold_started_conversation_answers_a_complete_snapshot(
         "queuedSubmissions",
         "generationJobs",
         "directions",
+        # B2 D2: the first send ADMITTED a Run in its own transaction, so the submission
+        # this snapshot describes is exactly the kind of work the projection exists to
+        # describe -- an execution that is admitted and has started nothing yet.
+        "runProjections",
     }
+    assert snapshot["runProjections"] == [
+        {
+            "runId": snapshot["runProjections"][0]["runId"],
+            "generationJobId": f"{FIRST_SEND_COMMAND_ID}.gen",
+            "state": "empty",
+            "truncated": False,
+            "attempts": [],
+        }
+    ]
+    assert snapshot["runProjections"][0]["runId"].startswith("sha256:")
+    assert "runProjectionsTruncated" not in snapshot
     # C6: both are required. Nobody has directed anything yet, and the submit's own
     # job is stated while still queued at its born control token.
     assert snapshot["directions"] == []

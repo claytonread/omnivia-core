@@ -146,6 +146,10 @@ from omnivia_core_runtime.service.chat_tool_lifecycle import (
     record_provider_tool_result,
     record_tool_proposal,
 )
+from omnivia_core_runtime.service.chat_turn_run_admission import (
+    ChatTurnUnadmitted,
+    run_for_generation_job,
+)
 from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.connection import StorageError
 
@@ -1923,6 +1927,12 @@ class ChatGenerationExecutor:
         }:
             self._close_unapplied_direction(generation_job_id)
             return
+        # Before the claim, and only for a job that exists: a job nothing admitted is refused
+        # without writing, so its queue row stays claimable and no attempt is opened for it.
+        # A job that does not exist yet keeps its own `not found` refusal from the claim --
+        # the refusal for an unadmitted execution is not a substitute for it.
+        if existing_job is not None:
+            self._require_admitted_run(generation_job_id)
         attempt_id = _stable_id("genatt", generation_job_id)
         resumed = self._continued_attempt(existing_job, attempt_id)
         if existing_job is not None and resumed is not None:
@@ -1971,6 +1981,8 @@ class ChatGenerationExecutor:
             if existing_job.state in {"succeeded", "failed", "cancelled"}:
                 self._close_unapplied_direction(generation_job_id)
             return
+        if existing_job is not None:
+            self._require_admitted_run(generation_job_id)
         attempt_id = _stable_id("genatt", generation_job_id)
         claimed = claim_fork_generation(
             self.connection,
@@ -2025,6 +2037,27 @@ class ChatGenerationExecutor:
             renew_lease=job.state not in {"succeeded", "failed", "cancelled"},
         )
 
+    def _require_admitted_run(self, generation_job_id: str) -> str:
+        """The Run this generation was admitted under, or a refusal before any provider call.
+
+        B2 D2: execution without valid admission must refuse before any provider or tool
+        invocation. The Run is written by the `chat.command` that created the job, in that
+        command's own transaction, so a job without one was created outside the application
+        boundary -- a migration, a fixture, or a caller that bypassed the seam. Refusing is
+        the point: an execution nothing admitted must not be given a Run to look admitted.
+        """
+        run_id = run_for_generation_job(
+            self.connection,
+            workspace_id=self.workspace_id,
+            generation_job_id=generation_job_id,
+        )
+        if run_id is None:
+            raise ChatTurnUnadmitted(
+                f"generation job {generation_job_id!r} has no admitted Run; "
+                "refusing to execute it"
+            )
+        return run_id
+
     def _execute_attempt(
         self,
         *,
@@ -2033,6 +2066,11 @@ class ChatGenerationExecutor:
         trigger_message_id: str,
         renew_lease: bool,
     ) -> None:
+        # The invariant, in the last place every execution passes through: no admission, no
+        # provider call. The entry points check first so their refusal happens before a
+        # claim writes anything; this one makes the rule true for every path, including a
+        # resumed attempt whose job lost its Run to a hand-edited database.
+        self._require_admitted_run(job.generation_job_id)
         """Run an attempt, and then each continuation attempt a Direction opens after it.
 
         Each pass is one attempt's provider invocation. It returns the successor attempt

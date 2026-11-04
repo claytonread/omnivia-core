@@ -45,22 +45,41 @@ def admission_identity(
     workspace_id: str,
     conversation_id: str,
     trigger_message_id: str,
+    generation_job_id: str,
     plan_hash: str,
 ) -> str:
-    """The Run id one logical request admits.
+    """The Run id one logical admitted execution receives.
 
-    Derived from what makes the request the same request. Two admissions that agree here
-    are a replay and must return the same Run; one that differs -- another conversation,
-    message or plan -- is a different request, not a retry of this one.
+    Derived from what makes one execution THE SAME execution. The resolution's own word for
+    that is the generation-job identity ("one user/system submission under its actual
+    generation-job identity"), and the job is what distinguishes the cases the other four
+    fields cannot:
+
+    * a retry or a continuation reuses the SAME job, so it keeps the Run -- which is the
+      invariant the whole link exists for;
+    * a regeneration is submitted against the same trigger message as the generation it
+      replaces, and it is a genuinely new output branch, so it must be a NEW Run. Without
+      the job in the identity the two collide and the second is refused as a conflict,
+      which is exactly what wiring admission into the send path exposed.
+
+    A role hash is not a substitute: two different jobs for one trigger message with one
+    plan would still collide. Two admissions that agree on every part are a replay and must
+    return the same Run; one that differs is a different execution, not a retry of this one.
     """
     return derive_id(
-        "chat-turn-run", workspace_id, conversation_id, trigger_message_id, plan_hash
+        "chat-turn-run",
+        workspace_id,
+        conversation_id,
+        trigger_message_id,
+        generation_job_id,
+        plan_hash,
     )
 
 
 def chat_turn_binding(
     plan: MaterialisedWorkflow,
     *,
+    run_id: str,
     bound_at_us: int,
     policy: PilotPolicy,
     release_id: str = CHAT_TURN_RELEASE_ID,
@@ -73,6 +92,10 @@ def chat_turn_binding(
     `definitionDigest` from the plan. The resource snapshot binds the policy's bounds by
     address, because the pilot provisions no infrastructure to name.
     """
+    # The binding is ONE RUN's immutable record of the definition it dispatches under, so its
+    # identity is that run's. A plan-derived id was wrong for a second run of the same plan in
+    # one workspace: `omnivia_workflow_runtime_bindings` is unique per (workspace, bindingId),
+    # so the second chat turn to be admitted collided with the first.
     profile = b2_pilot_profile()
     implementations: dict[str, str] = {}
     for step in plan.steps:
@@ -86,7 +109,7 @@ def chat_turn_binding(
     policy_digest = f"sha256:{policy.digest()}"
     return {
         "bindingSchemaVersion": "1.0.0",
-        "bindingId": derive_id("chat-turn-binding", plan.workflow_id, plan.version),
+        "bindingId": derive_id("chat-turn-binding", run_id),
         "workflowId": plan.workflow_id,
         "workflowVersion": plan.version,
         "releaseRef": {"releaseId": release_id},
@@ -115,6 +138,7 @@ def admit_chat_turn(
     fencing_generation: int,
     conversation_id: str,
     trigger_message_id: str,
+    generation_job_id: str,
     plan: MaterialisedWorkflow,
     bound_at_us: int,
     policy: PilotPolicy = B2_PILOT_V1,
@@ -131,6 +155,7 @@ def admit_chat_turn(
         workspace_id=workspace_id,
         conversation_id=conversation_id,
         trigger_message_id=trigger_message_id,
+        generation_job_id=generation_job_id,
         plan_hash=plan.content_hash,
     )
     admission = BoundRunAdmission(
@@ -139,7 +164,7 @@ def admit_chat_turn(
         workflow_version=plan.version,
         plan_hash=plan.content_hash,
         bound_at_us=bound_at_us,
-        binding=chat_turn_binding(plan, bound_at_us=bound_at_us, policy=policy),
+        binding=chat_turn_binding(plan, run_id=run_id, bound_at_us=bound_at_us, policy=policy),
     )
     with workflow_writer(
         connection,

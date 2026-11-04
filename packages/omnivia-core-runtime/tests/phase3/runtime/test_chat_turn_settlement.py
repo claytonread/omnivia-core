@@ -421,16 +421,21 @@ def test_a_settled_attempt_without_a_turn_is_linked_with_none(
     so it is where the link is completed, with the absence stated rather than filled in.
     """
     from omnivia_core_runtime.service.chat_turn_run_projection import project_job_run
-    from test_chat_turn_run_admission import WS, admit, prepare_admission
+    from test_chat_turn_run_admission import WS
 
     path = tmp_path / "ws.sqlite"
     materialise_phase0_baseline(path)
     manifest.m1.bootstrap_and_migrate(path, workspace_id=WORKSPACE_ID)
     holder = manifest.m1.take_ownership(path)
     try:
+        # The shared fixture admits the seeded submission the way its command would, so the
+        # Run exists before the attempt does -- which is the state this test needs.
         manifest.seed_running_attempt(holder)
-        prepare_admission(holder)
-        run_id = admit(holder, job_id=manifest.JOB_ID, claim_id="claim-setlement-1")
+        rows = holder.connection.execute(
+            "SELECT run_id FROM omnivia_runtime_runs"
+        ).fetchall()
+        assert len(rows) == 1
+        run_id = str(rows[0][0])
         with chat.chat_writer(
             holder.connection, holder.identity, workspace_id=WORKSPACE_ID,
             fencing_generation=holder.generation,
