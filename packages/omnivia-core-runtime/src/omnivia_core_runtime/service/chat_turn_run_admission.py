@@ -11,6 +11,7 @@ import sqlite3
 from typing import Final
 
 from omnivia_core.contracts.v1 import RunDefinitionRef
+from omnivia_core_runtime.execution.workflow import MaterialisedWorkflow
 from omnivia_core_runtime.service.chat_turn_admission import (
     admission_identity,
     chat_turn_binding,
@@ -67,7 +68,7 @@ def _admit_job_as_run(
     claim_id: str,
     audit_ref: str,
     now_us: int,
-    plan,
+    plan: MaterialisedWorkflow,
 ) -> None:
     """The four writes that make a command-created job a Run, in the caller's transaction.
 

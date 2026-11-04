@@ -20,11 +20,11 @@ from __future__ import annotations
 from typing import Final
 
 from omnivia_core_runtime.execution.profile import (
+    EXECUTION_CLASS_AGENT,
     ISOLATION_MIN,
     PROFILE_TRUST_DRAFT,
     RuntimeProfileDescriptor,
 )
-from omnivia_core_runtime.execution.workflow import EXECUTION_CLASS_AGENT
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
 
 B2_PILOT_PROFILE_ID: Final = "b2-pilot"

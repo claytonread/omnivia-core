@@ -966,7 +966,7 @@ def test_replaying_a_boundary_whose_successor_was_itself_continued_is_a_replay(
             play(THIRD),
         ),
     )
-    first_attempt, second_attempt, _ = attempts(seeded)
+    _, second_attempt, _ = attempts(seeded)
     assert second_attempt.state == "continued" and second_attempt.ended_at_us is not None
     before = dump(seeded)
 
