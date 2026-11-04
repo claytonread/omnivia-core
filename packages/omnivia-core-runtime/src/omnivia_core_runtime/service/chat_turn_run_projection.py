@@ -33,6 +33,8 @@ class RunAttempts:
     def __post_init__(self) -> None:
         # `Literal` is not enforced at runtime, and this value crosses a boundary: a state
         # the reader cannot interpret must fail here rather than reach a consumer.
+        if not isinstance(self.run_id, str) or not self.run_id:
+            raise ValueError("a projection must name the Run it projects")
         if self.state not in ("covered", "empty", "unavailable"):
             raise ValueError(f"{self.state!r} is not a projection state")
         if self.state == "covered" and not self.items:

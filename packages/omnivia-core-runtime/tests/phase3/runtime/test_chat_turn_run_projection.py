@@ -47,3 +47,8 @@ def test_a_state_that_cannot_be_interpreted_is_refused() -> None:
 def test_covered_with_nothing_in_it_is_a_contradiction() -> None:
     with pytest.raises(ValueError, match="claims coverage it does not have"):
         RunAttempts(run_id="r", items=(), truncated=False, state="covered")
+
+
+def test_a_projection_must_name_its_run() -> None:
+    with pytest.raises(ValueError, match="must name the Run"):
+        RunAttempts(run_id="", items=(), truncated=False, state="empty")
