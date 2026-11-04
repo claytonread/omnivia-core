@@ -14,6 +14,14 @@ def test_a_projection_cannot_exceed_its_bound() -> None:
         RunAttempts(run_id="r", items=tuple(("a", None) for _ in range(MAX_ITEMS + 1)), truncated=True)
 
 
+def test_no_work_unavailable_and_truncated_are_three_different_things() -> None:
+    empty = RunAttempts(run_id="r", items=(), truncated=False, state="empty")
+    unavailable = RunAttempts(run_id="r", items=(), truncated=False, state="unavailable")
+    # Both are empty, and the reader is told different things about them.
+    assert empty.items == unavailable.items == ()
+    assert (empty.state, unavailable.state) == ("empty", "unavailable")
+
+
 def test_truncation_is_a_flag_not_an_inference() -> None:
     exact = RunAttempts(run_id="r", items=tuple(("a", None) for _ in range(MAX_ITEMS)), truncated=False)
     assert len(exact.items) == MAX_ITEMS and exact.truncated is False

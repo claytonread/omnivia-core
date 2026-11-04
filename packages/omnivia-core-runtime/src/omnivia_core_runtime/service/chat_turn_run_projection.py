@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from omnivia_core_runtime.service.chat_turn_run_admission import links_for_run
 
@@ -25,6 +25,10 @@ class RunAttempts:
     run_id: str
     items: tuple[tuple[str, str | None], ...]
     truncated: bool
+    #: ``covered`` -- the Run has linked attempts and all are here.
+    #: ``empty`` -- the Run has none, and the link table is known to cover it.
+    #: ``unavailable`` -- the Run's history predates the link, so nothing may be claimed.
+    state: Literal["covered", "empty", "unavailable"] = "covered"
 
     def __post_init__(self) -> None:
         if len(self.items) > MAX_ITEMS:
@@ -32,7 +36,11 @@ class RunAttempts:
 
 
 def project_run_attempts(
-    connection: sqlite3.Connection, *, workspace_id: str, run_id: str
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    run_id: str,
+    history_available: bool,
 ) -> RunAttempts:
     """The attempts linked to `run_id`, capped, with `truncated` telling the truth.
 
@@ -40,8 +48,17 @@ def project_run_attempts(
     extra row is never returned.
     """
     links = links_for_run(connection, workspace_id=workspace_id, run_id=run_id)
+    if not history_available:
+        # No claim either way: a Run admitted before the link existed has no rows, and an
+        # empty list would say "no attempts" about history that was never recorded.
+        state = "unavailable"
+    elif not links:
+        state = "empty"
+    else:
+        state = "covered"
     return RunAttempts(
         run_id=run_id,
         items=links[:MAX_ITEMS],
         truncated=len(links) > MAX_ITEMS,
+        state=state,
     )
