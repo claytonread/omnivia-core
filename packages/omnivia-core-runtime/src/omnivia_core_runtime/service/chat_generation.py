@@ -104,6 +104,8 @@ from omnivia_core_runtime.service.chat_part_registry import (
     PartPayloadInvalid,
     validate_registered_payload,
 )
+from omnivia_core_runtime.service.chat_provider_usage import provider_usage_from_event
+from omnivia_core_runtime.service.chat_turn_run_admission import run_for_generation_job
 from omnivia_core_runtime.service.chat_turn_settlement import settle_terminal_attempt
 from omnivia_core_runtime.storage import chat
 
@@ -546,6 +548,90 @@ def _durable_event(wire: Mapping[str, Any]) -> tuple[str | None, dict[str, Any]]
         return _FAILED, payload
 
     return None, payload
+
+
+def _usage_invocation_id(
+    writer: chat.ChatWriter,
+    *,
+    generation_attempt_id: str,
+    provider_event: Mapping[str, Any],
+) -> str | None:
+    """The invocation this terminal event is about.
+
+    The wire's own `invocationId` where it states one. A terminal event the executor
+    synthesizes -- a malformed or abandoned stream -- carries none, and the attempt's own
+    recorded invocation is then the authoritative answer, because the attempt is what was
+    invoked. `None` only when there is genuinely nothing to attach a usage fact to.
+    """
+    value = provider_event.get("invocationId")
+    if isinstance(value, str) and _is_durable_identifier(value):
+        return value
+    attempt = chat.read_generation_attempt(
+        writer.connection,
+        workspace_id=writer.workspace_id,
+        generation_attempt_id=generation_attempt_id,
+    )
+    if attempt is None or attempt.provider_invocation_id is None:
+        return None
+    return attempt.provider_invocation_id
+
+
+def _record_provider_usage(
+    writer: chat.ChatWriter,
+    *,
+    generation_job_id: str,
+    generation_attempt_id: str,
+    provider_event: Mapping[str, Any],
+    now_us: int,
+) -> None:
+    """One append-only usage fact for the invocation this terminal event names.
+
+    The Run is read from the authoritative generation-job identity rather than carried in:
+    an observation belongs to the execution its job was admitted under, and a job with no
+    admitted Run records none -- backfilling ancestry is exactly what the resolution
+    forbids. A redelivered terminal event never reaches here (the durable event is answered
+    as a replay first), and the table's one-row-per-invocation UNIQUE is the backstop.
+    """
+    invocation_id = _usage_invocation_id(
+        writer, generation_attempt_id=generation_attempt_id, provider_event=provider_event
+    )
+    if invocation_id is None:
+        # No invocation to observe. A synthesized terminal event for a stream Core refused
+        # before a request existed is exactly that; attributing usage to an attempt's
+        # previous invocation would be worse than recording none of it.
+        return
+    # 0085 binds an observation to the invocation row, and the invocation row is a fact the
+    # executor writes before the request. A caller that appends a terminal event for an
+    # invocation nothing recorded (a fixture, or a writer outside the executor) has no
+    # invocation identity to attach usage to; inventing one here would fabricate the very
+    # fact the binding exists to prove.
+    if (
+        chat.read_provider_invocation(
+            writer.connection, workspace_id=writer.workspace_id, invocation_id=invocation_id
+        )
+        is None
+    ):
+        return
+    reported = provider_usage_from_event(provider_event)
+    writer.append_provider_usage_observation(
+        chat.ProviderUsageObservation(
+            usage_id=_stable_id("usage", invocation_id),
+            generation_job_id=generation_job_id,
+            generation_attempt_id=generation_attempt_id,
+            provider_invocation_id=invocation_id,
+            workflow_run_id=run_for_generation_job(
+                writer.connection,
+                workspace_id=writer.workspace_id,
+                generation_job_id=generation_job_id,
+            ),
+            usage_state=reported.state,
+            input_tokens=reported.input_tokens,
+            output_tokens=reported.output_tokens,
+            cached_input_tokens=reported.cached_input_tokens,
+            reasoning_tokens=reported.reasoning_tokens,
+            reported_at_us=now_us,
+        )
+    )
 
 
 def _sanitized_failure(event_type: str, payload: Mapping[str, Any]) -> tuple[str, str | None]:
@@ -1134,6 +1220,16 @@ def append_provider_generation_event(
                 generation_job_id=generation_job_id,
                 generation_attempt_id=generation_attempt_id,
                 terminal_state=terminal_state,
+                now_us=now_us,
+            )
+            # D4: the invocation's usage, in the transaction that records its end. The
+            # provider's own numbers where it reported both legs, and the honest unknown
+            # otherwise -- never a zero, and never the elapsed time dressed as usage.
+            _record_provider_usage(
+                writer,
+                generation_job_id=generation_job_id,
+                generation_attempt_id=generation_attempt_id,
+                provider_event=provider_event,
                 now_us=now_us,
             )
             if job.state not in _TERMINAL_JOB_STATES:

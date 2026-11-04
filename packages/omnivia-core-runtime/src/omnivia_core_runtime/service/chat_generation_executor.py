@@ -2219,6 +2219,26 @@ class ChatGenerationExecutor:
 
         invocation_id = request.invocation_id
         structured_response = request.response_format.get("kind") == "structured"
+        # D4: the invocation itself, before the manifest that references it. 0028's row is
+        # what a usage observation hangs off, and until now only continuations wrote one --
+        # a first attempt's provider call had no durable identity to attach its usage to.
+        # Idempotent on the invocation id, so a resumed attempt converges.
+        try:
+            chat.append_provider_invocation_once(
+                self.connection,
+                self.identity,
+                workspace_id=self.workspace_id,
+                fencing_generation=self.fencing_generation,
+                invocation_id=invocation_id,
+                conversation_id=job.conversation_id,
+                job_id=job.generation_job_id,
+                generation_attempt_id=attempt_id,
+                configured_connection_id=request.connection_id,
+                configured_model_id=request.model_id,
+                created_at_us=_now_us(self.clock),
+            )
+        except chat.ProviderInvocationConflict as error:
+            raise GenerationExecutorError("the provider invocation identity conflicts") from error
         try:
             chat.append_request_manifest_once(
                 self.connection,

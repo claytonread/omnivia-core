@@ -725,9 +725,12 @@ def test_a_boundary_with_no_pending_direction_settles_exactly_as_it_always_did(
     for table in (
         "omnivia_chat_directions",
         "omnivia_chat_generation_continuations",
-        "omnivia_provider_invocations",
     ):
         assert count(seeded, table) == 0
+    # D4: every attempt that reached a provider has its own invocation row -- the first one
+    # included. It used to be written only for a staged successor, which left the first
+    # attempt's provider call with no durable identity for its usage to hang off.
+    assert count(seeded, "omnivia_provider_invocations") == len(attempts(seeded)) == 1
     body = manifest_of(seeded, FIRST_ATTEMPT).manifest_body
     assert "direction" not in body and "continuation" not in body
     assert body["promptBundle"]["id"] == "core.chat.default-model-visible-context"
@@ -804,7 +807,7 @@ def test_a_pending_direction_is_taken_in_by_exactly_one_successor_attempt(
     assert (continuation.direction_id, continuation.direction_version) == ("direction-1", 2)
     assert continuation.prior_output_digest == digest(FIRST)
     assert count(seeded, "omnivia_chat_generation_continuations") == 1
-    assert count(seeded, "omnivia_provider_invocations") == 1
+    assert count(seeded, "omnivia_provider_invocations") == len(attempts(seeded))
 
     # The events, in the order the seam wrote them, and the iteration's evidence.
     assert event_types(seeded) == [
@@ -883,7 +886,7 @@ def test_the_successors_provider_identity_is_written_through_the_typed_writer(
         created_at_us=NOW_US,
     )
     # Only the successor has one: the first attempt of a Job never did.
-    assert count(seeded, "omnivia_provider_invocations") == 1
+    assert count(seeded, "omnivia_provider_invocations") == len(attempts(seeded))
     for module in (gen, executor_module):
         assert "omnivia_provider_invocations" not in Path(module.__file__).read_text()
     settled_ok(seeded)
@@ -933,7 +936,7 @@ def test_a_second_direction_at_the_successors_boundary_makes_a_third_attempt(
 
     assert assistant_text(seeded) == FIRST + SECOND + THIRD
     assert count(seeded, "omnivia_chat_generation_continuations") == 2
-    assert count(seeded, "omnivia_provider_invocations") == 2
+    assert count(seeded, "omnivia_provider_invocations") == len(attempts(seeded))
     assert_event_sequence_is_contiguous(seeded)
     settled_ok(seeded)
 
@@ -1220,7 +1223,7 @@ def test_a_crash_during_phase_a_rolls_back_all_of_it_and_the_restart_stages_one_
     run(seeded, restart)
 
     assert len(restart.requests) == 2
-    assert count(seeded, "omnivia_provider_invocations") == 1
+    assert count(seeded, "omnivia_provider_invocations") == len(attempts(seeded))
     assert len(attempts(seeded)) == 2
     assert count(seeded, "omnivia_chat_request_manifests") == 2
     assert len(events(seeded, ITERATION)) == len(events(seeded, STATE_CHANGED)) == 1
@@ -1276,7 +1279,7 @@ def test_a_crash_after_phase_a_reuses_the_staged_rows_and_writes_no_second_set(
     # Phase B is stamped when it ran, after everything Phase A staged.
     assert direction(seeded).terminal_at_us == NOW_US + 600_000_000
     assert len(attempts(seeded)) == 2
-    assert count(seeded, "omnivia_provider_invocations") == 1
+    assert count(seeded, "omnivia_provider_invocations") == len(attempts(seeded))
     assert count(seeded, "omnivia_chat_request_manifests") == 2
     assert len(events(seeded, ITERATION)) == 1
     assert len(events(seeded, STATE_CHANGED)) == 1
@@ -1966,7 +1969,7 @@ def test_two_workers_racing_at_the_finish_write_one_successor_and_one_applicatio
 
     assert len(rival.requests) == 2
     assert len(attempts(seeded)) == 2
-    assert count(seeded, "omnivia_provider_invocations") == 1
+    assert count(seeded, "omnivia_provider_invocations") == len(attempts(seeded))
     assert count(seeded, "omnivia_chat_request_manifests") == 2
     assert count(seeded, "omnivia_chat_generation_continuations") == 1
     assert len(events(seeded, ITERATION)) == len(events(seeded, STATE_CHANGED)) == 1
@@ -1985,7 +1988,7 @@ def test_two_workers_calling_each_phase_twice_write_each_row_once(at_boundary: B
     assert [r.replayed for r in results] == [False, True]
     assert [a.replayed for a in applied] == [False, True]
     assert len(attempts(holder)) == 2
-    assert count(holder, "omnivia_provider_invocations") == 1
+    assert count(holder, "omnivia_provider_invocations") == len(attempts(holder))
     assert count(holder, "omnivia_chat_generation_continuations") == 1
     assert len(events(holder, ITERATION)) == len(events(holder, STATE_CHANGED)) == 1
     assert_event_sequence_is_contiguous(holder)
@@ -2612,7 +2615,7 @@ def test_a_storage_failure_in_phase_a_leaves_none_of_it(
     assert status(holder).version == version
     settled_ok(holder)
     assert at_boundary.stage().replayed is False  # and the same call lands once afterwards
-    assert count(holder, "omnivia_provider_invocations") == 1
+    assert count(holder, "omnivia_provider_invocations") == len(attempts(holder))
 
 
 @pytest.mark.parametrize(
