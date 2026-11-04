@@ -102,6 +102,40 @@ def test_a_different_job_under_the_same_identity_refuses(sealed) -> None:
     ).fetchone() == (1,)
 
 
+def test_a_retry_shares_the_runs_identity_with_the_attempt_it_retried(sealed) -> None:
+    """The invariant: every attempt of one admitted execution links to the SAME Run."""
+    from omnivia_core_runtime.storage import chat as chat_storage
+
+    run_id = admit(sealed)
+    with chat_storage.chat_writer(
+        sealed.connection, sealed.identity, workspace_id=WS,
+        fencing_generation=sealed.generation,
+    ) as writer:
+        writer.append_generation_attempt(
+            generation_attempt_id="attempt-retry-1",
+            conversation_id=manifest.CONVERSATION_ID,
+            generation_job_id=manifest.JOB_ID,
+            attempt_number=2,
+            state="running",
+            schema_version=1,
+            started_at_us=manifest.BASE_US + 50,
+            retry_of_attempt_id=manifest.ATTEMPT_ID,
+        )
+    for attempt_id in (manifest.ATTEMPT_ID, "attempt-retry-1"):
+        with fenced_transaction(
+            sealed.connection, sealed.identity, workspace_id=WS,
+            fencing_generation=sealed.generation,
+        ):
+            link_attempt_to_run(
+                sealed.connection, workspace_id=WS, run_id=run_id,
+                generation_job_id=manifest.JOB_ID, generation_attempt_id=attempt_id,
+                turn_id=None, linked_at_us=manifest.BASE_US,
+            )
+    assert sealed.connection.execute(
+        "SELECT COUNT(DISTINCT run_id), COUNT(*) FROM omnivia_chat_turn_run_links"
+    ).fetchone() == (1, 2)
+
+
 def test_an_attempt_links_to_its_run_once_and_cannot_be_relinked(sealed) -> None:
     run_id = admit(sealed)
     with fenced_transaction(
