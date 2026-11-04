@@ -3450,6 +3450,9 @@ def test_the_cold_started_conversation_answers_a_complete_snapshot(
         {
             "runId": snapshot["runProjections"][0]["runId"],
             "generationJobId": f"{FIRST_SEND_COMMAND_ID}.gen",
+            # Admitted, and no attempt has run: the state is the Run's, not the attempts'.
+            "displayState": "admitted",
+            "terminal": False,
             "state": "empty",
             "truncated": False,
             "attempts": [],

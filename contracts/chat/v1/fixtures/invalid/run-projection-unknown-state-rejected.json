@@ -3,5 +3,7 @@
   "generationJobId": "job-0002",
   "state": "partial",
   "truncated": false,
-  "attempts": []
+  "attempts": [],
+  "displayState": "running",
+  "terminal": false
 }

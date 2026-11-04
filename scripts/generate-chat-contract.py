@@ -543,6 +543,18 @@
 #     invalid one is a prose reason, which no schema nor table admits). Counts
 #     move 286 -> 288 (valid 109 -> 110, invalid 177 -> 178) and the tree
 #     287 -> 289.
+#   queries.schema.json#/$defs/RunProjection -- two more members (D2, earlier
+#     slice than D6 above): `displayState` (the Run's own lifecycle status, the
+#     same owner-supplied display-safe string `WorkProjection` already names) and
+#     `terminal`. Both are REQUIRED on this member, which is new in this
+#     candidate and has no published predecessor, so nothing that validated before
+#     is invalidated. They exist because the projection could otherwise say what
+#     attempts a Run has and not whether the work is over -- and because the
+#     status is NOT derivable from the attempts: an execution is `running` with
+#     one attempt settled at the moment a continuation stages its successor.
+#     `displayState` is `unavailable` where no summary exists, never a guess.
+#     Counts do not move (the three RunProjection fixtures are updated, not
+#     added): 288 cases, tree 289.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -647,7 +659,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "bcfc7ebfcb4d56871aefda3124393d5644db1236989d77f05db7f2398004fe14"
+    "1a77d3e8144afa7c34b373890ef0f8f409b6f364b3721be3b6f2afd09182324d"
 )
 
 

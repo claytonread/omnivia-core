@@ -114,6 +114,9 @@ from omnivia_core_runtime.storage.chat_attachments import (
     queued_submission_references,
 )
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.projections.runtime_run_summary import (
+    read_runtime_run_summary,
+)
 
 __all__ = [
     "REPLY_BUDGET_BYTES",
@@ -771,9 +774,21 @@ def _run_projections(
             if turn_id is not None:
                 entry["turnId"] = turn_id
             attempts.append(entry)
+        # The Run's own lifecycle, from the summary projection rather than from the
+        # attempts: an execution can be `running` with one attempt done (a continuation
+        # staged its successor) and `succeeded` with its last attempt settled. Reading it
+        # from the attempt list would make a consumer infer a state the summary already
+        # states -- and infer it wrong at exactly that boundary.
+        summary = read_runtime_run_summary(
+            connection, workspace_id=query.workspace_id, run_id=view.run_id
+        )
         out.append({
             "runId": view.run_id,
             "generationJobId": generation_job_id,
+            "displayState": "unavailable" if summary is None else summary.status,
+            "terminal": bool(
+                summary is not None and summary.finished_at is not None
+            ),
             "state": view.state,
             "truncated": view.truncated,
             "attempts": attempts,

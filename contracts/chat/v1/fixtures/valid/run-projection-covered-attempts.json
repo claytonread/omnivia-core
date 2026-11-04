@@ -12,5 +12,7 @@
       "generationAttemptId": "attempt-0002",
       "turnId": "turn-0002"
     }
-  ]
+  ],
+  "displayState": "running",
+  "terminal": false
 }

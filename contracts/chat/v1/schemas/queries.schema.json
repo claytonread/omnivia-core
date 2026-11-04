@@ -578,7 +578,7 @@
       "description": "The bounded work projection of one admitted chat execution (B2 D2): the one Workflow Run, the Generation Job that performs it, the attempts linked to that Run, and an honest statement about how complete that set is.\n\n`state` is not a synonym for emptiness. `covered` means the Run has linked attempts and every attempt its job recorded is here; `empty` means the Run is admitted and no attempt has started, so there is no work to show yet; `unavailable` means the job recorded attempts the link does not cover, so nothing may be claimed about what ran. A consumer that read the third as the second would report an unrecorded execution as a finished one.\n\nDeliberately absent: the Run's binding, policy, budget and definition. Those are admission facts addressed by digest, not display facts, and this projection is read with `chat:read` scope by anyone who may read the conversation.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["attempts", "generationJobId", "runId", "state", "truncated"],
+      "required": ["attempts", "displayState", "generationJobId", "runId", "state", "terminal", "truncated"],
       "properties": {
         "runId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
         "generationJobId": {
@@ -586,6 +586,16 @@
           "description": "The Generation Job the Run was admitted for, which is how a reader joins this projection to `generationJobs` and to `turns`."
         },
         "state": { "type": "string", "enum": ["covered", "empty", "unavailable"] },
+        "displayState": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The Run's own lifecycle status, as its owning authority records it: `admitted`, `running`, `waiting`, `succeeded`, `partially_completed`, `failed`, `cancelled` or `uncertain`, and `unavailable` where no summary exists. It is the SAME `displayState` the WorkProjection record uses -- an owner-supplied, display-safe status string, never a Chat-closed enum to branch on beyond `terminal` -- and it is deliberately not derived from the attempt list: an execution can be `running` with one attempt settled, and reading the attempts would state that boundary wrongly. It advances because the facts that move it are recorded: `admitted` at admission, `running` at first dispatch, terminal at the settlement that ends the Generation. A `continued` attempt does not end the Run."
+        },
+        "terminal": {
+          "type": "boolean",
+          "description": "Whether the Run has reached a terminal state, as its owning authority reports. `true` exactly when `displayState` is one of the terminal statuses, so a consumer never has to know that vocabulary to know whether work is over."
+        },
         "truncated": {
           "type": "boolean",
           "description": "Whether `attempts` is the first part of a longer set. Stated rather than inferred: `attempts` at its maximum cannot tell a Run with exactly that many attempts from one with more."

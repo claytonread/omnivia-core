@@ -105,6 +105,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     validate_registered_payload,
 )
 from omnivia_core_runtime.service.chat_provider_usage import provider_usage_from_event
+from omnivia_core_runtime.service.chat_run_lifecycle import record_run_started
 from omnivia_core_runtime.service.chat_turn_run_admission import run_for_generation_job
 from omnivia_core_runtime.service.chat_turn_settlement import settle_terminal_attempt
 from omnivia_core_runtime.storage import chat
@@ -935,6 +936,21 @@ def _open_first_attempt(
         current_attempt_id=generation_attempt_id,
         updated_at_us=now_us,
     )
+    # D2: the execution clock starts at first dispatch, not at admission, so this is where
+    # the Run becomes `running`. A job nothing admitted leaves its (absent) Run alone.
+    run_id = run_for_generation_job(
+        writer.connection,
+        workspace_id=writer.workspace_id,
+        generation_job_id=generation_job_id,
+    )
+    if run_id is not None:
+        record_run_started(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            run_id=run_id,
+            attempt_id=generation_attempt_id,
+            now_us=now_us,
+        )
 
 
 def claim_fork_generation(

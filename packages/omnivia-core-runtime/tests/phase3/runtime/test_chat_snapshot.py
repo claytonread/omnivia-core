@@ -511,6 +511,10 @@ def _resolve(
         "project_job_run",
         project if project is not None else (lambda *args, **kwargs: None),
     )
+    # Every other read is modelled above; these tests hold no runtime tables either.
+    monkeypatch.setattr(
+        chat_snapshot, "read_runtime_run_summary", lambda *args, **kwargs: None
+    )
     connection = sqlite3.connect(":memory:")
     try:
         return chat_snapshot.resolve_chat_snapshot(

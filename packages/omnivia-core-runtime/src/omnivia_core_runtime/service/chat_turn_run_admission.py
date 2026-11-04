@@ -132,14 +132,21 @@ def _admit_job_as_run(
             runtime_event_id=f"runtime-event-{run_id}",
         )
     )
+    # The runtime run keeps the caller's instant, so events recorded microseconds later
+    # still follow it. The BINDING's `boundAt` is a contract Timestamp in milliseconds,
+    # though, and it must not round down below the run it binds -- 0035 refuses exactly
+    # that. One value on the millisecond grid, at or after the admission, satisfies both.
+    bound_at_us = _whole_millisecond(now_us)
     transaction_local_workflow_writer(connection, workspace_id=workspace_id).admit_run(
         BoundRunAdmission(
             run_id=run_id,
             workflow_id=plan.workflow_id,
             workflow_version=plan.version,
             plan_hash=plan.content_hash,
-            bound_at_us=now_us,
-            binding=chat_turn_binding(plan, run_id=run_id, bound_at_us=now_us, policy=policy),
+            bound_at_us=bound_at_us,
+            binding=chat_turn_binding(
+                plan, run_id=run_id, bound_at_us=bound_at_us, policy=policy
+            ),
         )
     )
 
@@ -177,7 +184,6 @@ def admit_chat_turn_run(
     policy: PilotPolicy = B2_PILOT_V1,
 ) -> str:
     """Admit the turn and return its Run id. Replaying the same request returns the same id."""
-    now_us = _whole_millisecond(now_us)
     run_id = admission_identity(
         workspace_id=workspace_id,
         conversation_id=conversation_id,
@@ -271,7 +277,6 @@ def admit_chat_generation(
     """
     if job_state not in {"queued", "claimed"}:
         raise ValueError(f"{job_state!r} is not a job state an admission may leave")
-    now_us = _whole_millisecond(now_us)
     plan = chat_turn_plan()
     run_id = admission_identity(
         workspace_id=workspace_id,

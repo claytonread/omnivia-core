@@ -37,6 +37,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Final
 
+from omnivia_core_runtime.service.chat_run_lifecycle import record_run_terminal
 from omnivia_core_runtime.service.chat_turn_run_admission import (
     link_attempt_to_run_once,
 )
@@ -94,7 +95,7 @@ def settle_terminal_attempt(
     # (same Run, nothing written); a job with no admitted Run leaves nothing to link and
     # nothing is invented for it. Both live in the caller's transaction, so a crash cannot
     # leave an attempt ended and unlinked.
-    link_attempt_to_run_once(
+    linked_run_id = link_attempt_to_run_once(
         connection,
         workspace_id=writer.workspace_id,
         generation_job_id=generation_job_id,
@@ -102,6 +103,18 @@ def settle_terminal_attempt(
         turn_id=None if turn is None else turn.turn_id,
         linked_at_us=now_us,
     )
+    # D2: the Run's own end, from the settlement that ends the Generation. `continued`
+    # records nothing -- the work goes on in the successor, and a Run that ended there
+    # would make the projection say a live execution had finished.
+    if linked_run_id is not None:
+        record_run_terminal(
+            connection,
+            workspace_id=writer.workspace_id,
+            run_id=linked_run_id,
+            attempt_id=generation_attempt_id,
+            terminal_state=terminal_state,
+            now_us=now_us,
+        )
     if turn is None or turn.state in _TERMINAL_STATES:
         return turn
     # A turn's own CHECKs refuse an end before what the row already recorded, so the end is

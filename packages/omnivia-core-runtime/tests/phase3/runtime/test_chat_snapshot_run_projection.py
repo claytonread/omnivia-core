@@ -221,6 +221,10 @@ def test_the_route_publishes_one_entry_per_admitted_job_in_job_order(admitted: A
     assert projections == [{
         "runId": run_id,
         "generationJobId": JOB,
+        # The Run's own lifecycle, from the summary: the fixture claimed the job, and the
+        # claim is first dispatch, so the Run is `running` and not terminal.
+        "displayState": "running",
+        "terminal": False,
         "state": "covered",
         "truncated": False,
         "attempts": [{"generationAttemptId": ATTEMPT, "turnId": "turn-route-1"}],
@@ -249,6 +253,9 @@ def test_the_route_is_bounded_and_says_when_it_truncated(
         )
 
     monkeypatch.setattr(chat_snapshot, "project_job_run", fake)
+    monkeypatch.setattr(
+        chat_snapshot, "read_runtime_run_summary", lambda *args, **kwargs: None
+    )
     jobs = [f"job-{number:03d}" for number in range(chat_snapshot.RUN_PROJECTION_MAX + 2)]
     projections, truncated = chat_snapshot._run_projections(None, _query(), jobs)  # type: ignore[arg-type]
     assert truncated is True
