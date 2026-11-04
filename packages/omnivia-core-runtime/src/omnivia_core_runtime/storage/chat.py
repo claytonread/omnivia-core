@@ -1008,6 +1008,29 @@ class ConversationSnapshotInputs:
 # --- writer -----------------------------------------------------------------------
 
 
+#: One provider usage observation, as the provider reported it.
+USAGE_REPORTED: Final = "reported"
+#: The provider gave no counts. Recorded so "we do not know" never becomes "it was zero".
+USAGE_UNAVAILABLE: Final = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderUsageObservation:
+    """One append-only usage fact, for the invocation it names."""
+
+    usage_id: str
+    generation_job_id: str
+    generation_attempt_id: str
+    provider_invocation_id: str
+    workflow_run_id: str | None
+    usage_state: str
+    input_tokens: int | None
+    output_tokens: int | None
+    cached_input_tokens: int | None
+    reasoning_tokens: int | None
+    reported_at_us: int
+
+
 @dataclass(frozen=True, slots=True)
 class ChatWriter:
     """Every Chat write, issued into a transaction that is already open.
@@ -1022,6 +1045,53 @@ class ChatWriter:
     workspace_id: str
 
     # --- append: immutable facts, and the first row of a mutable projection -----
+
+    def append_provider_usage_observation(self, observation: ProviderUsageObservation) -> None:
+        """Record one invocation's usage, once.
+
+        The counts are the provider's, not a derivation: a caller must say `unavailable`
+        with NULLs rather than pass zeros, so the row cannot claim a free invocation. The
+        table is append-only and unique per invocation, so a second report is a conflict
+        at the schema rather than an amendment here.
+        """
+        reported = observation.usage_state == USAGE_REPORTED
+        if reported and (observation.input_tokens is None or observation.output_tokens is None):
+            raise ValueError("a reported usage observation must carry input and output counts")
+        if not reported and observation.usage_state != USAGE_UNAVAILABLE:
+            raise ValueError(f"{observation.usage_state!r} is not a usage state")
+        if not reported and (
+            observation.input_tokens is not None or observation.output_tokens is not None
+        ):
+            raise ValueError("an unavailable usage observation must carry no counts")
+        for name, value in (
+            ("input_tokens", observation.input_tokens),
+            ("output_tokens", observation.output_tokens),
+            ("cached_input_tokens", observation.cached_input_tokens),
+            ("reasoning_tokens", observation.reasoning_tokens),
+        ):
+            if value is not None and (not isinstance(value, int) or value < 0):
+                raise ValueError(f"{name} must be a non-negative integer or absent")
+        self.connection.execute(
+            "INSERT INTO omnivia_provider_usage_observations "
+            "(workspace_id, usage_id, generation_job_id, generation_attempt_id, "
+            "provider_invocation_id, workflow_run_id, usage_state, input_tokens, "
+            "output_tokens, cached_input_tokens, reasoning_tokens, reported_at_us, "
+            "schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            (
+                self.workspace_id,
+                observation.usage_id,
+                observation.generation_job_id,
+                observation.generation_attempt_id,
+                observation.provider_invocation_id,
+                observation.workflow_run_id,
+                observation.usage_state,
+                observation.input_tokens,
+                observation.output_tokens,
+                observation.cached_input_tokens,
+                observation.reasoning_tokens,
+                observation.reported_at_us,
+            ),
+        )
 
     def append_conversation(
         self,
