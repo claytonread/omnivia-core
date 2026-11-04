@@ -57,6 +57,7 @@ from omnivia_core.contracts.v1.compatibility import ContractSemanticError
 from omnivia_core.contracts.v1.semantics_workflow import (
     validate_runtime_definition_binding,
 )
+from omnivia_core_runtime.execution.implementations import require_sealable
 from omnivia_core_runtime.execution.workflow import (
     BRANCH_OUTCOMES,
     MaterialisedWorkflow,
@@ -539,6 +540,10 @@ class WorkflowWriter:
         re-address is not a plan two authorings may share.
         """
         plan.verify_content_hash()
+        # D2: a plan may name any component, and only these can actually be dispatched.
+        # Refusing here is what keeps a sealed plan from being an artifact nothing
+        # consumes -- see execution/implementations.py.
+        require_sealable(plan)
         stored = _read_plan(
             self.connection, self.workspace_id, plan.workflow_id, plan.version
         )
