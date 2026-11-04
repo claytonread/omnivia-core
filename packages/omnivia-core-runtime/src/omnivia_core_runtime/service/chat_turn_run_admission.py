@@ -27,7 +27,7 @@ from omnivia_core_runtime.storage.workflow_runtime_hardening import BoundRunAdmi
 
 CHAT_TURN_JOB_TYPE: Final = "chat.generation"
 #: The operation the catalogue already declares; it is the claim's operation, not a new one.
-CHAT_TURN_ORIGINATING_OPERATION: Final = "chat.submit"
+CHAT_TURN_ORIGINATING_OPERATION: Final = "chat.command"
 
 
 def _timestamp(microseconds: int) -> str:
@@ -108,6 +108,9 @@ def admit_chat_turn_run(
                 originating_operation=CHAT_TURN_ORIGINATING_OPERATION,
                 audit_ref=audit_ref,
                 admitted_at_us=now_us,
+                # The run's event stream opens at sequence zero with this entry; its
+                # identity is derived from the run so a replay cannot open a second one.
+                runtime_event_id=f"runtime-event-{run_id}",
             )
         )
         transaction_local_workflow_writer(connection, workspace_id=workspace_id).admit_run(

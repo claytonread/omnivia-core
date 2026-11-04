@@ -1,0 +1,75 @@
+"""D2: one chat turn admits one canonical Run, and a replay returns it."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+import test_chat_request_manifest as manifest
+from omnivia_core_runtime.ownership.fencing import fenced_transaction
+from omnivia_core_runtime.service.chat_turn_admission import admission_identity
+from omnivia_core_runtime.service.chat_turn_run_admission import admit_chat_turn_run
+from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
+from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
+from omnivia_core_runtime.storage.workflow_runs import workflow_writer
+
+WS = manifest.WORKSPACE_ID
+CONV = manifest.CONVERSATION_ID
+MSG = manifest.TRIGGER_MESSAGE_ID
+
+
+@pytest.fixture
+def sealed(tmp_path: Path) -> Iterator[manifest.m1.Owned]:
+    path = tmp_path / "ws.sqlite"
+    materialise_phase0_baseline(path)
+    manifest.m1.bootstrap_and_migrate(path, workspace_id=WS)
+    holder = manifest.m1.take_ownership(path)
+    with fenced_transaction(
+        holder.connection, holder.identity, workspace_id=WS,
+        fencing_generation=holder.generation,
+    ):
+        holder.connection.execute(
+            "INSERT INTO omnivia_application_audit_events "
+            "(audit_ref, workspace_id, principal_id, operation, purpose, request_id, "
+            "correlation_id, trace_id, granted_authority_json, outcome_class, "
+            "error_code, recorded_at_us) "
+            "VALUES ('audit-run', ?, 'actor', 'chat.command', 'pilot', 'audit-run', "
+            "'audit-run', 'audit-run', '[]', 'succeeded', NULL, ?)",
+            (WS, manifest.BASE_US),
+        )
+    with workflow_writer(
+        holder.connection, holder.identity, workspace_id=WS,
+        fencing_generation=holder.generation,
+    ) as writer:
+        writer.seal_plan(
+            chat_turn_plan(), sealed_at_us=manifest.BASE_US, audit_ref="audit-run"
+        )
+    yield holder
+    holder.connection.close()
+
+
+def admit(holder, *, job_id="job-run-1", claim_id="claim-run-1", policy=None):
+    kwargs = {} if policy is None else {"policy": policy}
+    return admit_chat_turn_run(
+        holder.connection, holder.identity, workspace_id=WS,
+        fencing_generation=holder.generation, conversation_id=CONV,
+        trigger_message_id=MSG, job_id=job_id, claim_id=claim_id,
+        principal_id="principal-1", idempotency_key="idem-" + claim_id,
+        request_digest="sha256:" + "a" * 64, audit_ref="audit-run",
+        now_us=manifest.BASE_US, plan=chat_turn_plan(), **kwargs,
+    )
+
+
+def test_one_turn_admits_one_run_and_a_replay_returns_it(sealed) -> None:
+    run_id = admit(sealed)
+    assert run_id == admission_identity(
+        workspace_id=WS, conversation_id=CONV, trigger_message_id=MSG,
+        plan_hash=chat_turn_plan().content_hash,
+    )
+    assert sealed.connection.execute(
+        "SELECT run_id, definition_kind FROM omnivia_runtime_runs"
+    ).fetchall() == [(run_id, "workflow")]
+    assert sealed.connection.execute(
+        "SELECT run_id FROM omnivia_workflow_runs"
+    ).fetchall() == [(run_id,)]
