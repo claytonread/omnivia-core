@@ -63,6 +63,23 @@ def admit_chat_turn_run(
         trigger_message_id=trigger_message_id,
         plan_hash=plan.content_hash,
     )
+    # A replay is decided on the identity alone, before any write: the six rows are
+    # append-only, so re-inserting them would fail on their primary keys rather than
+    # returning the Run the first admission created.
+    existing = connection.execute(
+        "SELECT job_id, claim_id FROM omnivia_runtime_runs WHERE workspace_id = ? AND run_id = ?",
+        (workspace_id, run_id),
+    ).fetchone()
+    if existing is not None:
+        # Same identity means the same request -- so the job and claim must be the stored
+        # ones. A different pair under one identity is a second submission wearing the
+        # first one's name, and returning the first Run for it would hide that.
+        if (existing[0], existing[1]) != (job_id, claim_id):
+            raise ValueError(
+                f"run {run_id!r} was admitted for job {existing[0]!r} and claim "
+                f"{existing[1]!r}; refusing to re-admit it for {job_id!r}/{claim_id!r}"
+            )
+        return run_id
     moment = _timestamp(now_us)
     with fenced_transaction(
         connection,

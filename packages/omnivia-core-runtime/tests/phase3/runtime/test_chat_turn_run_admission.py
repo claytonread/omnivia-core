@@ -73,3 +73,25 @@ def test_one_turn_admits_one_run_and_a_replay_returns_it(sealed) -> None:
     assert sealed.connection.execute(
         "SELECT run_id FROM omnivia_workflow_runs"
     ).fetchall() == [(run_id,)]
+
+
+def test_a_replay_returns_the_same_run_and_writes_nothing(sealed) -> None:
+    first = admit(sealed)
+    second = admit(sealed)
+    assert second == first
+    assert sealed.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_runtime_runs"
+    ).fetchone() == (1,)
+    assert sealed.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_workflow_runs"
+    ).fetchone() == (1,)
+
+
+def test_a_different_job_under_the_same_identity_refuses(sealed) -> None:
+    """The identity names the Run; a second admission under it is a replay, not a new one."""
+    admit(sealed)
+    with pytest.raises(ValueError, match="refusing to re-admit"):
+        admit(sealed, job_id="job-run-2", claim_id="claim-run-2")
+    assert sealed.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_runtime_runs"
+    ).fetchone() == (1,)
