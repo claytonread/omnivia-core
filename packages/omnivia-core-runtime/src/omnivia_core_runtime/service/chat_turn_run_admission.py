@@ -11,8 +11,6 @@ import sqlite3
 from typing import Final
 
 from omnivia_core.contracts.v1 import RunDefinitionRef
-from omnivia_core_runtime.ownership.fencing import fenced_transaction
-from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1, PilotPolicy
 from omnivia_core_runtime.service.chat_turn_admission import (
     admission_identity,
@@ -72,31 +70,23 @@ def _admit_job_as_run(
     now_us: int,
     plan,
     policy: PilotPolicy,
-    job_state: str,
-    fencing_generation: int | None = None,
-    claimed_by_service_instance: str | None = None,
 ) -> None:
-    """The four writes that make a claimed job a Run, in the caller's open transaction.
+    """The four writes that make a command-created job a Run, in the caller's transaction.
 
     Order matters twice. The durable job and its application metadata come first because
     0018 refuses a runtime run whose job has neither, and the workflow run comes last
     because 0027 refuses a run that does not bind an already-admitted workflow run.
+
+    The durable job is `queued` and stays unclaimed: the chat executor owns the execution,
+    not the canonical scheduler, and a claimed job beside a Run with no runtime attempt is
+    what RT-109 reports as contradictory. It ends with the Run (`chat_run_lifecycle`).
     """
     moment = _timestamp(now_us)
     connection.execute(
         "INSERT INTO omnivia_durable_jobs "
-        "(job_id, job_type, state, payload_json, created_at, updated_at, "
-        "fencing_generation, claimed_by_service_instance) "
-        "VALUES (?, ?, ?, '{}', ?, ?, ?, ?)",
-        (
-            job_id,
-            CHAT_TURN_JOB_TYPE,
-            job_state,
-            moment,
-            moment,
-            fencing_generation,
-            claimed_by_service_instance,
-        ),
+        "(job_id, job_type, state, payload_json, created_at, updated_at) "
+        "VALUES (?, ?, 'queued', '{}', ?, ?)",
+        (job_id, CHAT_TURN_JOB_TYPE, moment, moment),
     )
     connection.execute(
         "INSERT INTO omnivia_job_application_metadata "
@@ -165,80 +155,6 @@ def _logical_key_for(
     return str(row[0])
 
 
-def admit_chat_turn_run(
-    connection: sqlite3.Connection,
-    identity: ServiceInstanceIdentity,
-    *,
-    workspace_id: str,
-    fencing_generation: int,
-    conversation_id: str,
-    trigger_message_id: str,
-    job_id: str,
-    claim_id: str,
-    principal_id: str,
-    idempotency_key: str,
-    request_digest: str,
-    audit_ref: str,
-    now_us: int,
-    plan,
-    policy: PilotPolicy = B2_PILOT_V1,
-) -> str:
-    """Admit the turn and return its Run id. Replaying the same request returns the same id."""
-    run_id = admission_identity(
-        workspace_id=workspace_id,
-        conversation_id=conversation_id,
-        trigger_message_id=trigger_message_id,
-        generation_job_id=job_id,
-        plan_hash=plan.content_hash,
-    )
-    # A replay is decided on the identity alone, before any write: the six rows are
-    # append-only, so re-inserting them would fail on their primary keys rather than
-    # returning the Run the first admission created.
-    existing = connection.execute(
-        "SELECT job_id, claim_id FROM omnivia_runtime_runs WHERE workspace_id = ? AND run_id = ?",
-        (workspace_id, run_id),
-    ).fetchone()
-    if existing is not None:
-        # Same identity means the same request -- so the job and claim must be the stored
-        # ones. A different pair under one identity is a second submission wearing the
-        # first one's name, and returning the first Run for it would hide that.
-        if (existing[0], existing[1]) != (job_id, claim_id):
-            raise ValueError(
-                f"run {run_id!r} was admitted for job {existing[0]!r} and claim "
-                f"{existing[1]!r}; refusing to re-admit it for {job_id!r}/{claim_id!r}"
-            )
-        return run_id
-    with fenced_transaction(
-        connection,
-        identity,
-        workspace_id=workspace_id,
-        fencing_generation=fencing_generation,
-    ):
-        connection.execute(
-            "INSERT INTO omnivia_idempotency_claims "
-            "(claim_id, workspace_id, principal_id, operation, idempotency_key, "
-            "request_digest, audit_ref, claimed_at_us) "
-            "VALUES (?, ?, ?, 'chat.command', ?, ?, ?, ?)",
-            (claim_id, workspace_id, principal_id, idempotency_key, request_digest,
-             audit_ref, now_us),
-        )
-        _admit_job_as_run(
-            connection,
-            workspace_id=workspace_id,
-            run_id=run_id,
-            job_id=job_id,
-            claim_id=claim_id,
-            audit_ref=audit_ref,
-            now_us=now_us,
-            plan=plan,
-            policy=policy,
-            job_state="claimed",
-            fencing_generation=fencing_generation,
-            claimed_by_service_instance=identity.service_instance_id,
-        )
-    return run_id
-
-
 def admit_chat_generation(
     connection: sqlite3.Connection,
     *,
@@ -249,8 +165,6 @@ def admit_chat_generation(
     conversation_id: str,
     trigger_message_id: str,
     now_us: int,
-    job_state: str = "queued",
-    claimed_by_service_instance: str | None = None,
     policy: PilotPolicy = B2_PILOT_V1,
 ) -> str:
     """Admit the submission that produced this chat Generation Job, and return its Run.
@@ -268,15 +182,9 @@ def admit_chat_generation(
     MUST run inside the caller's open transaction. The claim, the job and its Run are then
     one commit, so an execution cannot exist without its admission and an admission cannot
     exist without the rows it admits. Called again for the same submission it finds the same
-    Run and writes nothing; a different job under the same submission identity is the
-    conflict, not a replay.
-
-    `job_state` is the durable job's state at admission, and it is the caller's to state:
-    a command-created job is `queued` (the claim comes later, with its lease), and only a
-    job admitted by a claiming worker is `claimed`.
+    Run and writes nothing; another claim under the same identity, or a second identity
+    for the same job, is the conflict, not a replay.
     """
-    if job_state not in {"queued", "claimed"}:
-        raise ValueError(f"{job_state!r} is not a job state an admission may leave")
     plan = chat_turn_plan()
     run_id = admission_identity(
         workspace_id=workspace_id,
@@ -286,10 +194,18 @@ def admit_chat_generation(
         plan_hash=plan.content_hash,
     )
     existing = connection.execute(
-        "SELECT job_id FROM omnivia_runtime_runs WHERE workspace_id = ? AND run_id = ?",
+        "SELECT claim_id FROM omnivia_runtime_runs WHERE workspace_id = ? AND run_id = ?",
         (workspace_id, run_id),
     ).fetchone()
     if existing is not None:
+        # Same identity means the same submission, so it must be the same claim. Another
+        # claim under this identity is a second submission wearing the first one's name,
+        # and returning the first Run for it would hide that.
+        if str(existing[0]) != claim_id:
+            raise ChatTurnUnadmitted(
+                f"run {run_id!r} was admitted under claim {existing[0]!r}; refusing to "
+                f"re-admit it under {claim_id!r}"
+            )
         return run_id
     # ONE job, ONE execution. The identity includes the job, so a second plan for the same
     # job would otherwise look like a new submission; 0018 refuses it at the table, and this
@@ -319,8 +235,6 @@ def admit_chat_generation(
         now_us=now_us,
         plan=plan,
         policy=policy,
-        job_state=job_state,
-        claimed_by_service_instance=claimed_by_service_instance,
     )
     return run_id
 

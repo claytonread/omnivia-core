@@ -9,21 +9,14 @@ replay a replay instead of a second Run.
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import UTC, datetime
 from typing import Any, Final
 
 from omnivia_core_runtime.execution.implementations import builtin
 from omnivia_core_runtime.execution.profile import derive_id
 from omnivia_core_runtime.execution.workflow import MaterialisedWorkflow
-from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
-from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1, PilotPolicy
+from omnivia_core_runtime.service.b2_pilot_policy import PilotPolicy
 from omnivia_core_runtime.service.b2_pilot_profile import b2_pilot_profile
-from omnivia_core_runtime.storage.workflow_runs import workflow_writer
-from omnivia_core_runtime.storage.workflow_runtime_hardening import (
-    BoundRunAdmission,
-    StoredRuntimeDefinitionBinding,
-)
 
 #: The release a chat turn is admitted under. A release *authority* would name this; the
 #: pilot names its own, and the binding records it so a later authority can be introduced
@@ -128,48 +121,3 @@ def chat_turn_binding(
         "boundBy": {"actorId": "core.chat.turn.admission"},
         "boundAt": _timestamp(bound_at_us),
     }
-
-
-def admit_chat_turn(
-    connection: sqlite3.Connection,
-    identity: ServiceInstanceIdentity,
-    *,
-    workspace_id: str,
-    fencing_generation: int,
-    conversation_id: str,
-    trigger_message_id: str,
-    generation_job_id: str,
-    plan: MaterialisedWorkflow,
-    bound_at_us: int,
-    policy: PilotPolicy = B2_PILOT_V1,
-) -> StoredRuntimeDefinitionBinding:
-    """Admit one chat turn's Run, or return the identical one already admitted.
-
-    The plan must already be sealed: admission binds a Run to a stored plan, and a
-    missing seal is an operator mistake the writer names rather than a fact this function
-    invents. The Run id is the stable identity above, so a replay cannot create a second
-    Run; and because the writer compares the WHOLE binding, admitting the same request
-    under a different policy is refused as a conflict rather than silently ignored.
-    """
-    run_id = admission_identity(
-        workspace_id=workspace_id,
-        conversation_id=conversation_id,
-        trigger_message_id=trigger_message_id,
-        generation_job_id=generation_job_id,
-        plan_hash=plan.content_hash,
-    )
-    admission = BoundRunAdmission(
-        run_id=run_id,
-        workflow_id=plan.workflow_id,
-        workflow_version=plan.version,
-        plan_hash=plan.content_hash,
-        bound_at_us=bound_at_us,
-        binding=chat_turn_binding(plan, run_id=run_id, bound_at_us=bound_at_us, policy=policy),
-    )
-    with workflow_writer(
-        connection,
-        identity,
-        workspace_id=workspace_id,
-        fencing_generation=fencing_generation,
-    ) as writer:
-        return writer.admit_run(admission)
