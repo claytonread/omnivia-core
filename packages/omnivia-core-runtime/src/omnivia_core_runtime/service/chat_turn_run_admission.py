@@ -11,7 +11,6 @@ import sqlite3
 from typing import Final
 
 from omnivia_core.contracts.v1 import RunDefinitionRef
-from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1, PilotPolicy
 from omnivia_core_runtime.service.chat_turn_admission import (
     admission_identity,
     chat_turn_binding,
@@ -69,7 +68,6 @@ def _admit_job_as_run(
     audit_ref: str,
     now_us: int,
     plan,
-    policy: PilotPolicy,
 ) -> None:
     """The four writes that make a command-created job a Run, in the caller's transaction.
 
@@ -92,7 +90,10 @@ def _admit_job_as_run(
         "INSERT INTO omnivia_job_application_metadata "
         "(workspace_id, job_id, job_kind, originating_operation, audit_ref, "
         "created_at_us, terminal_result_kind, supports_checkpoint_resume, max_attempts) "
-        "VALUES (?, ?, ?, ?, ?, ?, 'chat.completion', 1, ?)",
+        # `max_attempts` budgets the CANONICAL job's attempts, and the canonical runtime
+        # opens none for this job: the chat executor owns its attempts and their ceiling.
+        # So the column's minimum, not the pilot's 8 -- a ceiling nothing enforced.
+        "VALUES (?, ?, ?, ?, ?, ?, 'chat.completion', 1, 1)",
         (
             workspace_id,
             job_id,
@@ -100,7 +101,6 @@ def _admit_job_as_run(
             CHAT_TURN_ORIGINATING_OPERATION,
             audit_ref,
             now_us,
-            policy.generation_attempts,
         ),
     )
     transaction_local_writer(connection, workspace_id=workspace_id).admit_run(
@@ -134,9 +134,7 @@ def _admit_job_as_run(
             workflow_version=plan.version,
             plan_hash=plan.content_hash,
             bound_at_us=bound_at_us,
-            binding=chat_turn_binding(
-                plan, run_id=run_id, bound_at_us=bound_at_us, policy=policy
-            ),
+            binding=chat_turn_binding(plan, run_id=run_id, bound_at_us=bound_at_us),
         )
     )
 
@@ -165,7 +163,6 @@ def admit_chat_generation(
     conversation_id: str,
     trigger_message_id: str,
     now_us: int,
-    policy: PilotPolicy = B2_PILOT_V1,
 ) -> str:
     """Admit the submission that produced this chat Generation Job, and return its Run.
 
@@ -234,7 +231,6 @@ def admit_chat_generation(
         audit_ref=audit_ref,
         now_us=now_us,
         plan=plan,
-        policy=policy,
     )
     return run_id
 

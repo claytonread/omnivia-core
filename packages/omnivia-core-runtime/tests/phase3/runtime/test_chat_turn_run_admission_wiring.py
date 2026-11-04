@@ -18,6 +18,7 @@ Runs in one transaction through the same function.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,10 @@ from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.service.chat_generation_executor import (
     ChatGenerationExecutor,
     GenerationExecutorConfig,
+)
+from omnivia_core_runtime.service.chat_turn_admission import (
+    chat_turn_policy_digest,
+    chat_turn_profile,
 )
 from omnivia_core_runtime.service.chat_turn_run_admission import (
     ChatTurnUnadmitted,
@@ -117,6 +122,33 @@ def test_a_first_send_admits_one_run_before_anything_can_dispatch_it(
     assert harness_owned.connection.execute(
         "SELECT state FROM omnivia_durable_jobs WHERE job_id = ?", (FIRST_SEND_JOB,)
     ).fetchone() == ("queued",)
+
+
+def test_a_sent_turns_run_is_bound_to_the_observed_policy_not_the_b2_pilot(
+    harness_owned: Any,
+) -> None:
+    """Resolution 4 Nov, sections 5 and 11: admission labels no chat Run an enforced pilot.
+
+    a0fb439f bound every chat Run to `b2-pilot-v1` -- its policy, its profile and a resource
+    snapshot of its bounds -- and recorded its attempt ceiling of 8, while nothing enforced
+    any of the five ceilings.
+    """
+    harness._create_conversation(harness_owned)
+    response = harness._dispatcher(harness_owned).dispatch(harness._first_send_request())
+    assert response.__class__.__name__ == "SuccessResponseEnvelope", response
+
+    (binding_json,) = harness_owned.connection.execute(
+        "SELECT binding_json FROM omnivia_workflow_runtime_bindings"
+    ).fetchone()
+    binding = json.loads(binding_json)
+    assert binding["effectivePolicyDigest"] == chat_turn_policy_digest()
+    assert binding["executionProfileDigest"] == chat_turn_profile().content_hash
+    assert binding["resourceBindingSnapshots"] == []
+    assert "b2-pilot" not in binding_json
+    assert harness_owned.connection.execute(
+        "SELECT max_attempts FROM omnivia_job_application_metadata WHERE job_id = ?",
+        (FIRST_SEND_JOB,),
+    ).fetchone() == (1,)
 
 
 def test_a_replayed_send_returns_the_same_run_and_admits_nothing_new(

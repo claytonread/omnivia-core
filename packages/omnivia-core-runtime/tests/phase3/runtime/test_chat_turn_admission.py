@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+import json
 
 import pytest
 from omnivia_core_runtime.execution.implementations import (
@@ -12,9 +12,10 @@ from omnivia_core_runtime.execution.implementations import (
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
 from omnivia_core_runtime.service.b2_pilot_profile import b2_pilot_profile
 from omnivia_core_runtime.service.chat_turn_admission import (
-    B2_PILOT_BOUNDS_REQUIREMENT,
     admission_identity,
     chat_turn_binding,
+    chat_turn_policy_digest,
+    chat_turn_profile,
 )
 from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 
@@ -56,10 +57,9 @@ def test_a_different_request_is_a_different_run(field: str) -> None:
 def test_the_binding_names_every_artifact_by_its_own_address() -> None:
     plan = chat_turn_plan()
     binding = chat_turn_binding(
-        plan, run_id="run-admission-test", bound_at_us=1_700_000_000_000_000,
-        policy=B2_PILOT_V1,
+        plan, run_id="run-admission-test", bound_at_us=1_700_000_000_000_000
     )
-    profile = b2_pilot_profile()
+    profile = chat_turn_profile()
     entry = builtin(CHAT_TURN_COMPONENT_ID, "1.0.0")
     assert entry is not None
     assert (binding["workflowId"], binding["workflowVersion"]) == (
@@ -68,32 +68,22 @@ def test_the_binding_names_every_artifact_by_its_own_address() -> None:
     )
     assert binding["definitionDigest"] == plan.definition_hash
     assert binding["executionProfileDigest"] == profile.content_hash
-    assert binding["effectivePolicyDigest"] == f"sha256:{B2_PILOT_V1.digest()}"
+    assert binding["effectivePolicyDigest"] == chat_turn_policy_digest()
+    assert profile.policy_defaults_ref == chat_turn_policy_digest()
     assert binding["componentImplementationDigests"] == {
         CHAT_TURN_COMPONENT_ID: entry.digest()
     }
 
 
-def test_the_resource_snapshot_binds_the_policy_bounds_not_infrastructure() -> None:
-    binding = chat_turn_binding(
-        chat_turn_plan(), run_id="run-admission-test", bound_at_us=1, policy=B2_PILOT_V1
-    )
-    (snapshot,) = binding["resourceBindingSnapshots"]
-    assert snapshot["resourceRequirementId"] == B2_PILOT_BOUNDS_REQUIREMENT
-    assert snapshot["snapshotDigest"] == f"sha256:{B2_PILOT_V1.digest()}"
-    # No hardware is claimed: the snapshot names the policy artifact by its address.
-    assert snapshot["resourceRef"] == {"resourceId": "policy:b2-pilot-v1"}
+def test_a_chat_run_is_not_labelled_an_enforced_b2_pilot() -> None:
+    """Resolution 4 Nov, sections 5 and 11: no enforced budget, no B2 pilot label.
 
-
-def test_a_different_policy_changes_the_bound_binding() -> None:
-    plan = chat_turn_plan()
-    first = chat_turn_binding(
-        plan, run_id="run-admission-test", bound_at_us=1, policy=B2_PILOT_V1
-    )
-    second = chat_turn_binding(
-        plan, run_id="run-admission-test", bound_at_us=1,
-        policy=replace(B2_PILOT_V1, generation_attempts=9),
-    )
-    assert second["effectivePolicyDigest"] != first["effectivePolicyDigest"]
-    assert second["resourceBindingSnapshots"] != first["resourceBindingSnapshots"]
-
+    Chat enforces none of `b2-pilot-v1`'s five ceilings, and its adapter cannot reserve
+    before dispatch, so a chat Run's binding must not pin that policy, the pilot profile
+    that pins it, a "pilot" release or a resource snapshot claiming the pilot's bounds.
+    """
+    binding = chat_turn_binding(chat_turn_plan(), run_id="run-admission-test", bound_at_us=1)
+    assert binding["effectivePolicyDigest"] != f"sha256:{B2_PILOT_V1.digest()}"
+    assert binding["executionProfileDigest"] != b2_pilot_profile().content_hash
+    assert binding["resourceBindingSnapshots"] == []
+    assert "b2-pilot" not in json.dumps(binding)
