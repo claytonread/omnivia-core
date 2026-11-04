@@ -173,3 +173,21 @@ def link_attempt_to_run(
             linked_at_us,
         ),
     )
+
+
+def links_for_run(
+    connection: sqlite3.Connection, *, workspace_id: str, run_id: str
+) -> tuple[tuple[str, str | None], ...]:
+    """The (attempt, turn) pairs linked to one Run, in link order.
+
+    The read side of the invariant, and the source a projection will use: an execution's
+    attempts come from here, not from a second query that could disagree about membership.
+    """
+    return tuple(
+        (str(row[0]), None if row[1] is None else str(row[1]))
+        for row in connection.execute(
+            "SELECT generation_attempt_id, turn_id FROM omnivia_chat_turn_run_links "
+            "WHERE workspace_id = ? AND run_id = ? ORDER BY linked_at_us, generation_attempt_id",
+            (workspace_id, run_id),
+        )
+    )

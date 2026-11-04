@@ -12,6 +12,7 @@ from omnivia_core_runtime.service.chat_turn_admission import admission_identity
 from omnivia_core_runtime.service.chat_turn_run_admission import (
     admit_chat_turn_run,
     link_attempt_to_run,
+    links_for_run,
 )
 from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
@@ -146,6 +147,12 @@ def test_a_retry_shares_the_runs_identity_with_the_attempt_it_retried(sealed) ->
     assert sealed.connection.execute(
         "SELECT COUNT(DISTINCT run_id), COUNT(*) FROM omnivia_chat_turn_run_links"
     ).fetchone() == (1, 3)
+    # The read side returns the same membership, in link order.
+    assert set(links_for_run(sealed.connection, workspace_id=WS, run_id=run_id)) == {
+        (manifest.ATTEMPT_ID, None),
+        ("attempt-retry-1", None),
+        ("attempt-continue-1", None),
+    }
 
 
 def test_an_attempt_links_to_its_run_once_and_cannot_be_relinked(sealed) -> None:
