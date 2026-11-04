@@ -1,0 +1,19 @@
+"""D2: the Run projection is bounded and says when it truncated."""
+
+from __future__ import annotations
+
+import pytest
+from omnivia_core_runtime.service.chat_turn_run_projection import (
+    MAX_ITEMS,
+    RunAttempts,
+)
+
+
+def test_a_projection_cannot_exceed_its_bound() -> None:
+    with pytest.raises(ValueError, match=str(MAX_ITEMS)):
+        RunAttempts(run_id="r", items=tuple(("a", None) for _ in range(MAX_ITEMS + 1)), truncated=True)
+
+
+def test_truncation_is_a_flag_not_an_inference() -> None:
+    exact = RunAttempts(run_id="r", items=tuple(("a", None) for _ in range(MAX_ITEMS)), truncated=False)
+    assert len(exact.items) == MAX_ITEMS and exact.truncated is False

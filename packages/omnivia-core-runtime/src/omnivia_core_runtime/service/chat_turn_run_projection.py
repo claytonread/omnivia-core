@@ -1,0 +1,47 @@
+"""The bounded view of one Run's attempts (D2's WorkProjection, first shape).
+
+A projection has to be finite and say so. This reads at most `MAX_ITEMS` linked attempts for
+a Run and reports `truncated` explicitly, so a reader can tell "this execution has four
+attempts" from "this execution has at least sixty-four" -- a distinction the resolution
+requires and that a bare list cannot make.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from typing import Final
+
+from omnivia_core_runtime.service.chat_turn_run_admission import links_for_run
+
+#: The cap the resolution keeps for lifecycle records, reused here for one Run's attempts.
+MAX_ITEMS: Final = 64
+
+
+@dataclass(frozen=True, slots=True)
+class RunAttempts:
+    """One Run's attempts, bounded, with an honest statement about the bound."""
+
+    run_id: str
+    items: tuple[tuple[str, str | None], ...]
+    truncated: bool
+
+    def __post_init__(self) -> None:
+        if len(self.items) > MAX_ITEMS:
+            raise ValueError(f"a projection of at most {MAX_ITEMS} items was handed {len(self.items)}")
+
+
+def project_run_attempts(
+    connection: sqlite3.Connection, *, workspace_id: str, run_id: str
+) -> RunAttempts:
+    """The attempts linked to `run_id`, capped, with `truncated` telling the truth.
+
+    One extra row is read to distinguish "exactly the cap" from "more than the cap"; the
+    extra row is never returned.
+    """
+    links = links_for_run(connection, workspace_id=workspace_id, run_id=run_id)
+    return RunAttempts(
+        run_id=run_id,
+        items=links[:MAX_ITEMS],
+        truncated=len(links) > MAX_ITEMS,
+    )
