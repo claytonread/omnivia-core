@@ -21,7 +21,13 @@ from typing import Any
 
 import pytest
 import test_chat_request_manifest as base
+from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service import chat_snapshot
+from omnivia_core_runtime.service.runtime_recovery import (
+    CLASSIFICATION_TERMINAL_HISTORY,
+    recover_runtime_startup,
+)
+from omnivia_core_runtime.service.runtime_scheduler import RuntimeScheduler
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from test_chat_direction_continuation import Scripted, play, run, steer
 
@@ -149,3 +155,31 @@ def test_an_attempt_that_never_ran_leaves_the_run_admitted(seeded: Any) -> None:
     [projection] = _projections(seeded)
     assert (projection["displayState"], projection["terminal"]) == ("admitted", False)
     assert projection["state"] == "empty"
+
+
+def test_a_completed_chat_run_reads_as_finished_history_to_startup_recovery(
+    seeded: Any,
+) -> None:
+    """The durable job admission wrote ends with the Run, so RT-109 sees one history.
+
+    Nothing advanced that job, so every completed chat Run stood beside a `queued` job and
+    startup recovery reported each one as `contradictory_history`.
+    """
+    run(seeded, Scripted(play("hello")))
+    assert _summary(seeded) == ("succeeded", True)
+    assert seeded.connection.execute(
+        "SELECT state FROM omnivia_durable_jobs WHERE job_id = ?", (base.JOB_ID,)
+    ).fetchone() == ("succeeded",)
+
+    recovery = recover_runtime_startup(
+        RuntimeScheduler(
+            seeded.connection,
+            seeded.identity,
+            WORKSPACE_ID,
+            seeded.generation,
+            FakeClock(wall=base.WALL),
+        )
+    )
+    assert [(job.job_id, job.classification, job.detail) for job in recovery.jobs] == [
+        (base.JOB_ID, CLASSIFICATION_TERMINAL_HISTORY, None)
+    ]
