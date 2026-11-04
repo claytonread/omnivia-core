@@ -1237,6 +1237,7 @@ def append_provider_generation_event(
                 generation_attempt_id=generation_attempt_id,
                 terminal_state=terminal_state,
                 now_us=now_us,
+                retryable=retryable,
             )
             # D4: the invocation's usage, in the transaction that records its end. The
             # provider's own numbers where it reported both legs, and the honest unknown

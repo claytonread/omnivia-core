@@ -1408,6 +1408,71 @@ def test_retry_generation_opens_successor_attempt_and_executes_provider(
     assert seeded.connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def _run_status(holder: m1.Owned) -> tuple[str, bool]:
+    row = holder.connection.execute(
+        "SELECT run_status, terminal_at_us IS NOT NULL FROM omnivia_runtime_run_summaries"
+    ).fetchone()
+    return str(row[0]), bool(row[1])
+
+
+def test_a_retryable_failure_keeps_the_run_open_and_a_successful_retry_ends_it(
+    seeded: m1.Owned,
+) -> None:
+    """D2: the Run ends when the GENERATION ends, and a retryable failure is not that.
+
+    The retry reuses the same job and so the same Run. Ending that Run `failed` at the
+    retryable attempt left it terminal for good, reading `failed` beside a generation the
+    retry then finished `succeeded`.
+    """
+    first = _run_executor(
+        seeded,
+        FakeClock(wall=WALL),
+        lambda _request: (),
+        _executor_config(connection_id=""),
+        "cmd-run-retryable",
+    )
+    assert first is not None
+    assert _run_status(seeded) == ("running", False)
+
+    clock = FakeClock(wall=WALL)
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=clock,
+        invoke=lambda request: _stream(request, ("retried answer",)),
+        config=_executor_config(),
+    )
+    response = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(
+                command_id="cmd-run-retry", job_id=first.generation_job_id
+            ),
+            command_name="RetryGeneration",
+            idempotency_key="idem-run-retry",
+            request_id="req-run-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(response, SuccessResponseEnvelope), response
+    status = chat.read_generation_job_status_projection(
+        seeded.connection,
+        workspace_id=WORKSPACE_ID,
+        generation_job_id=first.generation_job_id,
+    )
+    assert status is not None and status.state == "succeeded"
+    assert _run_status(seeded) == ("succeeded", True)
+    # One Run across the attempt chain, and exactly one terminal fact on it.
+    assert [
+        str(row[0])
+        for row in seeded.connection.execute(
+            "SELECT event_kind FROM omnivia_runtime_events ORDER BY sequence"
+        )
+    ] == ["run_admitted", "run_started", "run_succeeded"]
+
+
 def test_retry_generation_non_retryable_job_conflicts_without_writes(
     seeded: m1.Owned,
 ) -> None:
