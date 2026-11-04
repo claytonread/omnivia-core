@@ -53,7 +53,7 @@ def test_a_plan_naming_a_registered_agent_step_is_sealable() -> None:
     ("component", "version"),
     [
         ("chat.turn.v2", CHAT_TURN_COMPONENT_VERSION),  # the wrong component
-        (CHAT_TURN_COMPONENT_ID, "2"),  # the right component, a version nobody registered
+        (CHAT_TURN_COMPONENT_ID, "2.0.0"),  # the right component, a version nobody registered
         (CHAT_TURN_COMPONENT_ID, ""),  # no version at all
     ],
 )
@@ -63,7 +63,7 @@ def test_an_unknown_agent_implementation_is_not_sealable(component: str, version
         require_sealable(plan)
     assert "step 'step'" in str(refused.value)
     assert repr(component) in str(refused.value)
-    assert "known: chat.turn@1" in str(refused.value)
+    assert "known: chat.turn@1.0.0" in str(refused.value)
 
 
 def test_an_agent_step_naming_an_implementation_that_serves_another_class_is_refused() -> None:

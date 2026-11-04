@@ -21,7 +21,7 @@ from omnivia_core_runtime.execution.workflow import EXECUTION_CLASS_AGENT
 
 #: The component the B2 pilot's single step names.
 CHAT_TURN_COMPONENT_ID: Final = "chat.turn"
-CHAT_TURN_COMPONENT_VERSION: Final = "1"
+CHAT_TURN_COMPONENT_VERSION: Final = "1.0.0"
 
 #: What the dispatcher looks up for that component. It is the existing chat generation
 #: executor -- the binding's whole job is to say that the admitted plan reaches it.
