@@ -6,6 +6,7 @@ import pytest
 from omnivia_core_runtime.service.chat_turn_run_projection import (
     MAX_ITEMS,
     RunAttempts,
+    project_run_attempts,
 )
 
 
@@ -25,3 +26,14 @@ def test_no_work_unavailable_and_truncated_are_three_different_things() -> None:
 def test_truncation_is_a_flag_not_an_inference() -> None:
     exact = RunAttempts(run_id="r", items=tuple(("a", None) for _ in range(MAX_ITEMS)), truncated=False)
     assert len(exact.items) == MAX_ITEMS and exact.truncated is False
+
+
+def test_unavailable_history_is_not_read_at_all() -> None:
+    """The absence of rows must not be turned into a claim about what happened."""
+    import sqlite3
+
+    view = project_run_attempts(
+        sqlite3.connect(":memory:"), workspace_id="ws", run_id="run-1",
+        history_available=False,
+    )
+    assert (view.state, view.items, view.truncated) == ("unavailable", (), False)

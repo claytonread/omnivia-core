@@ -47,12 +47,13 @@ def project_run_attempts(
     One extra row is read to distinguish "exactly the cap" from "more than the cap"; the
     extra row is never returned.
     """
-    links = links_for_run(connection, workspace_id=workspace_id, run_id=run_id)
     if not history_available:
-        # No claim either way: a Run admitted before the link existed has no rows, and an
-        # empty list would say "no attempts" about history that was never recorded.
-        state = "unavailable"
-    elif not links:
+        # No claim either way, and therefore no read: a Run admitted before the link existed
+        # has no rows, and an empty list would say "no attempts" about history that was never
+        # recorded. Querying would only invite somebody to treat the absence as a fact.
+        return RunAttempts(run_id=run_id, items=(), truncated=False, state="unavailable")
+    links = links_for_run(connection, workspace_id=workspace_id, run_id=run_id)
+    if not links:
         state = "empty"
     else:
         state = "covered"
