@@ -9,13 +9,21 @@ replay a replay instead of a second Run.
 
 from __future__ import annotations
 
+import sqlite3
+from datetime import UTC, datetime
 from typing import Any, Final
 
 from omnivia_core_runtime.execution.implementations import builtin
 from omnivia_core_runtime.execution.profile import derive_id
 from omnivia_core_runtime.execution.workflow import MaterialisedWorkflow
-from omnivia_core_runtime.service.b2_pilot_policy import PilotPolicy
+from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
+from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1, PilotPolicy
 from omnivia_core_runtime.service.b2_pilot_profile import b2_pilot_profile
+from omnivia_core_runtime.storage.workflow_runs import workflow_writer
+from omnivia_core_runtime.storage.workflow_runtime_hardening import (
+    BoundRunAdmission,
+    StoredRuntimeDefinitionBinding,
+)
 
 #: The release a chat turn is admitted under. A release *authority* would name this; the
 #: pilot names its own, and the binding records it so a later authority can be introduced
@@ -24,6 +32,12 @@ CHAT_TURN_RELEASE_ID: Final = "chat-turn-b2-pilot"
 
 #: The resource requirement the pilot binds: its own policy bounds, not infrastructure.
 B2_PILOT_BOUNDS_REQUIREMENT: Final = "b2-pilot-bounds"
+
+
+def _timestamp(microseconds: int) -> str:
+    """One microsecond instant as the contract's `Timestamp` (milliseconds, `Z`)."""
+    moment = datetime.fromtimestamp(microseconds / 1_000_000, tz=UTC)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
 
 
 def admission_identity(
@@ -68,14 +82,16 @@ def chat_turn_binding(
                 f"plan {plan.workflow_id!r} names {step.component_id!r}@"
                 f"{step.component_version!r}, which has no implementation binding"
             )
-        implementations[entry.component_id] = f"sha256:{entry.digest()}"
+        implementations[entry.component_id] = entry.digest()
     policy_digest = f"sha256:{policy.digest()}"
     return {
+        "bindingSchemaVersion": "1.0.0",
+        "bindingId": derive_id("chat-turn-binding", plan.workflow_id, plan.version),
         "workflowId": plan.workflow_id,
         "workflowVersion": plan.version,
         "releaseRef": {"releaseId": release_id},
-        "definitionDigest": f"sha256:{plan.definition_hash}",
-        "executionProfileDigest": f"sha256:{profile.content_hash}",
+        "definitionDigest": plan.definition_hash,
+        "executionProfileDigest": profile.content_hash,
         "effectivePolicyDigest": policy_digest,
         "componentImplementationDigests": implementations,
         "resourceBindingSnapshots": [
@@ -86,5 +102,49 @@ def chat_turn_binding(
                 "snapshotDigest": policy_digest,
             }
         ],
-        "boundAt": bound_at_us,
+        "boundBy": {"actorId": "core.chat.turn.admission"},
+        "boundAt": _timestamp(bound_at_us),
     }
+
+
+def admit_chat_turn(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    conversation_id: str,
+    trigger_message_id: str,
+    plan: MaterialisedWorkflow,
+    bound_at_us: int,
+    policy: PilotPolicy = B2_PILOT_V1,
+) -> StoredRuntimeDefinitionBinding:
+    """Admit one chat turn's Run, or return the identical one already admitted.
+
+    The plan must already be sealed: admission binds a Run to a stored plan, and a
+    missing seal is an operator mistake the writer names rather than a fact this function
+    invents. The Run id is the stable identity above, so a replay cannot create a second
+    Run; and because the writer compares the WHOLE binding, admitting the same request
+    under a different policy is refused as a conflict rather than silently ignored.
+    """
+    run_id = admission_identity(
+        workspace_id=workspace_id,
+        conversation_id=conversation_id,
+        trigger_message_id=trigger_message_id,
+        plan_hash=plan.content_hash,
+    )
+    admission = BoundRunAdmission(
+        run_id=run_id,
+        workflow_id=plan.workflow_id,
+        workflow_version=plan.version,
+        plan_hash=plan.content_hash,
+        bound_at_us=bound_at_us,
+        binding=chat_turn_binding(plan, bound_at_us=bound_at_us, policy=policy),
+    )
+    with workflow_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        return writer.admit_run(admission)

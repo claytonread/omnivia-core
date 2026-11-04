@@ -56,11 +56,11 @@ def test_the_binding_names_every_artifact_by_its_own_address() -> None:
         plan.workflow_id,
         plan.version,
     )
-    assert binding["definitionDigest"] == f"sha256:{plan.definition_hash}"
-    assert binding["executionProfileDigest"] == f"sha256:{profile.content_hash}"
+    assert binding["definitionDigest"] == plan.definition_hash
+    assert binding["executionProfileDigest"] == profile.content_hash
     assert binding["effectivePolicyDigest"] == f"sha256:{B2_PILOT_V1.digest()}"
     assert binding["componentImplementationDigests"] == {
-        CHAT_TURN_COMPONENT_ID: f"sha256:{entry.digest()}"
+        CHAT_TURN_COMPONENT_ID: entry.digest()
     }
 
 
@@ -81,3 +81,4 @@ def test_a_different_policy_changes_the_bound_binding() -> None:
     )
     assert second["effectivePolicyDigest"] != first["effectivePolicyDigest"]
     assert second["resourceBindingSnapshots"] != first["resourceBindingSnapshots"]
+
