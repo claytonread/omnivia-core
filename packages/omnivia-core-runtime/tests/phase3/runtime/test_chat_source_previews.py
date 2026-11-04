@@ -162,6 +162,36 @@ def test_a_link_the_reader_sees_cites_its_source(seeded: Any, text: str) -> None
     ]
 
 
+def test_a_preview_is_the_url_the_rendered_link_names(seeded: Any) -> None:
+    # Markdown renders `&amp;` in a destination as `&`. A source spelt with a literal
+    # `&amp;` is not the rendered link's URL, however the answer writes it; the
+    # source spelt with `&` is, so only it is cited and previewed.
+    literal = "https://a.example/l?x=1&amp;y=2"
+    decoded = "https://a.example/d?x=1&y=2"
+    sources = [source(literal, "Literal", "a.example", opened=True), source(decoded, "Decoded", "a.example", opened=True)]
+    text = "See [l](https://a.example/l?x=1&amp;y=2) and [d](https://a.example/d?x=1&amp;y=2)."
+    run(seeded, Scripted(search_stream({"sources": sources}, text)))
+    assert status(seeded).state == "succeeded", status(seeded)
+    assert previews(seeded) == [
+        (LINK_PREVIEW_PART_TYPE, {"title": "Decoded", "siteName": "a.example", "url": decoded}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "Decoded", "url": decoded}),
+    ]
+
+
+def test_a_source_markdown_would_re_encode_gives_no_preview() -> None:
+    # WHATWG keeps these as written, but Markdown's href percent-encodes `|`, `[`,
+    # `]` and a bare `%`, so Open would reach a URL the rendered link did not name.
+    re_encoded = ["https://a.example/a|b", "https://a.example/?f[a]=1", "https://a.example/100%"]
+    for url in re_encoded:
+        validate_registered_payload(WEB_PREVIEW_PART_TYPE, {"title": "T", "url": url})
+    kept = "https://a.example/a%7Cb"
+    derived = source_preview_parts([search(*(cited(url, opened=True) for url in [*re_encoded, kept]))])
+    assert derived == [
+        (LINK_PREVIEW_PART_TYPE, {"title": "T 7Cb", "siteName": "a.example", "url": kept}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "T 7Cb", "url": kept}),
+    ]
+
+
 def test_a_source_platform_would_refuse_gives_no_preview() -> None:
     long_host = ".".join(["a" * 63, "b" * 63, "c"]) + ".example"
     derived = source_preview_parts(

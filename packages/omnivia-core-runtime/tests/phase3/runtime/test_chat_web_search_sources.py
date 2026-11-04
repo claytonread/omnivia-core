@@ -259,6 +259,46 @@ def test_answer_links_are_read_in_the_exact_form_written() -> None:
     assert answer_link_urls(text) == {A, B, WIKI, C, "https://en.wikipedia.org/wiki/Ender's_Game"}
 
 
+#: A link destination as written, and the URL Markdown links after decoding its
+#: escapes and character references. SHARED with Platform's
+#: packages/chat/src/assistant-ui/production-renderer.test.ts (LINK_REFERENCE_VECTORS),
+#: which holds every pair to micromark's own `decodeString`; change both together.
+LINK_REFERENCE_VECTORS = [
+    ("https://a.example/?x=1&amp;y=2", "https://a.example/?x=1&y=2"),
+    ("https://a.example/?x=1&AMP;y=2", "https://a.example/?x=1&y=2"),
+    # Any HTML named reference, not only `&amp;`: the longest name, and one of two code points.
+    ("https://a.example/x&colon;y", "https://a.example/x:y"),
+    ("https://a.example/&CounterClockwiseContourIntegral;", "https://a.example/∳"),
+    ("https://a.example/&NotEqualTilde;", "https://a.example/≂̸"),
+    # Numeric, decimal and hex, with micromark's replacements.
+    ("https://a.example/a&#95;b", "https://a.example/a_b"),
+    ("https://a.example/b&#X5f;c", "https://a.example/b_c"),
+    ("https://a.example/c&#0;d", "https://a.example/c�d"),
+    ("https://a.example/d&#x110000;e", "https://a.example/d�e"),
+    ("https://a.example/e&#xD800;f", "https://a.example/e�f"),
+    # Not references: too many digits, no semicolon (legacy forms `html.unescape`
+    # would decode), a case the table lacks, an unknown name.
+    ("https://a.example/f&#12345678;g", "https://a.example/f&#12345678;g"),
+    ("https://a.example/?x=1&amp", "https://a.example/?x=1&amp"),
+    ("https://a.example/?x=1&ampy=2", "https://a.example/?x=1&ampy=2"),
+    ("https://a.example/?x=1&notit;", "https://a.example/?x=1&notit;"),
+    ("https://a.example/?x=1&Amp;y=2", "https://a.example/?x=1&Amp;y=2"),
+    ("https://a.example/?x=1&bogus;", "https://a.example/?x=1&bogus;"),
+    # Backslash escapes, and a reference decoded once.
+    ("https://a.example/a\\_b", "https://a.example/a_b"),
+    ("https://a.example/a\\&amp;b", "https://a.example/a&amp;b"),
+    ("https://a.example/&#x26;amp;", "https://a.example/&amp;"),
+]
+
+
+@pytest.mark.parametrize(("written", "linked"), LINK_REFERENCE_VECTORS)
+def test_answer_links_are_read_as_markdown_decodes_them(written: str, linked: str) -> None:
+    # Inline, angle-bracketed and defined destinations decode alike; an autolink is never decoded.
+    text = f"[a]({written}) [b](<{written}>) [c]\n\n[c]: {written}"
+    assert answer_link_order(text) == (linked,)
+    assert answer_link_order(f"<{written}>") == (written,)
+
+
 DEEP = "https://y.example/" + "(" * 33 + ")" * 33
 
 

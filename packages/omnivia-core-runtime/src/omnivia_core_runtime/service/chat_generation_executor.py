@@ -17,6 +17,7 @@ import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from html.entities import html5
 from pathlib import Path
 from typing import Any, Final
 
@@ -1337,8 +1338,10 @@ def tool_call_part_payload(call: chat.ChatToolCall) -> dict[str, Any]:
 # reads it: outside fences of either character and any length, code spans of
 # any backtick length and HTML comments, with backslash escapes counted by
 # parity, never inside an image and never a link inside a link. It is recorded
-# only when its target, in the exact form written, is a committed source URL;
-# bare URLs in prose are never read, and nothing is inferred.
+# only when its target, as Markdown decodes it (micromark's `decodeString`:
+# backslash escapes and character references; an autolink is never decoded), is
+# exactly a committed source URL; bare URLs in prose are never read, and nothing
+# is inferred.
 # ponytail: a scanner, not a CommonMark parser. Indented code, raw HTML other
 # than comments, list- and quote-aware blocks, setext headings, thematic breaks,
 # GFM tables and footnotes, and a GFM bare URL that runs into link syntax are
@@ -1366,6 +1369,36 @@ _LINK_TITLE: Final = r"(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\((?:[^)\\]|\\.
 #: line, or else nothing more on the destination's line.
 _DEFINITION_END: Final = re.compile(rf"(?:(?=[ \t\n])[ \t]*+\n?[ \t]*+{_LINK_TITLE}[ \t]*+|[ \t]*+)(?:\n|$)", re.DOTALL)
 _LABEL_SPACE: Final = re.compile(r"[\t\n\r ]+")
+#: micromark's `decodeString`: an escape, or a reference that ends in `;`. ASCII
+#: only, so no Unicode case folding widens a name or a digit.
+_ESCAPE_OR_REFERENCE: Final = re.compile(
+    r"\\([!-/:-@\[-`{-~])|&(#(?:[0-9]{1,7}|x[0-9a-f]{1,6})|[0-9a-z]{1,31});", re.ASCII | re.IGNORECASE
+)
+
+
+def _decoded(match: re.Match[str]) -> str:
+    escaped, reference = match.groups()
+    if escaped is not None:
+        return escaped
+    if reference[0] != "#":
+        # The HTML named references, each with its `;`: the table micromark's
+        # `character-entities` holds, with none of the legacy unterminated forms.
+        return html5.get(reference + ";", match.group())
+    hexadecimal = reference[1] in "xX"
+    code = int(reference[2:] if hexadecimal else reference[1:], 16 if hexadecimal else 10)
+    # Controls, surrogates, noncharacters and out of range are U+FFFD, as micromark makes them.
+    if (
+        code < 9
+        or code == 11
+        or 13 < code < 32
+        or 126 < code < 160
+        or 55_295 < code < 57_344
+        or 64_975 < code < 65_008
+        or (code & 65_535) in (65_534, 65_535)
+        or code > 1_114_111
+    ):
+        return "\ufffd"
+    return chr(code)
 
 
 def _link_label(text: str) -> str:
@@ -1374,10 +1407,10 @@ def _link_label(text: str) -> str:
 
 
 def _link_destination(text: str, start: int, max_depth: int = _DESTINATION_PAREN_DEPTH) -> tuple[str, int] | None:
-    """The link destination at `start`, as written, and where it ends; or None."""
+    """The link destination at `start`, as Markdown decodes it, and where it ends; or None."""
     angle = _ANGLE_DESTINATION.match(text, start)
     if angle is not None:
-        return angle.group(1), angle.end()
+        return _ESCAPE_OR_REFERENCE.sub(_decoded, angle.group(1)), angle.end()
     if text.startswith("<", start):
         return None
     depth, end = 0, start
@@ -1393,7 +1426,7 @@ def _link_destination(text: str, start: int, max_depth: int = _DESTINATION_PAREN
                 break
             depth -= 1
         end += 1
-    return (text[start:end], end) if depth == 0 else None
+    return (_ESCAPE_OR_REFERENCE.sub(_decoded, text[start:end]), end) if depth == 0 else None
 
 
 def _link_blocks(lines: list[str]) -> Iterable[str]:
@@ -1519,7 +1552,7 @@ def _block_links(block: str, definitions: Mapping[str, str]) -> list[tuple[int, 
 
 
 def answer_link_order(text: str, definitions: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """Every URL the answer visibly links, in the exact form written, first mention first.
+    """Every URL the answer visibly links, as Markdown decodes it, first mention first.
 
     `definitions` are the whole answer's, when `text` is one section of it.
     """
@@ -1529,7 +1562,7 @@ def answer_link_order(text: str, definitions: Mapping[str, str] | None = None) -
 
 
 def answer_link_urls(text: str, definitions: Mapping[str, str] | None = None) -> frozenset[str]:
-    """Every URL the answer visibly links, in the exact form written."""
+    """Every URL the answer visibly links, as Markdown decodes it."""
     return frozenset(answer_link_order(text, definitions))
 
 
@@ -1619,6 +1652,10 @@ def _valid(part_type: str, payload: dict[str, Any]) -> bool:
     return True
 
 
+#: A character Markdown's href (micromark's `normalizeUri`) would percent-encode.
+_HREF_ENCODES: Final = re.compile(r"[^!#$%&-;=?-Z_a-z~]|%(?![0-9A-Za-z]{2})")
+
+
 def source_preview_parts(
     parts: list[tuple[str, dict[str, Any]]],
     answer_text: str = "",
@@ -1629,7 +1666,8 @@ def source_preview_parts(
     answer; committed source order breaks ties), one per URL, at most eight.
     `web.preview`: the first such source that was opened in ANY of the message's
     searches. A source Platform would refuse (a non-default port, a site name over
-    128 bytes) gives no preview.
+    128 bytes) gives no preview, nor does one whose rendered link href is another
+    spelling (`|`, `[`, a bare `%`), since Open would reach a URL the link did not name.
     """
     sources: dict[str, Mapping[str, Any]] = {}
     opened: set[str] = set()
@@ -1645,6 +1683,8 @@ def source_preview_parts(
     links: list[tuple[str, dict[str, Any]]] = []
     web: list[tuple[str, dict[str, Any]]] = []
     for source in ordered:
+        if _HREF_ENCODES.search(source["url"]) is not None:
+            continue
         link = {"title": source["title"], "siteName": source["domain"], "url": source["url"]}
         if len(links) < LINK_PREVIEW_MAX_PER_MESSAGE and _valid(LINK_PREVIEW_PART_TYPE, link):
             links.append((LINK_PREVIEW_PART_TYPE, link))
