@@ -37,3 +37,13 @@ def test_unavailable_history_is_not_read_at_all() -> None:
         history_available=False,
     )
     assert (view.state, view.items, view.truncated) == ("unavailable", (), False)
+
+
+def test_a_state_that_cannot_be_interpreted_is_refused() -> None:
+    with pytest.raises(ValueError, match="not a projection state"):
+        RunAttempts(run_id="r", items=(), truncated=False, state="partial")
+
+
+def test_covered_with_nothing_in_it_is_a_contradiction() -> None:
+    with pytest.raises(ValueError, match="claims coverage it does not have"):
+        RunAttempts(run_id="r", items=(), truncated=False, state="covered")

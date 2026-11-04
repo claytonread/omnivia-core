@@ -31,6 +31,12 @@ class RunAttempts:
     state: Literal["covered", "empty", "unavailable"] = "covered"
 
     def __post_init__(self) -> None:
+        # `Literal` is not enforced at runtime, and this value crosses a boundary: a state
+        # the reader cannot interpret must fail here rather than reach a consumer.
+        if self.state not in ("covered", "empty", "unavailable"):
+            raise ValueError(f"{self.state!r} is not a projection state")
+        if self.state == "covered" and not self.items:
+            raise ValueError("a covered projection with no items claims coverage it does not have")
         if len(self.items) > MAX_ITEMS:
             raise ValueError(f"a projection of at most {MAX_ITEMS} items was handed {len(self.items)}")
 
