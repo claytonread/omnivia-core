@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
+from omnivia_core_runtime.execution.profile import canonical_hash
 from omnivia_core_runtime.execution.workflow import EXECUTION_CLASS_AGENT
 
 #: The component the B2 pilot's single step names.
@@ -36,6 +37,22 @@ class BuiltinImplementation:
     version: str
     execution_classes: frozenset[str]
     dispatch: str
+
+    def digest(self) -> str:
+        """The implementation's own address, for a binding to pin.
+
+        Derived from the four fields rather than stored, so two registrations that differ
+        in any of them cannot share an address -- and so the binding does not have to
+        invent a build hash for a built-in.
+        """
+        return canonical_hash(
+            {
+                "component_id": self.component_id,
+                "version": self.version,
+                "execution_classes": sorted(self.execution_classes),
+                "dispatch": self.dispatch,
+            }
+        )
 
 
 #: Every implementation a sealed plan may name, in one place so a reader can see the
