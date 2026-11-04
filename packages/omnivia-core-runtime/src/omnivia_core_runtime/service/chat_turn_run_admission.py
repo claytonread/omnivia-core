@@ -1,0 +1,123 @@
+"""Admit a chat turn as one canonical Run (D2, final piece).
+
+Uses the operation the catalogue already declares -- `chat.command` -- so no contract change
+is involved, and admits the six rows 0027 requires in ONE fenced transaction. Every write
+below has a producer in this repository; this module only sequences them.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Final
+
+from omnivia_core.contracts.v1 import RunDefinitionRef
+from omnivia_core_runtime.ownership.fencing import fenced_transaction
+from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
+from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1, PilotPolicy
+from omnivia_core_runtime.service.chat_turn_admission import (
+    admission_identity,
+    chat_turn_binding,
+)
+from omnivia_core_runtime.storage.agent_runtime import (
+    RunAdmission,
+    transaction_local_writer,
+)
+from omnivia_core_runtime.storage.workflow_runs import transaction_local_workflow_writer
+from omnivia_core_runtime.storage.workflow_runtime_hardening import BoundRunAdmission
+
+CHAT_TURN_JOB_TYPE: Final = "chat.generation"
+#: The operation the catalogue already declares; it is the claim's operation, not a new one.
+CHAT_TURN_ORIGINATING_OPERATION: Final = "chat.submit"
+
+
+def _timestamp(microseconds: int) -> str:
+    """The jobs tables' TEXT timestamp, in the same rendering the jobs machinery uses."""
+    from datetime import UTC, datetime
+
+    moment = datetime.fromtimestamp(microseconds / 1_000_000, tz=UTC)
+    return moment.isoformat(timespec="microseconds")
+
+
+def admit_chat_turn_run(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    conversation_id: str,
+    trigger_message_id: str,
+    job_id: str,
+    claim_id: str,
+    principal_id: str,
+    idempotency_key: str,
+    request_digest: str,
+    audit_ref: str,
+    now_us: int,
+    plan,
+    policy: PilotPolicy = B2_PILOT_V1,
+) -> str:
+    """Admit the turn and return its Run id. Replaying the same request returns the same id."""
+    run_id = admission_identity(
+        workspace_id=workspace_id,
+        conversation_id=conversation_id,
+        trigger_message_id=trigger_message_id,
+        plan_hash=plan.content_hash,
+    )
+    moment = _timestamp(now_us)
+    with fenced_transaction(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ):
+        connection.execute(
+            "INSERT INTO omnivia_durable_jobs "
+            "(job_id, job_type, state, payload_json, created_at, updated_at, "
+            "fencing_generation, claimed_by_service_instance) "
+            "VALUES (?, ?, 'claimed', '{}', ?, ?, ?, ?)",
+            (job_id, CHAT_TURN_JOB_TYPE, moment, moment, fencing_generation,
+             identity.service_instance_id),
+        )
+        connection.execute(
+            "INSERT INTO omnivia_job_application_metadata "
+            "(workspace_id, job_id, job_kind, originating_operation, audit_ref, "
+            "created_at_us, terminal_result_kind, supports_checkpoint_resume, max_attempts) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'chat.completion', 1, ?)",
+            (workspace_id, job_id, CHAT_TURN_JOB_TYPE, CHAT_TURN_ORIGINATING_OPERATION,
+             audit_ref, now_us, policy.generation_attempts),
+        )
+        connection.execute(
+            "INSERT INTO omnivia_idempotency_claims "
+            "(claim_id, workspace_id, principal_id, operation, idempotency_key, "
+            "request_digest, audit_ref, claimed_at_us) "
+            "VALUES (?, ?, ?, 'chat.command', ?, ?, ?, ?)",
+            (claim_id, workspace_id, principal_id, idempotency_key, request_digest,
+             audit_ref, now_us),
+        )
+        transaction_local_writer(connection, workspace_id=workspace_id).admit_run(
+            RunAdmission(
+                run_id=run_id,
+                job_id=job_id,
+                claim_id=claim_id,
+                definition=RunDefinitionRef(
+                    definition_kind="workflow",
+                    definition_id=plan.workflow_id,
+                    definition_version=plan.version,
+                ),
+                logical_key=idempotency_key,
+                originating_operation=CHAT_TURN_ORIGINATING_OPERATION,
+                audit_ref=audit_ref,
+                admitted_at_us=now_us,
+            )
+        )
+        transaction_local_workflow_writer(connection, workspace_id=workspace_id).admit_run(
+            BoundRunAdmission(
+                run_id=run_id,
+                workflow_id=plan.workflow_id,
+                workflow_version=plan.version,
+                plan_hash=plan.content_hash,
+                bound_at_us=now_us,
+                binding=chat_turn_binding(plan, bound_at_us=now_us, policy=policy),
+            )
+        )
+    return run_id
