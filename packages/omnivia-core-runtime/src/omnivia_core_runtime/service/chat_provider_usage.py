@@ -95,20 +95,27 @@ def provider_usage_from_event(provider_event: Mapping[str, Any]) -> ReportedUsag
 def read_budget_state(
     connection: sqlite3.Connection, *, workspace_id: str, workflow_run_id: str
 ) -> BudgetState:
-    """What one Run's observations say about its token allowance.
+    """What one Run's invocations say about its token allowance.
 
     `consumed_tokens` is the sum of every REPORTED invocation's two legs, and
-    `unresolved_invocations` counts the invocations that reported nothing -- which is what
-    makes `remaining_tokens` answer `None` rather than a number. In-flight work is not
-    `reserved_tokens`: a pre-dispatch reservation is a separate fact and is not implemented
-    yet, so this never claims to know about tokens that have been promised but not spent.
+    `unresolved_invocations` counts every invocation of the Run's job WITHOUT a report --
+    one observed `unavailable`, and one with no observation at all. The second kind is
+    real: a stop writes no usage row, a stream that throws mid-way carries no invocation
+    id to name, and an invocation still in flight has reported nothing yet. Counting only
+    `unavailable` rows read all three as "consumed 0, full allowance". Deriving the
+    unknown from the invocations themselves is what makes `remaining_tokens` answer `None`
+    whenever any usage is unknown. In-flight work is not `reserved_tokens`: a pre-dispatch
+    reservation is a separate fact and is not implemented yet.
     """
     row = connection.execute(
-        "SELECT COALESCE(SUM(CASE WHEN usage_state = 'reported' "
-        "THEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) ELSE 0 END), 0), "
-        "COALESCE(SUM(CASE WHEN usage_state = 'unavailable' THEN 1 ELSE 0 END), 0) "
-        "FROM omnivia_provider_usage_observations "
-        "WHERE workspace_id = ? AND workflow_run_id = ?",
+        "SELECT COALESCE(SUM(CASE WHEN u.usage_state = 'reported' "
+        "THEN u.input_tokens + u.output_tokens ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN u.usage_state = 'reported' THEN 0 ELSE 1 END), 0) "
+        "FROM omnivia_provider_invocations i "
+        "JOIN omnivia_runtime_runs r ON r.workspace_id = i.workspace_id AND r.job_id = i.job_id "
+        "LEFT JOIN omnivia_provider_usage_observations u "
+        "ON u.workspace_id = i.workspace_id AND u.provider_invocation_id = i.invocation_id "
+        "WHERE i.workspace_id = ? AND r.run_id = ?",
         (workspace_id, workflow_run_id),
     ).fetchone()
     return BudgetState(

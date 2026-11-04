@@ -189,3 +189,77 @@ def test_an_unresolved_invocation_makes_the_remaining_allowance_unprovable(
     )
     assert state.unresolved_invocations == 1
     assert remaining_tokens(B2_PILOT_V1, state) is None
+
+
+# --- missing usage is not zero, on the paths that write no observation --------------------
+
+
+def _budget(holder: Any) -> Any:
+    run_id = str(holder.connection.execute(
+        "SELECT run_id FROM omnivia_runtime_runs"
+    ).fetchone()[0])
+    return read_budget_state(
+        holder.connection, workspace_id=WORKSPACE_ID, workflow_run_id=run_id
+    )
+
+
+def test_a_first_attempt_that_throws_mid_stream_leaves_the_allowance_unprovable(
+    seeded: Any,
+) -> None:
+    """The invocation was made and reported nothing: unknown, never "consumed 0".
+
+    The synthesized terminal event carries no invocation id and a first attempt records
+    none on its row, so no observation is written -- and the budget read that counted only
+    `unavailable` rows answered a full allowance.
+    """
+    def throws(request: Any) -> Any:
+        common = {
+            "invocationId": request.invocation_id,
+            "attemptId": f"{request.invocation_id}.transport-1",
+            "schemaVersion": 1,
+            "occurredAt": "2055-01-01T00:00:01Z",
+            "receivedAt": "2055-01-01T00:00:01Z",
+        }
+        yield {**common, "ordinal": 0, "eventType": "stream-start"}
+        raise RuntimeError("the transport dropped")
+
+    run(seeded, Scripted(throws))
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_provider_invocations"
+    ).fetchone() == (1,)
+    assert _observations(seeded) == []
+    state = _budget(seeded)
+    assert (state.consumed_tokens, state.unresolved_invocations) == (0, 1)
+    assert remaining_tokens(B2_PILOT_V1, state) is None
+
+
+def test_an_invocation_with_no_observation_yet_is_unresolved(seeded: Any) -> None:
+    """In flight, or stopped (a stop writes no usage row): reported nothing, so unknown."""
+    base.claim_queued_generation(
+        seeded.connection,
+        seeded.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+        queued_submission_id=base.QUEUE_ID,
+        generation_job_id=base.JOB_ID,
+        generation_attempt_id=base.ATTEMPT_ID,
+        trigger_message_id=base.TRIGGER_MESSAGE_ID,
+        lease_owner=base.LEASE_OWNER,
+        now_us=base.BASE_US + 20,
+    )
+    base.chat.append_provider_invocation_once(
+        seeded.connection,
+        seeded.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+        invocation_id="provider-invocation-in-flight",
+        conversation_id=base.CONVERSATION_ID,
+        job_id=base.JOB_ID,
+        generation_attempt_id=base.ATTEMPT_ID,
+        configured_connection_id="provider-connection-manifest-1",
+        configured_model_id="provider-model-manifest-1",
+        created_at_us=base.BASE_US + 30,
+    )
+    state = _budget(seeded)
+    assert (state.consumed_tokens, state.unresolved_invocations) == (0, 1)
+    assert remaining_tokens(B2_PILOT_V1, state) is None
