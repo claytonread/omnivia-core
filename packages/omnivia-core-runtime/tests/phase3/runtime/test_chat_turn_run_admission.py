@@ -9,7 +9,10 @@ import pytest
 import test_chat_request_manifest as manifest
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.service.chat_turn_admission import admission_identity
-from omnivia_core_runtime.service.chat_turn_run_admission import admit_chat_turn_run
+from omnivia_core_runtime.service.chat_turn_run_admission import (
+    admit_chat_turn_run,
+    link_attempt_to_run,
+)
 from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from omnivia_core_runtime.storage.workflow_runs import workflow_writer
@@ -25,6 +28,8 @@ def sealed(tmp_path: Path) -> Iterator[manifest.m1.Owned]:
     materialise_phase0_baseline(path)
     manifest.m1.bootstrap_and_migrate(path, workspace_id=WS)
     holder = manifest.m1.take_ownership(path)
+    # A real attempt to link: the link's foreign key is the attempt row itself.
+    manifest.seed_running_attempt(holder)
     with fenced_transaction(
         holder.connection, holder.identity, workspace_id=WS,
         fencing_generation=holder.generation,
@@ -95,3 +100,33 @@ def test_a_different_job_under_the_same_identity_refuses(sealed) -> None:
     assert sealed.connection.execute(
         "SELECT COUNT(*) FROM omnivia_runtime_runs"
     ).fetchone() == (1,)
+
+
+def test_an_attempt_links_to_its_run_once_and_cannot_be_relinked(sealed) -> None:
+    run_id = admit(sealed)
+    with fenced_transaction(
+        sealed.connection, sealed.identity, workspace_id=WS,
+        fencing_generation=sealed.generation,
+    ):
+        link_attempt_to_run(
+            sealed.connection, workspace_id=WS, run_id=run_id,
+            generation_job_id=manifest.JOB_ID,
+            generation_attempt_id=manifest.ATTEMPT_ID,
+            turn_id=None, linked_at_us=manifest.BASE_US,
+        )
+    assert sealed.connection.execute(
+        "SELECT run_id, turn_id FROM omnivia_chat_turn_run_links"
+    ).fetchall() == [(run_id, None)]
+    # One row per attempt: a second link is a conflict, not a reassignment.
+    import sqlite3 as _sqlite3
+
+    with pytest.raises(_sqlite3.IntegrityError), fenced_transaction(
+        sealed.connection, sealed.identity, workspace_id=WS,
+        fencing_generation=sealed.generation,
+    ):
+        link_attempt_to_run(
+            sealed.connection, workspace_id=WS, run_id=run_id,
+            generation_job_id=manifest.JOB_ID,
+            generation_attempt_id=manifest.ATTEMPT_ID,
+            turn_id=None, linked_at_us=manifest.BASE_US + 1,
+        )

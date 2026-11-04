@@ -141,3 +141,35 @@ def admit_chat_turn_run(
             )
         )
     return run_id
+
+
+def link_attempt_to_run(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    run_id: str,
+    generation_job_id: str,
+    generation_attempt_id: str,
+    turn_id: str | None,
+    linked_at_us: int,
+) -> None:
+    """Link one attempt (and its turn, when it has one) to the Run it ran under.
+
+    Append-only and one row per attempt: an attempt cannot belong to two Runs, so a second
+    link is a conflict at the primary key rather than a reassignment. `turn_id` is optional
+    because an attempt that never reached a provider has no turn -- and inventing one to
+    fill the column is what the resolution forbids.
+    """
+    connection.execute(
+        "INSERT INTO omnivia_chat_turn_run_links "
+        "(workspace_id, run_id, generation_job_id, generation_attempt_id, turn_id, "
+        "linked_at_us, schema_version) VALUES (?, ?, ?, ?, ?, ?, 1)",
+        (
+            workspace_id,
+            run_id,
+            generation_job_id,
+            generation_attempt_id,
+            turn_id,
+            linked_at_us,
+        ),
+    )
