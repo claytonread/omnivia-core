@@ -20,15 +20,15 @@ from typing import Any
 
 import pytest
 import test_chat_request_manifest as base
+from omnivia_core_runtime.service import chat_generation_executor as executor_module
 from omnivia_core_runtime.service.b2_pilot_budget import remaining_tokens
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
+from omnivia_core_runtime.service.chat_generation import BoundaryUnavailable
 from omnivia_core_runtime.service.chat_provider_usage import (
     ReportedUsage,
     provider_usage_from_event,
     read_budget_state,
 )
-from omnivia_core_runtime.service import chat_generation_executor as executor_module
-from omnivia_core_runtime.service.chat_generation import BoundaryUnavailable
 from test_chat_direction_continuation import Scripted, play, run, status, steer
 
 m1 = base.m1
