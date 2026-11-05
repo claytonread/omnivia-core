@@ -1473,6 +1473,91 @@ def test_a_retryable_failure_keeps_the_run_open_and_a_successful_retry_ends_it(
     ] == ["run_admitted", "run_started", "run_succeeded"]
 
 
+def test_a_running_retry_attempt_can_be_stopped(seeded: m1.Owned) -> None:
+    """A retry runs under a job row 0029 froze at `failed`; Stop must still reach it.
+
+    StopGeneration required that row to read `running`, so no retry -- one whose execution
+    never happened after the commit, or one still streaming -- could be stopped, and its
+    status read `running` with nothing that could end it.
+    """
+    first = _run_executor(
+        seeded,
+        FakeClock(wall=WALL),
+        lambda _request: (),
+        _executor_config(connection_id=""),
+        "cmd-stop-retry",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    events_before = len(
+        chat.read_generation_events(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    )
+    retried = _dispatcher(seeded, execute_generation=lambda **_fields: None).dispatch(
+        _request(
+            _retry_generation_command(command_id="cmd-stop-retry-retry", job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key="idem-stop-retry-retry",
+            request_id="req-stop-retry-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+    assert isinstance(retried, SuccessResponseEnvelope), retried
+    retry_attempt_id = retry_generation_attempt_id("cmd-stop-retry-retry", job_id)
+
+    def stop(command_id: str) -> Any:
+        return _dispatcher(seeded).dispatch(
+            _request(
+                _stop_generation_command(command_id=command_id, job_id=job_id),
+                command_name="StopGeneration",
+                idempotency_key=f"idem-{command_id}",
+                request_id=f"req-{command_id}",
+                expected_sequence=SEEDED_SEQUENCE + 1,
+            )
+        )
+
+    response = stop("cmd-stop-retry-stop")
+
+    assert isinstance(response, SuccessResponseEnvelope), response
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id, status.sanitized_error_code) == (
+        "cancelled", retry_attempt_id, "cancelled",
+    )
+    assert status.finished_at_us is not None
+    # The job row stays where 0029 froze it; the stop names the retry, not attempt one.
+    job = chat.read_generation_job(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert job is not None and job.state == "failed"
+    events = chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert [
+        (event.event_type, event.generation_attempt_id, event.generation_event_sequence)
+        for event in events[events_before:]
+    ] == [("chat.generation.cancelled", retry_attempt_id, events_before + 1)]
+    assert [
+        (outcome.generation_attempt_id, outcome.terminal_state)
+        for outcome in chat.read_generation_attempt_outcomes(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    ][-1] == (retry_attempt_id, "cancelled")
+    retry = chat.read_generation_attempt(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_attempt_id=retry_attempt_id
+    )
+    assert retry is not None and (retry.state, retry.ended_at_us is not None) == (
+        "cancelled", True,
+    )
+    assert _run_status(seeded) == ("cancelled", True)
+    # Stopped once: a second stop finds nothing running.
+    again = stop("cmd-stop-retry-stop-again")
+    assert isinstance(again, ErrorResponseEnvelope) and again.error.code == "conflict"
+
+
 def test_retry_generation_non_retryable_job_conflicts_without_writes(
     seeded: m1.Owned,
 ) -> None:
