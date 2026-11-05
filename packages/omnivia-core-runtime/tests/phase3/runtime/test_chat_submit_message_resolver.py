@@ -36,6 +36,7 @@ from omnivia_core_runtime.service.chat_generation import (
 from omnivia_core_runtime.service.chat_generation_executor import (
     ChatGenerationExecutor,
     GenerationExecutorConfig,
+    ProviderRouteUnavailable,
 )
 from omnivia_core_runtime.service.chat_part_registry import (
     DATA_TABLE_RESPONSE_SCHEMA_REF,
@@ -2131,6 +2132,69 @@ def test_a_retrys_tool_call_states_are_published_on_the_job_stream(seeded: m1.Ow
     )
     assert job is not None
     assert (job.state, job.last_event_sequence) == ("failed", first.last_event_sequence)
+
+
+def test_a_retrys_message_carries_none_of_the_failed_attempts_tool_calls(
+    seeded: m1.Owned,
+) -> None:
+    """A Retry's answer is its own attempt's: no part for a call the failed attempt made.
+
+    The Message read its tool calls by JOB while its text is this attempt's, so a retry
+    that only wrote text stated attempt one's denied `read_file` as part of its answer.
+    """
+
+    def first_provider(request: Any) -> Iterator[Any]:
+        started = next(_stream(request, ()))
+        yield started
+        yield {
+            **started, "ordinal": 1, "eventType": "tool-call", "toolCallId": "call-1",
+            "stepId": "provider-step-1", "toolName": "read_file", "input": {"path": "a"},
+        }
+        raise ProviderRouteUnavailable("the connection dropped mid-stream")
+
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), first_provider, _executor_config(), "cmd-tool-leak"
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None and status.state == "retryable"
+    ((first_call_state,),) = seeded.connection.execute(
+        "SELECT state FROM omnivia_chat_tool_calls WHERE generation_attempt_id = ?",
+        (first.current_attempt_id,),
+    ).fetchall()
+    assert first_call_state == "denied"
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=lambda request: _stream(request, ("fresh answer",)),
+        config=_executor_config(),
+    )
+    retried = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(command_id="cmd-tool-leak-retry", job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key="idem-tool-leak-retry",
+            request_id="req-tool-leak-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(retried, SuccessResponseEnvelope), retried
+    ((message_id,),) = seeded.connection.execute(
+        "SELECT message_id FROM omnivia_chat_messages WHERE generation_job_id = ?", (job_id,)
+    ).fetchall()
+    parts = chat.read_message_parts(
+        seeded.connection, workspace_id=WORKSPACE_ID, message_id=message_id
+    )
+    assert [(part.part_type, dict(part.payload)) for part in parts] == [
+        ("text", {"text": "fresh answer"})
+    ]
 
 
 def test_retry_generation_non_retryable_job_conflicts_without_writes(

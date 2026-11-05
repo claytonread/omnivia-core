@@ -2552,6 +2552,7 @@ class ChatGenerationExecutor:
                         result_message_id = self._materialize_assistant(
                             job=job,
                             attempt_id=attempt_id,
+                            hops=hops,
                             text="".join(hop.prior_text for hop in hops)
                             + "".join(chunk.text_content for chunk in durable_chunks),
                             guardrail_notice=guardrail,
@@ -3377,18 +3378,24 @@ class ChatGenerationExecutor:
         *,
         job: chat.GenerationJob,
         attempt_id: str,
+        hops: tuple[_Hop, ...],
         text: str,
         guardrail_notice: str | None = None,
     ) -> str:
         message_id = _stable_id("assistant", job.generation_job_id)
         # C9: read BEFORE the hash, because the hash is over the whole part
-        # list. Read by job, not attempt: `text` above is assembled across
-        # every hop of this Generation, so the parts beside it must span the
-        # same attempts or the Message would state only its last hop's calls.
-        all_calls = chat.read_chat_tool_calls_for_generation_job(
-            self.connection,
-            workspace_id=self.workspace_id,
-            generation_job_id=job.generation_job_id,
+        # list. The parts span exactly the attempts `text` does: this one and
+        # each hop it continued from. Not the whole job: a Retry is not a hop,
+        # so the attempt it replaced is not in this answer.
+        answered_by = {attempt_id, *(hop.prior_attempt_id for hop in hops)}
+        all_calls = tuple(
+            call
+            for call in chat.read_chat_tool_calls_for_generation_job(
+                self.connection,
+                workspace_id=self.workspace_id,
+                generation_job_id=job.generation_job_id,
+            )
+            if call.generation_attempt_id in answered_by
         )
         # A reported plan is a fact carrier, not a tool part; the user's requested
         # view of the LAST reported plan is the only thing it becomes.
