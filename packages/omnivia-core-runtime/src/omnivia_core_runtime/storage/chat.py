@@ -5330,15 +5330,17 @@ def read_chat_tool_calls_for_conversation(
 
     Ordered by `created_at_us` then `tool_call_id`, matching
     `read_chat_tool_calls`, so a call's position in a snapshot is the position it
-    has everywhere else.
+    has everywhere else. Past the bound the NEWEST calls are kept -- the one a
+    turn may be blocked on is the newest -- so the read runs newest first and is
+    reversed back into that order.
     """
     rows = connection.execute(
         f"SELECT {_CHAT_TOOL_CALL_COLUMNS} FROM omnivia_chat_tool_calls "
         "WHERE workspace_id = ? AND conversation_id = ? "
-        "ORDER BY created_at_us, tool_call_id LIMIT ?",
+        "ORDER BY created_at_us DESC, tool_call_id DESC LIMIT ?",
         (workspace_id, conversation_id, maximum + 1),
     ).fetchall()
-    calls = tuple(_chat_tool_call_from_row(row) for row in rows[:maximum])
+    calls = tuple(_chat_tool_call_from_row(row) for row in reversed(rows[:maximum]))
     return calls, len(rows) > maximum
 
 
