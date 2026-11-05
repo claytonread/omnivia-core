@@ -12,6 +12,9 @@ from typing import Any, ClassVar
 
 import pytest
 import test_application_audit_idempotency_migration as m1
+import test_rt202_policy_budget_snapshot_repository as r202
+import test_rt203_approval_capability_grant_repository as r203
+import test_rt203_effect_transaction_migration as m23
 import test_v06_5_s0_mutation_foundation as s0
 from jsonschema import Draft202012Validator
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
@@ -47,10 +50,13 @@ from omnivia_core_runtime.service.dispatch import Dispatcher
 from omnivia_core_runtime.service.handlers.workflow import (
     WORKFLOW_CONTROL_OPERATION,
     WORKFLOW_INSPECT_OPERATION,
+    WORKFLOW_REVIEW_OPERATION,
+    WorkflowHandlers,
 )
 from omnivia_core_runtime.service.main import _default_chat_generation
 from omnivia_core_runtime.service.operations import SERVICE_OPERATIONS
 from omnivia_core_runtime.storage import chat
+from omnivia_core_runtime.storage.agent_runtime import runtime_writer
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from omnivia_core_runtime.storage.runtime_stop import (
     RunStopRequest,
@@ -1742,16 +1748,65 @@ def test_workflow_control_refuses_a_chat_run_and_writes_nothing(seeded: m1.Owned
     assert inspected.result["run"]["run_status"] == "running"
 
 
+def _seed_unresolved_effect(holder: m1.Owned, run_id: str, audit_ref: str) -> None:
+    """One effect of this Run whose only answer is `unknown`, as a workflow Run's can be.
+
+    Seeded, because Core gives a chat Run no step, attempt or capability grant, so no
+    effect and so no stop obligation. No Core writer declares an effect today at all.
+    """
+    at_us = BASE_US + 1_000_000
+    with runtime_writer(
+        holder.connection, holder.identity,
+        workspace_id=WORKSPACE_ID, fencing_generation=holder.generation,
+    ) as writer:
+        writer.append_run_step(
+            run_id=run_id, run_step_id="step-unresolved", ordinal=1, step_kind="plan",
+            created_at_us=at_us, status="running",
+        )
+        writer.start_attempt(
+            attempt_id="att-unresolved", run_id=run_id, run_step_id="step-unresolved",
+            attempt_number=1, started_at_us=at_us,
+        )
+        writer.append_policy_snapshot(r202.policy(
+            run_id=run_id, pinned_at=WALL.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            audit_reference=audit_ref,
+        ))
+        writer.issue_capability_grant(
+            r203.grant(run_id=run_id, granted_at=WALL.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        )
+        for table, row in (
+            (m23.INTENTS, m23.intent_row(
+                run_id=run_id, run_step_id="step-unresolved", attempt_id="att-unresolved",
+                capability_grant_id=r203.GRANT_ID, declared_at_us=at_us,
+            )),
+            (m23.SETTLEMENTS, m23.settlement_row(
+                run_id=run_id, outcome="unknown", effect_receipt_id=None,
+                reason="provider_unreachable", settled_at_us=at_us, audit_ref=audit_ref,
+            )),
+        ):
+            holder.connection.execute(
+                f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                tuple(row.values()),
+            )
+
+
 @pytest.mark.parametrize("ended_by", ["settled-stop", "unsettled-stop", "legacy-failed-run"])
 def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider(
-    seeded: m1.Owned, ended_by: str
+    seeded: m1.Owned, ended_by: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """C05/T-0688: a Run that is terminal, or carries an unsettled stop, dispatches nothing.
 
     The chat executor checked only that a Run existed. Retry opens under the Run it
     continues, so a Run a stop had already ended still called the provider and its
-    Generation succeeded beside a `cancelled` Run. Both stops are written the way the old
-    `workflow.control` wrote them: settled (the Run ends `cancelled`), or intent only.
+    Generation succeeded beside a `cancelled` Run.
+
+    `settled-stop` is what the old `workflow.control` cancel wrote for every chat Run: a
+    chat Run has no effect obligation, so the cancel settled at once (the Run ends
+    `cancelled`). `unsettled-stop` is the one unsettled stop the ledger admits:
+    `cancellation_pending_reconciliation`, the intent plus an observation naming an open
+    obligation, written here by that old cancel itself. Core never wrote it for a chat
+    Run -- the effect behind it is seeded -- so this case holds the executor to the
+    scheduler's rule rather than modelling a chat Run Core produced.
 
     `legacy-failed-run` is the shape a build between c6c38a06 and 9cbf8bc2 left: the Run
     ended `failed` at a retryable failure, the Generation still `retryable`. Its Retry is
@@ -1769,14 +1824,6 @@ def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider
     (audit_ref,) = seeded.connection.execute(
         "SELECT audit_ref FROM omnivia_job_application_metadata WHERE job_id = ?", (job_id,)
     ).fetchone()
-    stop = RunStopRequest(
-        stop_request_id="stop-run-stopped",
-        run_id=run_id,
-        requested_at_us=BASE_US + 2_000_000,
-        requested_by=PRINCIPAL,
-        reason="operator.cancelled",
-        audit_ref=str(audit_ref),
-    )
     if ended_by == "legacy-failed-run":
         with fenced_transaction(
             seeded.connection, seeded.identity,
@@ -1787,24 +1834,44 @@ def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider
                 attempt_id=first.current_attempt_id, terminal_state="failed",
                 now_us=BASE_US + 2_000_000,
             )
-    else:
+    elif ended_by == "settled-stop":
         with runtime_stop_writer(
             seeded.connection, seeded.identity,
             workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation,
         ) as writer:
-            if ended_by == "settled-stop":
-                writer.stop_run(
-                    stop,
-                    runtime_event_id="runtime-event-run-stopped",
-                    occurred_at_us=BASE_US + 2_000_000,
-                    completed_at_us=BASE_US + 2_000_000,
-                )
-            else:
-                writer.record_stop_intent(stop)
+            writer.stop_run(
+                RunStopRequest(
+                    stop_request_id="stop-run-stopped",
+                    run_id=run_id,
+                    requested_at_us=BASE_US + 2_000_000,
+                    requested_by=PRINCIPAL,
+                    reason="operator.cancelled",
+                    audit_ref=str(audit_ref),
+                ),
+                runtime_event_id="runtime-event-run-stopped",
+                occurred_at_us=BASE_US + 2_000_000,
+                completed_at_us=BASE_US + 2_000_000,
+            )
+    else:
+        _seed_unresolved_effect(seeded, run_id, str(audit_ref))
+        with monkeypatch.context() as patch:  # the build before 61722ca2 served chat Runs
+            patch.setattr(WorkflowHandlers, "_controllable_view", WorkflowHandlers._view)
+            pending = _workflow_request(
+                seeded, WORKFLOW_CONTROL_OPERATION, {"run_id": run_id, "action": "cancel"},
+                "req-run-stopped-cancel", idempotency_key="idem-run-stopped-cancel",
+            )
+        assert isinstance(pending, SuccessResponseEnvelope), pending
+        assert pending.result["disposition"] == "cancellation_pending_reconciliation"
+        # Not the corrupt intent-only shape: review reads this stop.
+        reviewed = _workflow_request(
+            seeded, WORKFLOW_REVIEW_OPERATION, {"run_id": run_id}, "req-run-stopped-review",
+            idempotency_key=None,
+        )
+        assert isinstance(reviewed, SuccessResponseEnvelope), reviewed
     run_before = _run_status(seeded)
     assert run_before == {
         "settled-stop": ("cancelled", True),
-        "unsettled-stop": ("running", False),
+        "unsettled-stop": ("uncertain", False),
         "legacy-failed-run": ("failed", True),
     }[ended_by]
 
