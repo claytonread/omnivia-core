@@ -1937,6 +1937,93 @@ def test_a_streaming_retry_can_be_stopped_after_it_appended_its_own_events(
     ).fetchone() == (0,)
 
 
+def test_a_retrys_tool_call_states_are_published_on_the_job_stream(seeded: m1.Owned) -> None:
+    """A recorded tool-call state is a published one, on a retry as on attempt one.
+
+    The publisher asked "has this JOB ended?", so a retry -- whose stream already holds
+    attempt one's `failed` -- recorded its call's states and published none. Behind that,
+    it took the frozen job row's `last_event_sequence + 1`, a position the retry's own
+    `started` event already holds.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-tool-retry",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    retry_attempt_id = retry_generation_attempt_id("cmd-tool-retry-retry", job_id)
+
+    def provider(request: Any) -> Iterator[Any]:
+        streamed = list(_stream(request, ("hello",)))
+        tool_call = {
+            **streamed[0], "ordinal": 2, "eventType": "tool-call", "toolCallId": "call-1",
+            "stepId": "provider-step-1", "toolName": "read_file", "input": {"path": "a"},
+        }
+        yield from (*streamed[:2], tool_call, {**streamed[2], "ordinal": 3})
+
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=provider,
+        config=_executor_config(),
+    )
+    retried = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(command_id="cmd-tool-retry-retry", job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key="idem-tool-retry-retry",
+            request_id="req-tool-retry-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(retried, SuccessResponseEnvelope), retried
+    (tool_call_id,) = (
+        str(row[0])
+        for row in seeded.connection.execute(
+            "SELECT tool_call_id FROM omnivia_chat_tool_calls WHERE generation_attempt_id = ?",
+            (retry_attempt_id,),
+        )
+    )
+    recorded = [
+        (event.lifecycle_sequence, event.state)
+        for event in chat.read_chat_tool_lifecycle(
+            seeded.connection, workspace_id=WORKSPACE_ID, tool_call_id=tool_call_id
+        )
+    ]
+    assert recorded, "the retry recorded no tool-call state"
+    events = chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert [event.generation_event_sequence for event in events] == list(
+        range(1, len(events) + 1)
+    )
+    published = [
+        (dict(event.payload)["lifecycleSequence"], dict(event.payload)["state"])
+        for event in events
+        if event.event_type == "chat.tool_call.state_changed"
+        and dict(event.payload)["toolCallId"] == tool_call_id
+    ]
+    assert published == recorded
+    assert events[-1].event_type == "chat.generation.succeeded"
+    assert events[-1].generation_attempt_id == retry_attempt_id
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id) == ("succeeded", retry_attempt_id)
+    assert _run_status(seeded) == ("succeeded", True)
+    # The job row stays where 0029 froze it at attempt one.
+    job = chat.read_generation_job(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert job is not None
+    assert (job.state, job.last_event_sequence) == ("failed", first.last_event_sequence)
+
+
 def test_retry_generation_non_retryable_job_conflicts_without_writes(
     seeded: m1.Owned,
 ) -> None:
