@@ -753,10 +753,14 @@ def _run_projections(
 
     No item here is inferred from streamed text or from a job's state: `state`, `truncated`
     and the attempt list all come from the link table and the job's own attempt rows.
+
+    The bound keeps the NEWEST Runs: the jobs are walked newest first and the result put
+    back in job order, so a conversation past the bound still publishes the current
+    reply's Run instead of its oldest 64.
     """
     out: list[Mapping[str, Any]] = []
     truncated = False
-    for job_id in job_ids:
+    for job_id in reversed(job_ids):
         projected = project_job_run(
             connection, workspace_id=query.workspace_id, generation_job_id=job_id
         )
@@ -793,6 +797,7 @@ def _run_projections(
             "truncated": view.truncated,
             "attempts": attempts,
         })
+    out.reverse()
     return out, truncated
 
 

@@ -241,6 +241,8 @@ def test_the_route_names_no_turn_where_none_was_recorded(admitted: Any) -> None:
 def test_the_route_is_bounded_and_says_when_it_truncated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The bound keeps the NEWEST Runs, still in job order: keeping the oldest dropped the
+    current reply's Run from any conversation past the bound."""
     from omnivia_core_runtime.service.chat_turn_run_projection import RunAttempts
 
     def fake(connection: Any, *, workspace_id: str, generation_job_id: str):
@@ -260,7 +262,7 @@ def test_the_route_is_bounded_and_says_when_it_truncated(
     projections, truncated = chat_snapshot._run_projections(None, _query(), jobs)  # type: ignore[arg-type]
     assert truncated is True
     assert len(projections) == chat_snapshot.RUN_PROJECTION_MAX
-    assert [entry["generationJobId"] for entry in projections] == jobs[: chat_snapshot.RUN_PROJECTION_MAX]
+    assert [entry["generationJobId"] for entry in projections] == jobs[-chat_snapshot.RUN_PROJECTION_MAX :]
 
 
 def test_the_route_publishes_nothing_when_no_job_was_admitted(
