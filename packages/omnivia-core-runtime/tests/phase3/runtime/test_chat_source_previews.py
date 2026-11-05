@@ -165,12 +165,9 @@ def test_a_link_the_reader_sees_cites_its_source(seeded: Any, text: str) -> None
 @pytest.mark.parametrize(
     "text",
     [
-        # 31OCT-2: Markdown renders these as code, raw HTML or an unreferenced footnote, never a link.
-        f"\n\n    [hidden]({A})\n",
-        f"\n\n<div>\n[hidden]({A})\n</div>\n",
-        f"\n\n- ```\n  [hidden]({A})\n  ```\n",
-        f"\n\n[^1]: [hidden]({A})\n",
-        # r2-link round 2: the three answers c94214c4 regressed against c6c38a06.
+        # r2-link round 2: answers that draw no link and that c6c38a06's reading does not cite,
+        # which a reading that modelled GFM tables did. (What is drawn or opened is Platform's
+        # host gate's call; Core's scan is a pre-filter that only must not regress here.)
         f'\n\n| a | b |\n|---|---|\n| <span title="| `"> [x]({A}) ` | z |\n',
         f"\n\n-:\nx|<!--\n[x]({A})-->\n",
         f"\n\n:-\nx|`\n[x]({A})`\n",

@@ -1131,50 +1131,8 @@ def _trigger_requested_research(connection: sqlite3.Connection, *, workspace_id:
 _REPORT_HEADING: Final = re.compile(r" {0,3}##(?![^ \t])")
 #: A CommonMark fence opener or closer: up to three spaces, then 3+ ``` or ~~~.
 _FENCE: Final = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-#: Container markers: a block quote's `>` with its optional space, a list item's bullet
-#: or number. A line's leading run of marker characters has its tabs expanded first.
-_QUOTE_MARKER: Final = re.compile(r" {0,3}> ?")
-_LIST_MARKER: Final = re.compile(r" {0,3}(?:[-+*]|([0-9]{1,9})[.)])(?= |$)")
-_LEADING_MARKERS: Final = re.compile(r"[ \t>*+\-.)0-9]*")
-_THEMATIC_BREAK: Final = re.compile(r" {0,3}(?:(?:\*[ \t]*+){3,}+|(?:-[ \t]*+){3,}+|(?:_[ \t]*+){3,}+)$")
-#: A setext underline that is no thematic break: a heading's, or else paragraph text.
-_SETEXT_UNDERLINE: Final = re.compile(r" {0,3}(?:=+|-{1,2})[ \t]*$")
-#: A GFM table delimiter row, at any indentation: its table splits each row into cells at `|`.
-_TABLE_DELIMITER: Final = re.compile(
-    r"^(?=[^\n]*[|:])[ \t]*+\|?[ \t]*+:?-++:?[ \t]*+(?:\|[ \t]*+:?-++:?[ \t]*+)*+\|?[ \t]*+$", re.MULTILINE
-)
-#: A GFM footnote definition, shown only where it is referenced.
-_FOOTNOTE_DEFINITION: Final = re.compile(r" {0,3}\[\^[^\]\n]*\]:")
-_HTML_BLOCK_NAMES: Final = (
-    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|"
-    "dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|"
-    "li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|"
-    "th|thead|title|tr|track|ul"
-)
-#: The starts of CommonMark HTML blocks of types 1 to 6, by kind.
-_HTML_FLOW: Final = re.compile(
-    r"<(?:(?P<raw>(?i:pre|script|style|textarea)(?=[ \t>]|$))|(?P<comment>!--)|(?P<instruction>\?)"
-    rf"|(?P<declaration>![A-Za-z])|(?P<cdata>!\[CDATA\[)|(?P<block>/?(?i:{_HTML_BLOCK_NAMES})(?=[ \t>]|/>|$)))"
-)
-#: The line that ends an HTML block of types 1 to 5 holds this; types 6 and 7 end at a blank line.
-_HTML_FLOW_ENDS: Final = {
-    "raw": re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE),
-    "comment": re.compile("-->"),
-    "instruction": re.compile(r"\?>"),
-    "declaration": re.compile(">"),
-    "cdata": re.compile(r"\]\]>"),
-}
-
-
-def _html_tag(space: str) -> str:
-    """A CommonMark open or closing tag, with `space` the whitespace allowed between its parts."""
-    value = r"""(?:[^ \t\n"'=<>`]++|'[^']*+'|"[^"]*+")"""
-    attribute = rf"(?:{space}++[A-Za-z_:][A-Za-z0-9_.:-]*+(?:{space}*+={space}*+{value})?+)"
-    return rf"<[A-Za-z][A-Za-z0-9-]*+{attribute}*+{space}*+/?>|</[A-Za-z][A-Za-z0-9-]*+{space}*+>"
-
-
-#: An HTML block of type 7: a whole tag alone on its line.
-_HTML_TAG_LINE: Final = re.compile("(?:" + _html_tag(r"[ \t]") + r")[ \t]*$")
+#: The start of a CommonMark HTML comment block (type 2).
+_HTML_COMMENT_BLOCK: Final = re.compile(r" {0,3}<!--")
 #: A link or image, whose text group 1 keeps, or else a `[` that opens none, passed over
 #: whole to the `]` or line end its text stopped at: every `[` before that stop fails the
 #: same way, so substituting is linear. No quantifier here can give back what a match
@@ -1232,207 +1190,40 @@ def _report_plain(text: str, maximum: int) -> str:
     return _nfc(cut.rstrip(" ,;:") + "…")
 
 
-_QUOTE: Final = -1  # a block quote on the container stack; a list item is its content column
-#: ponytail: past this many nested block quotes and list items nothing more is read, which
-#: keeps each line's reading linear; raise it if a reviewed answer ever nests deeper.
-_MAX_CONTAINERS: Final = 32
-_Fence = tuple[int, str, int]  # the containers it is in, its character and length
-_HtmlBlock = tuple[int, re.Pattern[str] | None]  # the containers it is in, its end (None: a blank line)
-
-
-def _expanded(line: str) -> str:
-    """`line` with each tab in its leading markers and indentation expanded to its tab stop."""
-    leading = _LEADING_MARKERS.match(line)
-    if leading is None or "\t" not in leading.group():
-        return line
-    out: list[str] = []
-    column = 0
-    for character in leading.group():
-        width = 4 - column % 4 if character == "\t" else 1
-        out.append(" " * width if character == "\t" else character)
-        column += width
-    return "".join(out) + line[leading.end() :]
-
-
-def _continued(line: str, stack: list[int]) -> tuple[int, int]:
-    """How many of the open containers `line` continues, and where its text then starts.
-
-    A block quote continues on its `>`; a list item on a blank line or one indented
-    to its content column (a lazy paragraph line is decided by the caller).
-    """
-    at = 0
-    for index, container in enumerate(stack):
-        if container == _QUOTE:
-            if (marker := _QUOTE_MARKER.match(line, at)) is None:
-                return index, at
-            at = marker.end()
-        elif not line[at:].strip(" "):
-            at = len(line)
-        elif line.startswith(" " * (container - at), at):
-            at = container
-        else:
-            return index, at
-    return len(stack), at
-
-
-def _cell_ends(row: str) -> list[int]:
-    """Where each cell of a GFM table row ends: its unescaped `|`s, less a leading one."""
-    ends: list[int] = []
-    escaped = False
-    for index, character in enumerate(row):
-        if character == "|" and not escaped:
-            ends.append(index)
-        escaped = character == "\\" and not escaped
-    if ends and not row[: ends[0]].strip(" \t"):
-        ends.pop(0)  # a leading `|` opens the first cell
-    return ends
-
-
-def _cells(row: str) -> int:
-    ends = _cell_ends(row)
-    return len(ends) + (1 if not ends or row[ends[-1] + 1 :].strip(" \t") else 0)
-
-
-def _hidden_block(body: str, containers: int, tag: bool) -> tuple[_Fence | None, _HtmlBlock | None] | None:
-    """The fence or raw HTML block `body` opens, (None, None) for one it also closes, or None.
-
-    `tag` says whether an HTML block of type 7, which cannot interrupt a paragraph, may start.
-    """
-    opener = _FENCE.match(body)
-    if opener is not None and not (opener.group(1)[0] == "`" and "`" in opener.group(2)):
-        return (containers, opener.group(1)[0], len(opener.group(1))), None
-    flow = _HTML_FLOW.match(body)
-    if flow is not None and flow.lastgroup != "block":
-        end = _HTML_FLOW_ENDS[str(flow.lastgroup)]
-        # `<!-->`, `<?>`, `<!X>` and `<![CDATA[]]>` close on their own line.
-        return None, None if end.search(body, 2 if flow.lastgroup == "comment" else 1) else (containers, end)
-    if flow is not None or (tag and _HTML_TAG_LINE.match(body)):
-        return None, (containers, None)
-    return None
-
-
-# Core's scan is a best-effort pre-filter, not micromark: it can rarely cite a link Markdown
-# never draws, and where its reading is in doubt it reads nothing further rather than model
-# more. Platform's host gate decides what is drawn or opened: it keeps a link or web preview
-# only for the href of a link the renderer's own Markdown pipeline draws (r2-link, 5 Nov 2026).
+# Core's scan is a best-effort pre-filter, not micromark: it can cite a link Markdown never
+# draws (see the ponytail note above `_ATX_HEADING`). Platform's host gate decides what is
+# drawn or opened: it keeps a link or web preview only for the href of a link the renderer's
+# own Markdown pipeline draws (r2-link, 5 Nov 2026), so Core's over-citation is display-only.
 def _prose_lines(text: str) -> list[str]:
-    """The answer's lines as Markdown reads their text, with any line that is not, or may not be, prose made empty.
+    """The answer's lines, each line of fenced code or of an HTML comment block made empty.
 
-    Lines split on newlines only (Markdown's own line ends), and each is read as
-    CommonMark with GFM reads blocks: its block quotes and list items are followed
-    as containers and their markers removed. Made empty: fenced and indented code,
-    raw HTML blocks, thematic breaks and setext underlines, and footnote definitions
-    to the next blank line (one is shown only where it is referenced). A new list
-    item or block quote ends the block before it with an empty line. Neither a
-    heading nor a citation can come from an emptied line, and it still ends the
-    paragraph before it. Where micromark itself would leave the reading in doubt
-    (a list a GFM table row may or may not start) the rest of the answer is empty.
-    A comment inside a paragraph is left to the inline scan, which reads it after
-    code spans, as CommonMark does.
+    Lines split on newlines only (Markdown's own line ends). Neither a heading nor a
+    citation can come from code or a comment, and an emptied line still ends the
+    paragraph before it. A comment inside a paragraph is left to the inline scan,
+    which reads it after code spans, as CommonMark does.
     """
     lines: list[str] = []
-    stack: list[int] = []  # the open containers, outermost first
-    fence: _Fence | None = None
-    html: _HtmlBlock | None = None
-    empty: int | None = None  # the stack index of a list item opened empty, which a blank line closes
-    paragraph = hide = table = code = False  # `code`: indented code, open until a line of other text
-    header = ""  # the last prose line, which a delimiter row makes a table's header
-    columns = 0  # a table row's cells past its header's are not shown
-    for line in map(_expanded, text.replace("\r\n", "\n").replace("\r", "\n").split("\n")):
-        keep, at = _continued(line, stack)
-        blank = not line[at:].strip(" ")
-        if blank and empty is not None and keep > empty:
-            keep = empty  # an item that opened empty ends at a blank line
-        empty = None
-        if (block := fence or html) is not None:
-            if keep >= block[0]:
-                rest = line[at:]
-                if fence is not None:
-                    # Only spaces and tabs may follow a closing fence.
-                    closer = _FENCE.match(rest)
-                    if closer is not None and closer.group(1)[0] == fence[1] and len(closer.group(1)) >= fence[2] and not closer.group(2).strip(" \t"):
-                        fence = None
-                elif html is not None and (blank if html[1] is None else html[1].search(rest) is not None):
-                    html = None
-                lines.append("")
-                continue
-            fence = html = None  # its container closed (no fence or HTML line is lazy): read the line afresh
-        if blank:
-            del stack[keep:]  # a blank line closes a block quote it is not in
-            lines.append("")
-            paragraph = hide = table = False
-            continue
-        rest, new = line[at:], 0
-        while True:
-            if (quote := _QUOTE_MARKER.match(rest)) is not None:
-                if not new:
-                    del stack[keep:]
-                stack.append(_QUOTE)
-                rest, new = rest[quote.end() :], new + 1
-                if len(stack) > _MAX_CONTAINERS:
-                    return lines
-                continue
-            item = None if _THEMATIC_BREAK.match(rest) else _LIST_MARKER.match(rest)
-            if item is None:
-                break
-            content = rest[item.end() :]
-            if (paragraph or code) and not new and keep == len(stack) and (not content.strip(" ") or item.group(1) not in (None, "1")):
-                # It cannot interrupt a paragraph, nor (in micromark) indented code. After a
-                # table row micromark may start it or not, so nothing after it is read.
-                if table:
-                    return lines
-                break
-            if not new:
-                del stack[keep:]
-            spaces = len(content) - len(content.lstrip(" "))
-            own = spaces if content.strip(" ") and spaces <= 4 else 1  # the rest of a wider gap is indented code
-            stack.append(len(line) - len(content) + own)
-            empty = None if content.strip(" ") else len(stack) - 1
-            rest, new = content[own:] if content.strip(" ") else "", new + 1
-            if len(stack) > _MAX_CONTAINERS:
-                return lines
-        if not rest.strip(" "):
-            lines.append("")
-            paragraph = hide = table = code = False
-            continue
-        cont = paragraph and not new  # a paragraph line, lazily when a container did not continue
-        lazy = cont and keep < len(stack)
-        indent = len(rest) - len(rest.lstrip(" "))
-        body = rest[indent:]
-        if indent >= 4 and (not cont or table):
-            if not new:
-                del stack[keep:]
-            lines.append("")
-            paragraph, code = False, True
-            continue
-        code = False
-        if new or (keep < len(stack) and not cont):
-            lines.append("")  # a new list item or block quote ends the block before it
-            hide = table = False
-        if indent < 4:
-            opened = _hidden_block(body, keep if not new else len(stack), not cont or table)
-            heading = _ATX_HEADING.match(body) is not None
-            footnote = _FOOTNOTE_DEFINITION.match(body) is not None
-            underline = cont and not lazy and not table and _SETEXT_UNDERLINE.match(body) is not None
-            if opened is not None or heading or footnote or underline or _THEMATIC_BREAK.match(body):
-                if not new:
-                    del stack[keep:]
-                if opened is not None:
-                    fence, html = opened
-                lines.append(body if heading else "")
-                paragraph = hide = footnote  # a footnote's text is hidden to a blank line
-                table = False
-                continue
-            if not table and cont and not lazy and header.strip(" \t") != "|" and _TABLE_DELIMITER.match(body) is not None and _cells(body) == _cells(header):
-                # GFM starts a table only on a delimiter row that is no lazy line, below a header
-                # of its own cell count in the same paragraph, and never below a lone `|`.
-                table, columns = True, _cells(body)
-            elif table and len(ends := _cell_ends(rest)) >= columns:
-                rest = rest[: ends[columns - 1]]
-        if not lazy and not new:
-            del stack[keep:]
-        lines.append("" if hide else rest)
-        paragraph, header = True, rest
+    fence: tuple[str, int] | None = None
+    comment = False
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        opener = _FENCE.match(line)
+        if comment:
+            comment = "-->" not in line
+            line = ""
+        elif fence is not None:
+            # Only spaces and tabs may follow a closing fence.
+            if opener is not None and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= fence[1] and not opener.group(2).strip(" \t"):
+                fence = None
+            line = ""
+        elif (start := _HTML_COMMENT_BLOCK.match(line)) is not None:
+            # A comment block runs to the end of the line holding `-->`, which may
+            # be its own line (`<!-->` and `<!--->` close at once).
+            comment = "-->" not in line[start.end() - 2 :]
+            line = ""
+        elif opener is not None and not (opener.group(1)[0] == "`" and "`" in opener.group(2)):
+            fence = (opener.group(1)[0], len(opener.group(1)))
+            line = ""
+        lines.append(line)
     return lines
 
 
@@ -1451,7 +1242,7 @@ def _report_heading(line: str) -> str | None:
 
 
 def _report_sections(text: str) -> list[tuple[str, list[str]]]:
-    """Level-2 ATX headings in the answer's prose (`_prose_lines`), each with its prose lines."""
+    """Level-2 ATX headings outside fenced code and HTML comments, each with its prose lines."""
     found: list[tuple[str, list[str]]] = []
     for line in _prose_lines(text):
         heading = _report_heading(line)
@@ -1549,29 +1340,21 @@ def tool_call_part_payload(call: chat.ChatToolCall) -> dict[str, Any]:
 # A citation is a link the reader sees in the rendered answer: an inline link
 # `[label](url)`, a reference link `[label][ref]`, `[ref][]` or `[ref]` whose
 # definition is in the answer, or an autolink `<url>`. It is read as CommonMark
-# with GFM reads it: only in prose (`_prose_lines`), outside code spans of any
-# backtick length and raw inline HTML, with backslash escapes counted by parity,
-# never inside an image, never a link inside a link, never one a GFM bare URL
-# swallows, and in a block with a table never one a cell boundary may cut. It
-# is recorded when its target, as Markdown decodes it (micromark's `decodeString`:
+# reads it: outside fences of either character and any length, code spans of
+# any backtick length and HTML comments, with backslash escapes counted by
+# parity, never inside an image and never a link inside a link. It is recorded
+# only when its target, as Markdown decodes it (micromark's `decodeString`:
 # backslash escapes and character references; an autolink is never decoded) or
 # as its rendered href (`normalizeUri`), is exactly a committed source URL; bare
 # URLs in prose are never read, and nothing is inferred.
-# ponytail: a scanner, not a CommonMark parser, held to micromark by differential
-# tests. Where it cannot tell what micromark would make (a bare URL's exact end,
-# whether a list starts after a table row, nesting past `_MAX_CONTAINERS`) it
-# reads less, never more: such a link is not cited. A parser is the upgrade if a
-# reviewed answer ever needs one.
+# ponytail: a scanner, not a CommonMark parser. Indented code, raw HTML other
+# than comments, list- and quote-aware blocks, setext headings, thematic breaks,
+# GFM tables and footnotes, and a GFM bare URL that runs into link syntax are
+# not modelled; a parser is the upgrade if a reviewed answer ever needs them.
 _ATX_HEADING: Final = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 _ESCAPABLE: Final = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 _BACKTICKS: Final = re.compile(r"`+")
 _AUTOLINK: Final = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20<>]*)>")
-_INLINE_TAG: Final = re.compile(_html_tag(r"[ \t\n]"))
-#: Raw inline HTML other than a tag or comment: its opener, closer, and where the closer may start.
-_INLINE_HTML: Final = (("<?", "?>", 2), ("<![CDATA[", "]]>", 9), ("<!", ">", 3))
-#: The start of a GFM bare URL, which runs to whitespace or `<` and takes any `[` in it.
-_BARE_URL: Final = re.compile(r"(?i:www\.|https?://)")
-_BARE_URL_END: Final = re.compile(r"[ \t\n<]")
 _LINK_LABEL: Final = re.compile(r"\[((?:[^\\\[\]]|\\.){0,999})\]", re.DOTALL)
 _REFERENCE_DEFINITION: Final = re.compile(r" {0,3}\[((?:[^\\\[\]]|\\.){1,999})\]:[ \t]*\n?[ \t]*", re.DOTALL)
 _ANGLE_DESTINATION: Final = re.compile(r"<((?:[^<>\n\\]|\\.)*)>")
@@ -1719,27 +1502,8 @@ def _link_target(
     return url, label.end() if label is not None and label.group(1) == "" else after
 
 
-def _inline_html_end(block: str, at: int, last: Mapping[str, int]) -> int | None:
-    """Where raw inline HTML other than a comment that starts at `at` ends, or None.
-
-    `last` is each closer's last index in the block, so no opener without one rescans it.
-    """
-    if (tag := _INLINE_TAG.match(block, at)) is not None:
-        return tag.end()
-    for opener, closer, skip in _INLINE_HTML:
-        if block.startswith(opener, at) and last[closer] >= at + skip:
-            if opener == "<!" and not (block[at + 2].isascii() and block[at + 2].isalpha()):
-                continue  # a declaration opens with a letter
-            return block.index(closer, at + skip) + len(closer)
-    return None
-
-
-def _block_links(block: str, definitions: Mapping[str, str], table: bool = False) -> list[tuple[int, str]]:
-    """Each link CommonMark makes in one block, by its start, in time linear in the block.
-
-    In a block with a `table`, a link holding a `|` or a line end is none: a cell
-    boundary may cut it.
-    """
+def _block_links(block: str, definitions: Mapping[str, str]) -> list[tuple[int, str]]:
+    """Each link CommonMark makes in one block, by its start, in time linear in the block."""
     found: list[tuple[int, str]] = []
     closers: dict[str, list[int]] = {'"': [], "'": [], ")": []}
     for closer in _TITLE_CLOSER.finditer(block):
@@ -1755,8 +1519,6 @@ def _block_links(block: str, definitions: Mapping[str, str], table: bool = False
     openers: list[tuple[int, bool, int, int]] = []
     links = 0
     comment_close = block.rfind("-->")  # no `<!--` after the last `-->` is a comment
-    last = {closer: block.rfind(closer) for _, closer, _ in _INLINE_HTML}
-    bare_end = 0  # a GFM bare URL may run to here, and a `[` in it opens nothing
     at = 0
     while at < len(block):
         character = block[at]
@@ -1769,20 +1531,9 @@ def _block_links(block: str, definitions: Mapping[str, str], table: bool = False
         elif character == "<" and block.startswith("<!--", at) and comment_close >= at + 2:
             at = block.index("-->", at + 2) + 3  # `<!-->` and `<!--->` close at once
         elif character == "<" and (autolink := _AUTOLINK.match(block, at)) is not None:
-            if not (table and "|" in autolink.group(1)):
-                found.append((at, autolink.group(1)))
+            found.append((at, autolink.group(1)))
             at = autolink.end()
-        elif character == "<" and (html_end := _inline_html_end(block, at, last)) is not None:
-            if table and ("|" in block[at:html_end] or "\n" in block[at:html_end]):
-                break  # a cell boundary may cut the tag, and which code span it then leaves is unknown
-            at = html_end
-        elif at >= bare_end and character in "wWhH" and _BARE_URL.match(block, at) is not None:
-            stop = _BARE_URL_END.search(block, at)
-            bare_end = len(block) if stop is None else stop.start()
-            if "`" in block[at:bare_end]:
-                break  # whether it takes the backtick, and so which code span it leaves, is unknown
-            at += 1
-        elif (character == "[" or block.startswith("![", at)) and at >= bare_end:
+        elif character == "[" or block.startswith("![", at):
             image = character == "!"
             openers.append((at, image, links, len(found)))
             at += 1 + image
@@ -1794,14 +1545,12 @@ def _block_links(block: str, definitions: Mapping[str, str], table: bool = False
             if target is None:
                 at += 1
                 continue
-            url, end = target
+            url, at = target
             if image:
                 del found[found_before:]
             else:
-                if not (table and ("|" in block[start:end] or "\n" in block[start:end])):
-                    found.append((start, url))
+                found.append((start, url))
                 links += 1
-            at = end
         else:
             at += 1
     return found
@@ -1815,11 +1564,7 @@ def answer_link_order(text: str, definitions: Mapping[str, str] | None = None) -
     """
     blocks, own = _answer_blocks(text)
     known = own if definitions is None else definitions
-    urls = (
-        url
-        for block in blocks
-        for _, url in sorted(_block_links(block, known, _TABLE_DELIMITER.search(block) is not None))
-    )
+    urls = (url for block in blocks for _, url in sorted(_block_links(block, known)))
     return tuple(dict.fromkeys(spelling for url in urls for spelling in (url, _rendered_href(url))))
 
 

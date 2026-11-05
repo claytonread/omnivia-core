@@ -339,25 +339,15 @@ def test_answer_links_are_the_links_micromark_renders(text: str, linked: tuple[s
     assert answer_link_order(text) == linked
 
 
-# 31OCT-2: Markdown renders no link in any of these, so none is a citation. Each checked
-# against micromark with remark-gfm, Platform's renderer.
+# Markdown renders no link in any of these, and c6c38a06's reading cites none of them. Core's
+# scan is a best-effort pre-filter (Platform's host gate decides what is drawn or opened), so
+# these only hold it to that reading: all but the first are answers a reading that modelled
+# GFM tables and bare URLs did cite (r2-link rounds 1-2). Each checked against Platform's renderer.
 @pytest.mark.parametrize(
     "text",
     [
-        f"Answer.\n\n    [hidden]({A})\n",  # indented code
-        f"Answer.\n\n<div>\n[hidden]({A})\n</div>\n",  # an HTML block, which runs to a blank line
-        f"<pre>\n\n[hidden]({A})\n</pre>",  # one that runs past it, to its end tag
-        f'x <span title="[hidden]({A})"> y',  # inside a tag
-        f"- ```\n  [hidden]({A})\n  ```",  # a fence in a list item
-        f"> a\n>\n>     [hidden]({A})",  # indented code in a block quote
-        f"1. a\n\n        [hidden]({A})",  # and in a list item, four columns past its text
         f"- ```\n  x\n```\n[hidden]({A})\n```",  # the item ends its fence, and the next fence opens
-        f"[^1]: [hidden]({A})",  # a footnote nothing references
-        f"www.b.example/[r][]\n\n[r]: {A}",  # a GFM bare URL takes the `[`
-        f"See https://b.example/` [x](u) `<{A}>`",  # one takes the backtick, so the code span moves
-        f"| a |\n|---|\n| b | [hidden]({A}) |",  # a table cell past its header's
-        f"| a |\n|---|\n| [hid | den]({A}) |",  # a link a cell boundary cuts
-        # r2-link round 2: raw inline HTML a cell boundary cuts, so its backtick opens a code span.
+        # Raw inline HTML a cell boundary cuts, so its backtick opens a code span.
         f'| a | b |\n|---|---|\n| <span title="| `"> [x]({A}) ` | z |',
         # A delimiter-like row with no header of its own cell count starts no table.
         f"-:\nx|<!--\n[x]({A})-->",
@@ -370,6 +360,29 @@ def test_answer_links_are_the_links_micromark_renders(text: str, linked: tuple[s
         # A delimiter row is never lazy, nor in another container than its header.
         f">`\n-|\n[x]({A})|`",
         f"a\n> -|\n> x|`\n> [x]({A})`",
+        # A link in an image's alt text is none, wherever a table or bare URL stops the reading.
+        f'| a |\n|---|\n| ![x [y]({A}) <i title="\\|">](https://img.example/b.png) |',
+        f'| a | b |\n|---|---|\n| ![x [y]({A}) <i title="\\|">](https://img.example/b.png) | z |',
+        f'Intro ![logo [docs]({A}) <img\nsrc="x">](https://img.example/b.png)\n| a | b |\n|---|---|\n| c | d |',
+        f'-|\n]|![[]({A})<n e="|">]()',
+        f"![a [docs]({A}) www.x.example/`b](https://img.example/b.png)",
+        # A lazy line after a table in a container is no table row, so no cell cut drops its opener.
+        f"* h||\n  -|-\nd||<!--\n<{A}>-->",
+        f"1. h||\n   -|-\na||`\n[x]({A})`",
+        f">a\n>-:\n`|`\n`<{A}>`",
+        f"- | Tool | Notes |\n  |---|---|\n| npm | `npm i` | `\n[docs]({A})`",
+        f"> | a | b |\n> |---|---|\n| x | y | <!--\n[docs]({A}) -->",
+        # Round 2's minimised fuzz cases: code spans and lazy lines a table or quote reading cut.
+        f"a\n>-\n``\n><{A}>``",
+        f"|\n-|\n`[]({A})|`",
+        f"|\n-|\n``i`[]({A})|`",
+        f"|\n-|\n``<{A}>|``",
+        f"a\n>-\n``[]({A})\n>``",
+        f"- [r0]:{A}\n\t  [r0]:0",
+        f">`\n-|\n`|`\n[]({A} \"\")`",
+        f"- `\n<x>\n  <{A}>\n>`",
+        f">h||\n-|-\n)||`\n<{A}>`",
+        f"h||\n-|-\na||`\n`|`[]({A})`",
     ],
 )
 def test_a_link_markdown_does_not_render_is_no_citation(text: str) -> None:
@@ -388,9 +401,6 @@ def test_a_link_markdown_does_not_render_is_no_citation(text: str) -> None:
         f"<span>[seen]({A})</span>",
         f"- a\n\n  ```\n  code\n  ```\n\n  [seen]({A})",
         f"See https://b.example/ and [seen]({A}).",
-        f"- [r]: {A}\n\n[seen][r]",  # a definition in a list item is the answer's
-        # A tag in a table cell that no cell boundary cuts is skipped whole, backtick and all.
-        f'| a | b |\n|---|---|\n| <b title="`"> [seen]({A}) ` | z |',
         # A delimiter-like row below a header of another cell count is paragraph text.
         f"a | b\n-:\n[seen]({A})",
         f"| a | b | c |\n|---|---|\n| 1 | [seen]({A}) | 3 |",
