@@ -45,9 +45,8 @@ _RECOVERY_ERROR: Final[dict[str, object]] = {
 #:
 #: An allowlist, and fail-closed by construction: a kind absent from it is *inspectable*
 #: through `job.get` and `job.events` (all but `_CHAT_GENERATION_JOB_KIND`, below) and
-#: *controllable* through nothing here. That is the
-#: whole policy, and it is stated once so a snapshot and a control request cannot disagree
-#: about it.
+#: *controllable* through nothing here. That is the whole policy, and it is stated once so
+#: a snapshot and a control request cannot disagree about it.
 #:
 #: `workflow.execute` is deliberately absent. A Workflow Run is steered by
 #: `workflow.control`, which releases the run's open attempt and unresolved wait, goes
