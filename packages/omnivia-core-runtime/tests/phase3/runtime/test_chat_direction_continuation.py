@@ -997,6 +997,37 @@ def test_a_continued_answer_keeps_the_tool_and_reasoning_parts_of_every_attempt_
     settled_ok(seeded)
 
 
+def test_the_reasoning_summary_bound_still_spans_every_attempt_a_continued_answer_joins(
+    seeded: m1.Owned,
+) -> None:
+    """The bound counts each hop's summaries, because the continued Message joins them all."""
+    full = 65_536
+
+    def first(request: Any) -> Iterator[dict[str, Any]]:
+        yield wire(request, 0, "stream-start")
+        for ordinal, letter in enumerate("abc", start=1):
+            yield wire(
+                request, ordinal, "reasoning-summary", partId=f"summary-{ordinal}",
+                stepId="step-1", summary=letter * full,
+            )
+        yield wire(request, 4, "text-delta", delta=FIRST, partId="part-1", stepId="step-1")
+        submit_direction(seeded)
+        yield wire(request, 5, "finish", finishReason="stop")
+
+    def second(request: Any) -> Iterator[dict[str, Any]]:
+        yield wire(request, 0, "stream-start")
+        yield wire(
+            request, 1, "reasoning-summary", partId="summary-1", stepId="step-1",
+            summary="d" * full,
+        )
+        yield wire(request, 2, "finish", finishReason="stop")
+
+    with pytest.raises(gen.GenerationConflict, match="reasoning summary bound"):
+        run(seeded, Scripted(first, second))
+    assert len(attempts(seeded)) == 2
+    assert assistant_messages(seeded) == []
+
+
 def test_replaying_a_boundary_whose_successor_was_itself_continued_is_a_replay(
     seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
 ) -> None:

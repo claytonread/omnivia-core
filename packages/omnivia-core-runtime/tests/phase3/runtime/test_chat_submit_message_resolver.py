@@ -2300,6 +2300,30 @@ def test_a_retry_may_stream_a_reasoning_summary_of_its_own(seeded: m1.Owned) -> 
     assert parts == [("reasoning.summary", "retry thought"), ("text", "fresh answer")]
 
 
+def test_a_retrys_summary_bound_does_not_count_the_attempt_it_replaced(
+    seeded: m1.Owned,
+) -> None:
+    """The combined-summary bound is the Message's, and a Retry's Message is its own.
+
+    Attempt one's three full summaries leave less room than one more full summary, so a
+    bound counted over the whole job refused the retry's first summary.
+    """
+    full = 65_536
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), _summaries_then_drop("a" * full, "b" * full, "c" * full),
+        _executor_config(), "cmd-retry-bound",
+    )
+    assert first is not None
+
+    state, parts = _retried(
+        seeded, first.generation_job_id, _summary_then_text("d" * full, "fresh answer"),
+        "cmd-retry-bound",
+    )
+
+    assert state == "succeeded"
+    assert parts == [("reasoning.summary", "d" * full), ("text", "fresh answer")]
+
+
 def test_a_retry_may_stream_a_structured_output(seeded: m1.Owned) -> None:
     """The structured-output appender restated the frozen `failed` job row as well."""
 

@@ -1687,8 +1687,30 @@ def append_provider_reasoning_summary(
             f"generation attempt {generation_attempt_id!r} expects its next reasoning summary "
             f"at ordinal {len(attempt_summaries)}, not {summary_ordinal}"
         )
+    # The bound is the Message's: it carries the summaries of this attempt and of each one
+    # a Direction continued from. A Retry is not a hop, so the attempt it replaced is not
+    # counted.
+    continued_from = {
+        direction.applied_attempt_id: direction.target_attempt_id
+        for direction in chat.read_directions_for_generation_job(
+            connection, workspace_id=workspace_id, generation_job_id=generation_job_id
+        )
+        if direction.state == "applied" and direction.applied_attempt_id is not None
+    }
+    answered_by = {generation_attempt_id}
+    prior = continued_from.get(generation_attempt_id)
+    while prior is not None and prior not in answered_by:
+        answered_by.add(prior)
+        prior = continued_from.get(prior)
     combined_summary = "\n\n".join(
-        [*(item.summary_text for item in all_summaries), summary]
+        [
+            *(
+                item.summary_text
+                for item in all_summaries
+                if item.generation_attempt_id in answered_by
+            ),
+            summary,
+        ]
     )
     if len(combined_summary.encode("utf-8")) > MAX_REASONING_SUMMARY_BYTES:
         raise GenerationConflict(
