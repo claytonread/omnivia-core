@@ -1,37 +1,68 @@
 """Admitting one chat turn: the identity, and the binding built from real artifacts (D2).
 
-Everything the binding names already exists and is content-addressed -- the sealed plan,
-the implementation binding, the pilot policy and the sealed execution profile -- so this
-module assembles addresses rather than inventing material. The Run identity is a *stable
-idempotency identity*: the same logical request admits the same Run, which is what makes a
-replay a replay instead of a second Run.
+Everything the binding names is content-addressed -- the sealed plan, the implementation
+binding, the effective policy and the sealed execution profile -- so this module assembles
+addresses rather than inventing material. The Run identity is a *stable idempotency
+identity*: the same logical request admits the same Run, which is what makes a replay a
+replay instead of a second Run.
+
+WHAT A CHAT RUN IS NOT: an enforced `b2-pilot-v1` pilot. The 4 November resolution says an
+adapter that cannot bound input, enforce an output allowance and reserve before dispatch is
+"ineligible for this strict profile", and that usage instrumentation and existing,
+separately authorised workloads "must not be labelled an enforced B2 pilot" (section 5);
+and "B2 execution cannot activate until the continuation, admission/linkage and
+enforced-budget slice are all ready" (section 11). Chat enforces none of the five ceilings,
+so its Runs are admitted for identity, linkage and observed usage under the policy below,
+which names no ceiling. `b2_pilot_policy` and `b2_pilot_profile` stay as the enforced
+slice's artifacts, bound by no Run until something enforces them.
 """
 
 from __future__ import annotations
 
-import sqlite3
+import json
+from dataclasses import replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any, Final
 
 from omnivia_core_runtime.execution.implementations import builtin
-from omnivia_core_runtime.execution.profile import derive_id
+from omnivia_core_runtime.execution.profile import RuntimeProfileDescriptor, derive_id
 from omnivia_core_runtime.execution.workflow import MaterialisedWorkflow
-from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
-from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1, PilotPolicy
 from omnivia_core_runtime.service.b2_pilot_profile import b2_pilot_profile
-from omnivia_core_runtime.storage.workflow_runs import workflow_writer
-from omnivia_core_runtime.storage.workflow_runtime_hardening import (
-    BoundRunAdmission,
-    StoredRuntimeDefinitionBinding,
-)
 
 #: The release a chat turn is admitted under. A release *authority* would name this; the
-#: pilot names its own, and the binding records it so a later authority can be introduced
-#: without the runs already admitted becoming unattributable.
-CHAT_TURN_RELEASE_ID: Final = "chat-turn-b2-pilot"
+#: binding records it so a later authority can be introduced without the runs already
+#: admitted becoming unattributable.
+CHAT_TURN_RELEASE_ID: Final = "chat-turn"
 
-#: The resource requirement the pilot binds: its own policy bounds, not infrastructure.
-B2_PILOT_BOUNDS_REQUIREMENT: Final = "b2-pilot-bounds"
+#: The effective policy of a chat Run: observed, not enforced. It states that no ceiling is
+#: enforced at admission rather than staying silent, so a Run's binding cannot be read as a
+#: bounded pilot. Pinned by digest like every other bound artifact.
+CHAT_TURN_POLICY: Final = {
+    "policyId": "chat-turn-observed-v1",
+    "enforcedCeilings": [],
+    "observed": ["providerUsage"],
+}
+
+
+def chat_turn_policy_digest() -> str:
+    """The address a chat Run's binding pins as its effective policy."""
+    canonical = json.dumps(
+        CHAT_TURN_POLICY, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    return f"sha256:{sha256(canonical.encode('utf-8')).hexdigest()}"
+
+
+def chat_turn_profile() -> RuntimeProfileDescriptor:
+    """The chat Run's execution profile: the pilot's plane, under the observed policy.
+
+    The plane is the one chat really runs on -- the AGENT class, the chat-generation route,
+    one session provider -- so it is the pilot profile's posture; only its identity and its
+    policy defaults differ, which is the whole point.
+    """
+    return replace(
+        b2_pilot_profile(), profile_id="chat-turn", policy_defaults_ref=chat_turn_policy_digest()
+    ).sealed()
 
 
 def _timestamp(microseconds: int) -> str:
@@ -81,22 +112,21 @@ def chat_turn_binding(
     *,
     run_id: str,
     bound_at_us: int,
-    policy: PilotPolicy,
     release_id: str = CHAT_TURN_RELEASE_ID,
 ) -> dict[str, Any]:
     """The `RuntimeDefinitionBinding` document for the sealed plan.
 
     Every digest is read from the artifact it names:
-    `effectivePolicyDigest` from the policy, `executionProfileDigest` from the sealed
-    profile, `componentImplementationDigests` from the registered binding, and
-    `definitionDigest` from the plan. The resource snapshot binds the policy's bounds by
-    address, because the pilot provisions no infrastructure to name.
+    `effectivePolicyDigest` from the observed policy, `executionProfileDigest` from the
+    sealed profile, `componentImplementationDigests` from the registered binding, and
+    `definitionDigest` from the plan. No resource snapshot: the plan declares no resource
+    requirement, and the pilot's "bounds" requirement claimed bounds nothing enforces.
     """
     # The binding is ONE RUN's immutable record of the definition it dispatches under, so its
     # identity is that run's. A plan-derived id was wrong for a second run of the same plan in
     # one workspace: `omnivia_workflow_runtime_bindings` is unique per (workspace, bindingId),
     # so the second chat turn to be admitted collided with the first.
-    profile = b2_pilot_profile()
+    profile = chat_turn_profile()
     implementations: dict[str, str] = {}
     for step in plan.steps:
         entry = builtin(step.component_id, step.component_version)
@@ -106,7 +136,6 @@ def chat_turn_binding(
                 f"{step.component_version!r}, which has no implementation binding"
             )
         implementations[entry.component_id] = entry.digest()
-    policy_digest = f"sha256:{policy.digest()}"
     return {
         "bindingSchemaVersion": "1.0.0",
         "bindingId": derive_id("chat-turn-binding", run_id),
@@ -115,61 +144,9 @@ def chat_turn_binding(
         "releaseRef": {"releaseId": release_id},
         "definitionDigest": plan.definition_hash,
         "executionProfileDigest": profile.content_hash,
-        "effectivePolicyDigest": policy_digest,
+        "effectivePolicyDigest": chat_turn_policy_digest(),
         "componentImplementationDigests": implementations,
-        "resourceBindingSnapshots": [
-            {
-                "resourceRequirementId": B2_PILOT_BOUNDS_REQUIREMENT,
-                "resourceRef": {"resourceId": "policy:b2-pilot-v1"},
-                "snapshotRef": {"snapshotId": "b2-pilot-v1"},
-                "snapshotDigest": policy_digest,
-            }
-        ],
+        "resourceBindingSnapshots": [],
         "boundBy": {"actorId": "core.chat.turn.admission"},
         "boundAt": _timestamp(bound_at_us),
     }
-
-
-def admit_chat_turn(
-    connection: sqlite3.Connection,
-    identity: ServiceInstanceIdentity,
-    *,
-    workspace_id: str,
-    fencing_generation: int,
-    conversation_id: str,
-    trigger_message_id: str,
-    generation_job_id: str,
-    plan: MaterialisedWorkflow,
-    bound_at_us: int,
-    policy: PilotPolicy = B2_PILOT_V1,
-) -> StoredRuntimeDefinitionBinding:
-    """Admit one chat turn's Run, or return the identical one already admitted.
-
-    The plan must already be sealed: admission binds a Run to a stored plan, and a
-    missing seal is an operator mistake the writer names rather than a fact this function
-    invents. The Run id is the stable identity above, so a replay cannot create a second
-    Run; and because the writer compares the WHOLE binding, admitting the same request
-    under a different policy is refused as a conflict rather than silently ignored.
-    """
-    run_id = admission_identity(
-        workspace_id=workspace_id,
-        conversation_id=conversation_id,
-        trigger_message_id=trigger_message_id,
-        generation_job_id=generation_job_id,
-        plan_hash=plan.content_hash,
-    )
-    admission = BoundRunAdmission(
-        run_id=run_id,
-        workflow_id=plan.workflow_id,
-        workflow_version=plan.version,
-        plan_hash=plan.content_hash,
-        bound_at_us=bound_at_us,
-        binding=chat_turn_binding(plan, run_id=run_id, bound_at_us=bound_at_us, policy=policy),
-    )
-    with workflow_writer(
-        connection,
-        identity,
-        workspace_id=workspace_id,
-        fencing_generation=fencing_generation,
-    ) as writer:
-        return writer.admit_run(admission)

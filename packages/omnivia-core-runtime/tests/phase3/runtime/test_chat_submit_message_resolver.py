@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
@@ -11,17 +12,24 @@ from typing import Any, ClassVar
 
 import pytest
 import test_application_audit_idempotency_migration as m1
+import test_rt202_policy_budget_snapshot_repository as r202
+import test_rt203_approval_capability_grant_repository as r203
+import test_rt203_effect_transaction_migration as m23
 import test_v06_5_s0_mutation_foundation as s0
 from jsonschema import Draft202012Validator
+from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import FakeClock, SystemClock
-from omnivia_core_runtime.service import chat_provider_route
+from omnivia_core_runtime.service import chat_provider_route, chat_submit
 from omnivia_core_runtime.service.application import (
     CHAT_FAMILY_PURPOSES,
+    WORKFLOW_FAMILY_PURPOSES,
     build_chat_application_dispatcher,
+    build_workflow_application_dispatcher,
 )
 from omnivia_core_runtime.service.authorization import Grant
 from omnivia_core_runtime.service.chat_generation import (
     GenerationConflict,
+    GenerationTerminal,
     claim_queued_generation,
     renew_generation_lease,
 )
@@ -33,15 +41,27 @@ from omnivia_core_runtime.service.chat_part_registry import (
     DATA_TABLE_RESPONSE_SCHEMA_REF,
     NUMBER_TICKER_RESPONSE_SCHEMA_REF,
 )
+from omnivia_core_runtime.service.chat_run_lifecycle import record_run_terminal
 from omnivia_core_runtime.service.chat_submit import (
     resolve_chat_command,
     retry_generation_attempt_id,
 )
 from omnivia_core_runtime.service.dispatch import Dispatcher
+from omnivia_core_runtime.service.handlers.workflow import (
+    WORKFLOW_CONTROL_OPERATION,
+    WORKFLOW_INSPECT_OPERATION,
+    WORKFLOW_REVIEW_OPERATION,
+    WorkflowHandlers,
+)
 from omnivia_core_runtime.service.main import _default_chat_generation
 from omnivia_core_runtime.service.operations import SERVICE_OPERATIONS
 from omnivia_core_runtime.storage import chat
+from omnivia_core_runtime.storage.agent_runtime import runtime_writer
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
+from omnivia_core_runtime.storage.runtime_stop import (
+    RunStopRequest,
+    runtime_stop_writer,
+)
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
@@ -1408,6 +1428,711 @@ def test_retry_generation_opens_successor_attempt_and_executes_provider(
     assert seeded.connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def _run_status(holder: m1.Owned) -> tuple[str, bool]:
+    row = holder.connection.execute(
+        "SELECT run_status, terminal_at_us IS NOT NULL FROM omnivia_runtime_run_summaries"
+    ).fetchone()
+    return str(row[0]), bool(row[1])
+
+
+def test_a_retryable_failure_keeps_the_run_open_and_a_successful_retry_ends_it(
+    seeded: m1.Owned,
+) -> None:
+    """D2: the Run ends when the GENERATION ends, and a retryable failure is not that.
+
+    The retry reuses the same job and so the same Run. Ending that Run `failed` at the
+    retryable attempt left it terminal for good, reading `failed` beside a generation the
+    retry then finished `succeeded`.
+    """
+    first = _run_executor(
+        seeded,
+        FakeClock(wall=WALL),
+        lambda _request: (),
+        _executor_config(connection_id=""),
+        "cmd-run-retryable",
+    )
+    assert first is not None
+    assert _run_status(seeded) == ("running", False)
+
+    clock = FakeClock(wall=WALL)
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=clock,
+        invoke=lambda request: _stream(request, ("retried answer",)),
+        config=_executor_config(),
+    )
+    response = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(
+                command_id="cmd-run-retry", job_id=first.generation_job_id
+            ),
+            command_name="RetryGeneration",
+            idempotency_key="idem-run-retry",
+            request_id="req-run-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(response, SuccessResponseEnvelope), response
+    status = chat.read_generation_job_status_projection(
+        seeded.connection,
+        workspace_id=WORKSPACE_ID,
+        generation_job_id=first.generation_job_id,
+    )
+    assert status is not None and status.state == "succeeded"
+    assert _run_status(seeded) == ("succeeded", True)
+    # One Run across the attempt chain, and exactly one terminal fact on it.
+    assert [
+        str(row[0])
+        for row in seeded.connection.execute(
+            "SELECT event_kind FROM omnivia_runtime_events ORDER BY sequence"
+        )
+    ] == ["run_admitted", "run_started", "run_succeeded"]
+
+
+def test_a_running_retry_attempt_can_be_stopped(seeded: m1.Owned) -> None:
+    """A retry runs under a job row 0029 froze at `failed`; Stop must still reach it.
+
+    StopGeneration required that row to read `running`, so no retry -- one whose execution
+    never happened after the commit, or one still streaming -- could be stopped, and its
+    status read `running` with nothing that could end it.
+    """
+    first = _run_executor(
+        seeded,
+        FakeClock(wall=WALL),
+        lambda _request: (),
+        _executor_config(connection_id=""),
+        "cmd-stop-retry",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    events_before = len(
+        chat.read_generation_events(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    )
+    retried = _dispatcher(seeded, execute_generation=lambda **_fields: None).dispatch(
+        _request(
+            _retry_generation_command(command_id="cmd-stop-retry-retry", job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key="idem-stop-retry-retry",
+            request_id="req-stop-retry-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+    assert isinstance(retried, SuccessResponseEnvelope), retried
+    retry_attempt_id = retry_generation_attempt_id("cmd-stop-retry-retry", job_id)
+
+    def stop(command_id: str) -> Any:
+        return _dispatcher(seeded).dispatch(
+            _request(
+                _stop_generation_command(command_id=command_id, job_id=job_id),
+                command_name="StopGeneration",
+                idempotency_key=f"idem-{command_id}",
+                request_id=f"req-{command_id}",
+                expected_sequence=SEEDED_SEQUENCE + 1,
+            )
+        )
+
+    response = stop("cmd-stop-retry-stop")
+
+    assert isinstance(response, SuccessResponseEnvelope), response
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id, status.sanitized_error_code) == (
+        "cancelled", retry_attempt_id, "cancelled",
+    )
+    assert status.finished_at_us is not None
+    # The job row stays where 0029 froze it; the stop names the retry, not attempt one.
+    job = chat.read_generation_job(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert job is not None and job.state == "failed"
+    events = chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert [
+        (event.event_type, event.generation_attempt_id, event.generation_event_sequence)
+        for event in events[events_before:]
+    ] == [("chat.generation.cancelled", retry_attempt_id, events_before + 1)]
+    assert [
+        (outcome.generation_attempt_id, outcome.terminal_state)
+        for outcome in chat.read_generation_attempt_outcomes(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    ][-1] == (retry_attempt_id, "cancelled")
+    retry = chat.read_generation_attempt(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_attempt_id=retry_attempt_id
+    )
+    assert retry is not None and (retry.state, retry.ended_at_us is not None) == (
+        "cancelled", True,
+    )
+    assert _run_status(seeded) == ("cancelled", True)
+    # Stopped once: a second stop finds nothing running.
+    again = stop("cmd-stop-retry-stop-again")
+    assert isinstance(again, ErrorResponseEnvelope) and again.error.code == "conflict"
+
+
+def test_a_retryable_failure_nobody_retries_can_be_stopped_and_its_run_ends(
+    seeded: m1.Owned,
+) -> None:
+    """The Run stays open across a retryable failure, so something must be able to end it.
+
+    Only RetryGeneration moved a `retryable` generation, and StopGeneration refused one, so
+    a failure the user did not retry left its Run active for ever -- published as live
+    work, and under the pilot's one execution slot, holding it for good.
+    """
+    first = _run_executor(
+        seeded,
+        FakeClock(wall=WALL),
+        lambda _request: (),
+        _executor_config(connection_id=""),
+        "cmd-stop-retryable",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    failed_attempt_id = first.current_attempt_id
+    assert _run_status(seeded) == ("running", False)
+    events_before = chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+
+    def command(name: str, command_id: str, body: Mapping[str, Any]) -> Any:
+        return _dispatcher(seeded).dispatch(
+            _request(
+                body,
+                command_name=name,
+                idempotency_key=f"idem-{command_id}",
+                request_id=f"req-{command_id}",
+                expected_sequence=SEEDED_SEQUENCE + 1,
+            )
+        )
+
+    response = command(
+        "StopGeneration", "cmd-stop-retryable-stop",
+        _stop_generation_command(command_id="cmd-stop-retryable-stop", job_id=job_id),
+    )
+
+    assert isinstance(response, SuccessResponseEnvelope), response
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id, status.sanitized_error_code) == (
+        "cancelled", failed_attempt_id, "cancelled",
+    )
+    assert status.finished_at_us is not None
+    assert _run_status(seeded) == ("cancelled", True)
+    assert seeded.connection.execute(
+        "SELECT state FROM omnivia_durable_jobs WHERE job_id = ?", (job_id,)
+    ).fetchone() == ("cancelled",)
+    # The attempt's own history is not rewritten: it failed, and it said so once.
+    assert chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    ) == events_before
+    assert [
+        (outcome.terminal_state, outcome.retryable)
+        for outcome in chat.read_generation_attempt_outcomes(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    ] == [("failed", True)]
+    # Ended: neither a retry nor a second stop can move it.
+    for name, command_id, body in (
+        ("RetryGeneration", "cmd-stop-retryable-retry",
+         _retry_generation_command(command_id="cmd-stop-retryable-retry", job_id=job_id)),
+        ("StopGeneration", "cmd-stop-retryable-again",
+         _stop_generation_command(command_id="cmd-stop-retryable-again", job_id=job_id)),
+    ):
+        refused = command(name, command_id, body)
+        assert isinstance(refused, ErrorResponseEnvelope), refused
+        assert refused.error.code == "conflict"
+
+
+def _workflow_request(
+    holder: m1.Owned,
+    operation: str,
+    payload: Mapping[str, Any],
+    request_id: str,
+    *,
+    idempotency_key: str | None,
+) -> Any:
+    served = build_workflow_application_dispatcher(
+        service=holder,
+        principal_id=PRINCIPAL,
+        installation_id=INSTALLATION_ID,
+        workspace_id=WORKSPACE_ID,
+        fallback=_fallback(),
+        clock=FakeClock(wall=WALL),
+        allocate_identifier=lambda prefix: f"{prefix}-{request_id}",
+        resolve_release=None,
+        wait_policy=None,
+    )
+    return served.dispatch(
+        s0.envelope_for(
+            get_operation_metadata(operation),
+            operation_input=dict(payload),
+            request_id=request_id,
+            correlation_id=f"cor-{request_id}",
+            trace_id=f"trc-{request_id}",
+            idempotency_key=idempotency_key,
+            purpose=WORKFLOW_FAMILY_PURPOSES[operation],
+            workspace_id=WORKSPACE_ID,
+        )
+    )
+
+
+def _every_row_count(holder: m1.Owned) -> dict[str, int]:
+    return {
+        str(row[0]): m1.count(holder.connection, str(row[0]))
+        for row in holder.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+
+
+def _chat_run_id(holder: m1.Owned, job_id: str) -> str:
+    row = holder.connection.execute(
+        "SELECT run_id FROM omnivia_runtime_runs WHERE job_id = ?", (job_id,)
+    ).fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+def test_workflow_control_refuses_a_chat_run_and_writes_nothing(seeded: m1.Owned) -> None:
+    """The chat executor owns a chat Run's execution; `workflow.control` does not.
+
+    A cancel here was accepted and settled -- the Run and its job read `cancelled` -- while
+    the executor, which never reads the stop ledger, dispatched the next Retry anyway. It is
+    refused as the Run's carrying job is in `job.*`: `not_found`, before any write. Inspect
+    still reads the Run, whose status Core keeps true.
+
+    The message is the run-level refusal, not the wait lookup's own `not_found` ("this run
+    holds no such durable wait"), which `wait-none` would also draw without the gate.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-wf-control",
+    )
+    assert first is not None
+    run_id = _chat_run_id(seeded, first.generation_job_id)
+    before = _every_row_count(seeded)
+
+    for action, payload in (
+        ("cancel", {"run_id": run_id, "action": "cancel"}),
+        ("resolve", {
+            "run_id": run_id, "action": "resolve_wait", "wait_id": "wait-none",
+            "resolution": "approved",
+        }),
+    ):
+        refused = _workflow_request(
+            seeded, WORKFLOW_CONTROL_OPERATION, payload, f"req-wf-{action}",
+            idempotency_key=f"idem-wf-{action}",
+        )
+        assert isinstance(refused, ErrorResponseEnvelope), refused
+        assert (refused.error.code, refused.error.message) == (
+            "not_found", "the requested workflow run was not found"
+        )
+
+    assert _every_row_count(seeded) == before
+    assert _run_status(seeded) == ("running", False)
+    inspected = _workflow_request(
+        seeded, WORKFLOW_INSPECT_OPERATION, {"run_id": run_id}, "req-wf-inspect",
+        idempotency_key=None,
+    )
+    assert isinstance(inspected, SuccessResponseEnvelope), inspected
+    assert inspected.result["run"]["run_status"] == "running"
+
+
+def test_a_replayed_chat_run_cancel_from_before_the_gate_answers_its_stored_outcome(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replay is the seam's to answer, from the outcome it stored.
+
+    A cancel a build before 61722ca2 accepted, replayed under its key after the upgrade
+    (its response lost, say), answered `not_found`: the chat-kind refusal ran before the
+    seam that answers a replay without running the mutation. A new request is still
+    refused, and writes nothing.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-wf-replay",
+    )
+    assert first is not None
+    payload = {"run_id": _chat_run_id(seeded, first.generation_job_id), "action": "cancel"}
+
+    def cancel(key: str) -> Any:
+        return _workflow_request(
+            seeded, WORKFLOW_CONTROL_OPERATION, payload, f"req-{key}", idempotency_key=key
+        )
+
+    with monkeypatch.context() as patch:  # the build before 61722ca2 served chat Runs
+        patch.setattr(WorkflowHandlers, "_controllable_view", WorkflowHandlers._view)
+        accepted = cancel("idem-wf-replay")
+    assert isinstance(accepted, SuccessResponseEnvelope), accepted
+    assert accepted.result["disposition"] == "cancellation_accepted"
+
+    replayed = cancel("idem-wf-replay")
+
+    assert isinstance(replayed, SuccessResponseEnvelope), replayed
+    assert replayed.result == accepted.result
+    before = _every_row_count(seeded)
+    refused = cancel("idem-wf-replay-new")
+    assert isinstance(refused, ErrorResponseEnvelope), refused
+    assert (refused.error.code, refused.error.message) == (
+        "not_found", "the requested workflow run was not found"
+    )
+    assert _every_row_count(seeded) == before
+
+
+def _seed_unresolved_effect(holder: m1.Owned, run_id: str, audit_ref: str) -> None:
+    """One effect of this Run whose only answer is `unknown`, as a workflow Run's can be.
+
+    Seeded, because Core gives a chat Run no step, attempt or capability grant, so no
+    effect and so no stop obligation. No Core writer declares an effect today at all.
+    """
+    at_us = BASE_US + 1_000_000
+    with runtime_writer(
+        holder.connection, holder.identity,
+        workspace_id=WORKSPACE_ID, fencing_generation=holder.generation,
+    ) as writer:
+        writer.append_run_step(
+            run_id=run_id, run_step_id="step-unresolved", ordinal=1, step_kind="plan",
+            created_at_us=at_us, status="running",
+        )
+        writer.start_attempt(
+            attempt_id="att-unresolved", run_id=run_id, run_step_id="step-unresolved",
+            attempt_number=1, started_at_us=at_us,
+        )
+        writer.append_policy_snapshot(r202.policy(
+            run_id=run_id, pinned_at=WALL.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            audit_reference=audit_ref,
+        ))
+        writer.issue_capability_grant(
+            r203.grant(run_id=run_id, granted_at=WALL.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        )
+        for table, row in (
+            (m23.INTENTS, m23.intent_row(
+                run_id=run_id, run_step_id="step-unresolved", attempt_id="att-unresolved",
+                capability_grant_id=r203.GRANT_ID, declared_at_us=at_us,
+            )),
+            (m23.SETTLEMENTS, m23.settlement_row(
+                run_id=run_id, outcome="unknown", effect_receipt_id=None,
+                reason="provider_unreachable", settled_at_us=at_us, audit_ref=audit_ref,
+            )),
+        ):
+            holder.connection.execute(
+                f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                tuple(row.values()),
+            )
+
+
+@pytest.mark.parametrize("ended_by", ["settled-stop", "unsettled-stop", "legacy-failed-run"])
+def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider(
+    seeded: m1.Owned, ended_by: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C05/T-0688: a Run that is terminal, or carries an unsettled stop, dispatches nothing.
+
+    The chat executor checked only that a Run existed. Retry opens under the Run it
+    continues, so a Run a stop had already ended still called the provider and its
+    Generation succeeded beside a `cancelled` Run.
+
+    `settled-stop` is what the old `workflow.control` cancel wrote for every chat Run: a
+    chat Run has no effect obligation, so the cancel settled at once (the Run ends
+    `cancelled`). `unsettled-stop` is the one unsettled stop the ledger admits:
+    `cancellation_pending_reconciliation`, the intent plus an observation naming an open
+    obligation, written here by that old cancel itself. Core never wrote it for a chat
+    Run -- the effect behind it is seeded -- so this case holds the executor to the
+    scheduler's rule rather than modelling a chat Run Core produced.
+
+    `legacy-failed-run` is the shape a build between c6c38a06 and 9cbf8bc2 left: the Run
+    ended `failed` at a retryable failure, the Generation still `retryable`. Its Retry is
+    refused the same way, as the unadmitted legacy shape is: dispatching it would end the
+    Generation `succeeded` beside a `failed` Run, which RunProjection forbids ("terminal at
+    the settlement that ends the Generation"). Regenerate is the way on.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-run-stopped",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    run_id = _chat_run_id(seeded, job_id)
+    (audit_ref,) = seeded.connection.execute(
+        "SELECT audit_ref FROM omnivia_job_application_metadata WHERE job_id = ?", (job_id,)
+    ).fetchone()
+    if ended_by == "legacy-failed-run":
+        with fenced_transaction(
+            seeded.connection, seeded.identity,
+            workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation,
+        ):
+            assert record_run_terminal(
+                seeded.connection, workspace_id=WORKSPACE_ID, run_id=run_id,
+                attempt_id=first.current_attempt_id, terminal_state="failed",
+                now_us=BASE_US + 2_000_000,
+            )
+    elif ended_by == "settled-stop":
+        with runtime_stop_writer(
+            seeded.connection, seeded.identity,
+            workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation,
+        ) as writer:
+            writer.stop_run(
+                RunStopRequest(
+                    stop_request_id="stop-run-stopped",
+                    run_id=run_id,
+                    requested_at_us=BASE_US + 2_000_000,
+                    requested_by=PRINCIPAL,
+                    reason="operator.cancelled",
+                    audit_ref=str(audit_ref),
+                ),
+                runtime_event_id="runtime-event-run-stopped",
+                occurred_at_us=BASE_US + 2_000_000,
+                completed_at_us=BASE_US + 2_000_000,
+            )
+    else:
+        _seed_unresolved_effect(seeded, run_id, str(audit_ref))
+        with monkeypatch.context() as patch:  # the build before 61722ca2 served chat Runs
+            patch.setattr(WorkflowHandlers, "_controllable_view", WorkflowHandlers._view)
+            pending = _workflow_request(
+                seeded, WORKFLOW_CONTROL_OPERATION, {"run_id": run_id, "action": "cancel"},
+                "req-run-stopped-cancel", idempotency_key="idem-run-stopped-cancel",
+            )
+        assert isinstance(pending, SuccessResponseEnvelope), pending
+        assert pending.result["disposition"] == "cancellation_pending_reconciliation"
+        # Not the corrupt intent-only shape: review reads this stop.
+        reviewed = _workflow_request(
+            seeded, WORKFLOW_REVIEW_OPERATION, {"run_id": run_id}, "req-run-stopped-review",
+            idempotency_key=None,
+        )
+        assert isinstance(reviewed, SuccessResponseEnvelope), reviewed
+    run_before = _run_status(seeded)
+    assert run_before == {
+        "settled-stop": ("cancelled", True),
+        "unsettled-stop": ("uncertain", False),
+        "legacy-failed-run": ("failed", True),
+    }[ended_by]
+
+    invoked: list[str] = []
+
+    def provider(request: Any) -> Iterator[Any]:
+        invoked.append(request.invocation_id)
+        yield from _stream(request, ("answer after the stop",))
+
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=provider,
+        config=_executor_config(),
+    )
+    retried = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(command_id="cmd-run-stopped-retry", job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key="idem-run-stopped-retry",
+            request_id="req-run-stopped-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(retried, SuccessResponseEnvelope), retried
+    assert invoked == []
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id, status.sanitized_error_code) == (
+        "failed", retry_generation_attempt_id("cmd-run-stopped-retry", job_id),
+        "invalid-request",
+    )
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_chat_messages WHERE generation_job_id = ?", (job_id,)
+    ).fetchone() == (0,)
+    # The refusal leaves the Run where it found it: a terminal Run keeps its end, and an
+    # `uncertain` Run stays under its stop, which only the stop ledger may settle.
+    assert _run_status(seeded) == run_before
+
+
+def test_a_streaming_retry_can_be_stopped_after_it_appended_its_own_events(
+    seeded: m1.Owned,
+) -> None:
+    """The stop's event takes the stream's next position, not the frozen job row's.
+
+    A retry runs under a job row 0029 froze at attempt one's last event, while the retry
+    appends its own `started` and text events after it. A stop placed at that row's
+    `last_event_sequence + 1` collides with the retry's first event once it has streamed,
+    and the retry then settled `failed` instead of `cancelled`.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-stop-stream",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    frozen_last_sequence = first.last_event_sequence
+    retry_attempt_id = retry_generation_attempt_id("cmd-stop-stream-retry", job_id)
+    stopped: list[Any] = []
+
+    def provider(request: Any) -> Iterator[Any]:
+        for index, event in enumerate(_stream(request, ("a", "b", "c"))):
+            if index == 2 and not stopped:
+                stopped.append(
+                    _dispatcher(seeded).dispatch(
+                        _request(
+                            _stop_generation_command(
+                                command_id="cmd-stop-stream-stop", job_id=job_id
+                            ),
+                            command_name="StopGeneration",
+                            idempotency_key="idem-cmd-stop-stream-stop",
+                            request_id="req-cmd-stop-stream-stop",
+                            expected_sequence=SEEDED_SEQUENCE + 1,
+                        )
+                    )
+                )
+            yield event
+
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=provider,
+        config=_executor_config(),
+    )
+    # The executor meets the stop at its next append and stops there, by raising.
+    with contextlib.suppress(GenerationTerminal):
+        _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+            _request(
+                _retry_generation_command(command_id="cmd-stop-stream-retry", job_id=job_id),
+                command_name="RetryGeneration",
+                idempotency_key="idem-stop-stream-retry",
+                request_id="req-stop-stream-retry",
+                expected_sequence=SEEDED_SEQUENCE + 1,
+            )
+        )
+
+    assert len(stopped) == 1 and isinstance(stopped[0], SuccessResponseEnvelope), stopped
+    events = chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    retry_events = [
+        (event.event_type, event.generation_event_sequence)
+        for event in events
+        if event.generation_attempt_id == retry_attempt_id
+    ]
+    # The retry streamed past the frozen row before the stop landed.
+    assert [kind for kind, _sequence in retry_events[:-1]] == [
+        "chat.generation.started", "chat.generation.text_appended",
+    ]
+    assert retry_events[0][1] == frozen_last_sequence + 1
+    assert retry_events[-1] == (
+        "chat.generation.cancelled", retry_events[-2][1] + 1,
+    )
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id) == ("cancelled", retry_attempt_id)
+    assert _run_status(seeded) == ("cancelled", True)
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_chat_messages WHERE generation_job_id = ?", (job_id,)
+    ).fetchone() == (0,)
+
+
+def test_a_retrys_tool_call_states_are_published_on_the_job_stream(seeded: m1.Owned) -> None:
+    """A recorded tool-call state is a published one, on a retry as on attempt one.
+
+    The publisher asked "has this JOB ended?", so a retry -- whose stream already holds
+    attempt one's `failed` -- recorded its call's states and published none. Behind that,
+    it took the frozen job row's `last_event_sequence + 1`, a position the retry's own
+    `started` event already holds.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-tool-retry",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    retry_attempt_id = retry_generation_attempt_id("cmd-tool-retry-retry", job_id)
+
+    def provider(request: Any) -> Iterator[Any]:
+        streamed = list(_stream(request, ("hello",)))
+        tool_call = {
+            **streamed[0], "ordinal": 2, "eventType": "tool-call", "toolCallId": "call-1",
+            "stepId": "provider-step-1", "toolName": "read_file", "input": {"path": "a"},
+        }
+        yield from (*streamed[:2], tool_call, {**streamed[2], "ordinal": 3})
+
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=provider,
+        config=_executor_config(),
+    )
+    retried = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(command_id="cmd-tool-retry-retry", job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key="idem-tool-retry-retry",
+            request_id="req-tool-retry-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(retried, SuccessResponseEnvelope), retried
+    (tool_call_id,) = (
+        str(row[0])
+        for row in seeded.connection.execute(
+            "SELECT tool_call_id FROM omnivia_chat_tool_calls WHERE generation_attempt_id = ?",
+            (retry_attempt_id,),
+        )
+    )
+    recorded = [
+        (event.lifecycle_sequence, event.state)
+        for event in chat.read_chat_tool_lifecycle(
+            seeded.connection, workspace_id=WORKSPACE_ID, tool_call_id=tool_call_id
+        )
+    ]
+    assert recorded, "the retry recorded no tool-call state"
+    events = chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert [event.generation_event_sequence for event in events] == list(
+        range(1, len(events) + 1)
+    )
+    published = [
+        (dict(event.payload)["lifecycleSequence"], dict(event.payload)["state"])
+        for event in events
+        if event.event_type == "chat.tool_call.state_changed"
+        and dict(event.payload)["toolCallId"] == tool_call_id
+    ]
+    assert published == recorded
+    assert events[-1].event_type == "chat.generation.succeeded"
+    assert events[-1].generation_attempt_id == retry_attempt_id
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id) == ("succeeded", retry_attempt_id)
+    assert _run_status(seeded) == ("succeeded", True)
+    # The job row stays where 0029 froze it at attempt one.
+    job = chat.read_generation_job(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert job is not None
+    assert (job.state, job.last_event_sequence) == ("failed", first.last_event_sequence)
+
+
 def test_retry_generation_non_retryable_job_conflicts_without_writes(
     seeded: m1.Owned,
 ) -> None:
@@ -1468,6 +2193,166 @@ def test_retry_generation_refuses_before_writing_when_executor_is_absent(
     assert isinstance(response, ErrorResponseEnvelope), response
     assert response.error.code == "dependency_unavailable"
     assert _counts(seeded) == before
+
+
+def _pre_admission_send(
+    seeded: m1.Owned,
+    monkeypatch: pytest.MonkeyPatch,
+    command_id: str,
+    *,
+    execute_generation: Any = _UNSET,
+) -> str:
+    """A `SubmitMessage` committed by a build from before B2 admission (a0fb439f).
+
+    The same command with the one write that build did not have -- the Run -- so what it
+    leaves is what an upgraded workspace holds: claim, audit, queue row, job, and no Run.
+    The patch ends with the send: everything after it is the upgraded build.
+    """
+    with monkeypatch.context() as old_build:
+        old_build.setattr(chat_submit, "admit_chat_generation", lambda *_a, **_k: None)
+        response = _dispatcher(seeded, execute_generation=execute_generation).dispatch(
+            _request(
+                _submit_command(command_id=command_id),
+                idempotency_key=f"idem-{command_id}",
+                request_id=f"req-{command_id}",
+            )
+        )
+    assert isinstance(response, SuccessResponseEnvelope), response
+    job_id = f"{command_id}.gen"
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_runtime_runs WHERE job_id = ?", (job_id,)
+    ).fetchone() == (0,)
+    return job_id
+
+
+def _never_invoked(request: Any) -> Iterator[Any]:
+    raise AssertionError("a generation nothing admitted must never reach the provider")
+
+
+def test_a_job_queued_before_admission_is_refused_durably_and_its_queue_moves_on(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2 D2 upgrade path: the refusal settles the job instead of stalling the queue.
+
+    It used to raise before the claim and write nothing, so the drain met the same row on
+    every wake, the worker swallowed the error, and the conversation's queue never moved.
+    """
+    job_id = _pre_admission_send(seeded, monkeypatch, "cmd-pre-admission-queued")
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=_never_invoked,
+        config=_executor_config(),
+    )
+
+    assert executor.execute_next() == job_id
+    # Settled, not stalled: the next drain finds nothing left to run.
+    assert executor.execute_next() is None
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.sanitized_error_code) == ("failed", "invalid-request")
+    assert status.finished_at_us is not None
+    assert [
+        (attempt.state, attempt.ended_at_us is not None)
+        for attempt in chat.read_generation_attempts(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    ] == [("failed", True)]
+    assert [
+        (outcome.terminal_state, outcome.retryable)
+        for outcome in chat.read_generation_attempt_outcomes(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    ] == [("failed", False)]
+    assert seeded.connection.execute(
+        "SELECT state FROM omnivia_chat_queued_submissions WHERE idempotency_key = ?",
+        ("cmd-pre-admission-queued",),
+    ).fetchone() == ("submitted",)
+    # No Run was invented for it, and no request or invocation exists.
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_runtime_runs"
+    ).fetchone() == (0,)
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_provider_invocations"
+    ).fetchone() == (0,)
+
+
+def test_a_retry_of_a_failure_from_before_admission_ends_failed_not_running(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2 D2 upgrade path: RetryGeneration on a pre-admission failure ends in a real state.
+
+    The retry opened an attempt and the status went `running`; the executor then refused
+    without settling it, and StopGeneration refuses a job whose own row reads `failed` --
+    so the generation read `running` for ever with nothing that could end it.
+    """
+    unreachable = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=_never_invoked,
+        config=_executor_config(connection_id=""),
+    )
+    with monkeypatch.context() as old_build:
+        # The old build ran it, too: no admission check, an unreachable route, retryable.
+        old_build.setattr(
+            ChatGenerationExecutor, "_execute_attempt",
+            lambda self, **fields: self._run_attempt(**fields),
+        )
+        job_id = _pre_admission_send(
+            seeded, monkeypatch, "cmd-pre-admission-retry",
+            execute_generation=unreachable.execute,
+        )
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None and status.state == "retryable"
+
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=_never_invoked,
+        config=_executor_config(),
+    )
+    retry_command_id = "cmd-pre-admission-retry-after-upgrade"
+    response = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(command_id=retry_command_id, job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key="idem-pre-admission-retry-after-upgrade",
+            request_id="req-pre-admission-retry-after-upgrade",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(response, SuccessResponseEnvelope), response
+    retry_attempt_id = retry_generation_attempt_id(retry_command_id, job_id)
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id, status.sanitized_error_code) == (
+        "failed", retry_attempt_id, "invalid-request",
+    )
+    assert status.finished_at_us is not None
+    retried = chat.read_generation_attempt(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_attempt_id=retry_attempt_id
+    )
+    assert retried is not None
+    assert (retried.state, retried.ended_at_us is not None) == ("failed", True)
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_runtime_runs"
+    ).fetchone() == (0,)
 
 
 def test_gb01_submit_replay_returns_stored_result_without_duplicate_rows(

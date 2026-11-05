@@ -17,8 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
-from omnivia_core_runtime.execution.profile import canonical_hash
-from omnivia_core_runtime.execution.workflow import EXECUTION_CLASS_AGENT
+from omnivia_core_runtime.execution.profile import EXECUTION_CLASS_AGENT, canonical_hash
 
 #: The component the B2 pilot's single step names.
 CHAT_TURN_COMPONENT_ID: Final = "chat.turn"

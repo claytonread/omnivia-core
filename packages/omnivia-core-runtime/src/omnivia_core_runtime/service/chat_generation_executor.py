@@ -31,6 +31,7 @@ from omnivia_core.chat_contract.v1.generated import (
     DIRECTION_CONTENT_MAX_UTF8_BYTES,
     F2A_PROVIDER_EVENT_TYPES,
 )
+from omnivia_core.contracts.v1.semantics_runtime import is_terminal_run_status
 from omnivia_core_runtime.ownership.identity import Clock, ServiceInstanceIdentity
 from omnivia_core_runtime.service.chat_attachment_authority import (
     ATTACHMENT_PART_TYPE,
@@ -148,12 +149,13 @@ from omnivia_core_runtime.service.chat_tool_lifecycle import (
     record_provider_tool_result,
     record_tool_proposal,
 )
-from omnivia_core_runtime.service.chat_turn_run_admission import (
-    ChatTurnUnadmitted,
-    run_for_generation_job,
-)
+from omnivia_core_runtime.service.chat_turn_run_admission import run_for_generation_job
 from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.projections.runtime_run_summary import (
+    read_runtime_run_summary,
+)
+from omnivia_core_runtime.storage.runtime_stop import read_unsettled_stop_request
 
 __all__ = [
     "AttachmentUnavailable",
@@ -177,6 +179,19 @@ _SAFE_MESSAGES: Final = {
     # says the request was refused before it was sent, for a reason on the caller's side.
     "invalid-request": "an attached file is no longer available, so no request was sent",
 }
+#: B2 D2's refusal for a job nothing admitted -- in practice one queued, or retried, from a
+#: build that predates admission. Same closed code as the attachment refusal, because it is
+#: the same fact: refused before any request existed, and retrying cannot change it.
+_UNADMITTED_MESSAGE: Final = (
+    "this generation was created before its work could be admitted, so no request was "
+    "sent; regenerate the response to run it again"
+)
+#: The refusal for an attempt whose Run admits no further dispatch: it has ended, or it
+#: carries a stop nobody settled (C05/T-0688). Same closed code, for the same reason.
+_STOPPED_RUN_MESSAGE: Final = (
+    "this generation's work has ended or was asked to stop, so no request was sent; "
+    "regenerate the response to run it again"
+)
 _TERMINAL_PROVIDER_EVENTS: Final = frozenset({"finish", "error"})
 #: `common.schema.json#/$defs/ProviderAttemptId` is a WorkspaceScopedId used for one
 #: provider transport attempt.
@@ -1981,12 +1996,6 @@ class ChatGenerationExecutor:
         }:
             self._close_unapplied_direction(generation_job_id)
             return
-        # Before the claim, and only for a job that exists: a job nothing admitted is refused
-        # without writing, so its queue row stays claimable and no attempt is opened for it.
-        # A job that does not exist yet keeps its own `not found` refusal from the claim --
-        # the refusal for an unadmitted execution is not a substitute for it.
-        if existing_job is not None:
-            self._require_admitted_run(generation_job_id)
         attempt_id = _stable_id("genatt", generation_job_id)
         resumed = self._continued_attempt(existing_job, attempt_id)
         if existing_job is not None and resumed is not None:
@@ -2035,8 +2044,6 @@ class ChatGenerationExecutor:
             if existing_job.state in {"succeeded", "failed", "cancelled"}:
                 self._close_unapplied_direction(generation_job_id)
             return
-        if existing_job is not None:
-            self._require_admitted_run(generation_job_id)
         attempt_id = _stable_id("genatt", generation_job_id)
         claimed = claim_fork_generation(
             self.connection,
@@ -2091,27 +2098,6 @@ class ChatGenerationExecutor:
             renew_lease=job.state not in {"succeeded", "failed", "cancelled"},
         )
 
-    def _require_admitted_run(self, generation_job_id: str) -> str:
-        """The Run this generation was admitted under, or a refusal before any provider call.
-
-        B2 D2: execution without valid admission must refuse before any provider or tool
-        invocation. The Run is written by the `chat.command` that created the job, in that
-        command's own transaction, so a job without one was created outside the application
-        boundary -- a migration, a fixture, or a caller that bypassed the seam. Refusing is
-        the point: an execution nothing admitted must not be given a Run to look admitted.
-        """
-        run_id = run_for_generation_job(
-            self.connection,
-            workspace_id=self.workspace_id,
-            generation_job_id=generation_job_id,
-        )
-        if run_id is None:
-            raise ChatTurnUnadmitted(
-                f"generation job {generation_job_id!r} has no admitted Run; "
-                "refusing to execute it"
-            )
-        return run_id
-
     def _execute_attempt(
         self,
         *,
@@ -2120,18 +2106,52 @@ class ChatGenerationExecutor:
         trigger_message_id: str,
         renew_lease: bool,
     ) -> None:
-        # The invariant, in the last place every execution passes through: no admission, no
-        # provider call. The entry points check first so their refusal happens before a
-        # claim writes anything; this one makes the rule true for every path, including a
-        # resumed attempt whose job lost its Run to a hand-edited database.
-        self._require_admitted_run(job.generation_job_id)
         """Run an attempt, and then each continuation attempt a Direction opens after it.
 
         Each pass is one attempt's provider invocation. It returns the successor attempt
         when its iteration ended at a boundary where a Direction was taken in, and `None`
         when the Generation ended there. A loop rather than a recursion, because a
         Generation may be steered as often as it has attempts left.
+
+        B2 D2: no admission, no provider call -- checked here, the one place every
+        execution passes through. The Run is written by the `chat.command` that created the
+        job, so a job without one predates admission (queued or retried across an upgrade)
+        or bypassed the seam. It is refused DURABLY: the attempt ends as a non-retryable
+        `invalid-request` before any request exists, so its queue moves on and the user
+        can regenerate. A refusal that settled nothing left the row claimable for ever,
+        stalling its queue, and a retried attempt `running` with nothing to stop.
+
+        The same check is the scheduler's no-further-dispatch rule (C05/T-0688): a Run that
+        is terminal, or carries an unsettled stop, dispatches nothing. A retry opens under
+        the Run it continues, so without this a Run something had already ended still
+        reached the provider, and its Generation succeeded beside a `cancelled` Run.
         """
+        run_id = run_for_generation_job(
+            self.connection,
+            workspace_id=self.workspace_id,
+            generation_job_id=job.generation_job_id,
+        )
+        refusal: str | None = None
+        if run_id is None:
+            refusal = _UNADMITTED_MESSAGE
+        else:
+            summary = read_runtime_run_summary(
+                self.connection, workspace_id=self.workspace_id, run_id=run_id
+            )
+            if (
+                summary is not None and is_terminal_run_status(summary.status)
+            ) or read_unsettled_stop_request(
+                self.connection, workspace_id=self.workspace_id, run_id=run_id
+            ) is not None:
+                refusal = _STOPPED_RUN_MESSAGE
+        if refusal is not None:
+            self._fail_generation(
+                job.generation_job_id,
+                attempt_id,
+                error_code="invalid-request",
+                safe_message=refusal,
+            )
+            return
         next_attempt_id: str | None = attempt_id
         while next_attempt_id is not None:
             next_attempt_id = self._run_attempt(
@@ -2725,7 +2745,12 @@ class ChatGenerationExecutor:
             raise ProviderRouteUnavailable("no provider route is configured")
 
     def _fail_generation(
-        self, generation_job_id: str, attempt_id: str, *, error_code: str
+        self,
+        generation_job_id: str,
+        attempt_id: str,
+        *,
+        error_code: str,
+        safe_message: str | None = None,
     ) -> None:
         job = chat.read_generation_job(
             self.connection,
@@ -2760,7 +2785,7 @@ class ChatGenerationExecutor:
                 # read is not, because retrying reproduces it.
                 "retryable": error_code == "provider-unavailable",
                 "statusClass": "client_error" if error_code == "invalid-request" else "unknown",
-                "safeMessage": _SAFE_MESSAGES[error_code],
+                "safeMessage": safe_message or _SAFE_MESSAGES[error_code],
             },
             now_us=_now_us(self.clock),
             lease_owner=self.identity.service_instance_id,

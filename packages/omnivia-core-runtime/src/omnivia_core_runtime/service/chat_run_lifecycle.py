@@ -17,12 +17,19 @@ records it:
 Both are idempotent and conservative: a Run with no summary (one nothing admitted) is left
 alone rather than given a lifecycle it never had, and a Run already past a transition is
 never moved backwards.
+
+The Run's DURABLE JOB ends with it. Admission writes that row because 0018 refuses a run
+without one, and startup recovery (RT-109) reads the pair as facts written in one
+transaction: a terminal run beside a `queued` job is `contradictory_history`. So the
+terminal fact moves both, here. The job stays `queued` while the Run runs -- the chat
+executor, not the canonical scheduler, owns this execution, so it never claims the row.
 """
 
 from __future__ import annotations
 
 import hashlib
 import sqlite3
+from datetime import UTC, datetime
 from typing import Final
 
 from omnivia_core_runtime.storage.agent_runtime import transaction_local_writer
@@ -127,7 +134,7 @@ def record_run_terminal(
     if mapped is None:
         return False
     event_kind, run_status = mapped
-    return _advance(
+    advanced = _advance(
         connection,
         workspace_id=workspace_id,
         run_id=run_id,
@@ -139,3 +146,18 @@ def record_run_terminal(
         # first terminal fact wins, and settlement of a second attempt cannot rewrite it.
         only_from=frozenset({"admitted", "running", "waiting"}),
     )
+    if advanced:
+        connection.execute(
+            "UPDATE omnivia_durable_jobs SET state = ?, updated_at = ? "
+            "WHERE job_id = (SELECT job_id FROM omnivia_runtime_runs "
+            "WHERE workspace_id = ? AND run_id = ?) AND state IN ('queued', 'claimed')",
+            (
+                run_status,
+                datetime.fromtimestamp(now_us / 1_000_000, tz=UTC).isoformat(
+                    timespec="microseconds"
+                ),
+                workspace_id,
+                run_id,
+            ),
+        )
+    return advanced

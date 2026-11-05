@@ -62,6 +62,7 @@ def settle_terminal_attempt(
     generation_attempt_id: str,
     terminal_state: str,
     now_us: int,
+    retryable: bool = False,
 ) -> chat.ChatTurn | None:
     """Record the attempt's end and settle its turn, in the caller's transaction.
 
@@ -72,6 +73,9 @@ def settle_terminal_attempt(
     Idempotent in both rows. A replayed settlement finds the attempt already terminal (the
     guarded update matches no row) and a turn already settled (returned unchanged, with its
     version and recorded end untouched).
+
+    `retryable` says the Generation did NOT end here: a retryable failure ends this attempt,
+    and RetryGeneration continues the same job -- and so the same Run -- in another one.
     """
     if terminal_state not in _TERMINAL_STATES:
         raise ValueError(f"{terminal_state!r} is not a terminal attempt state")
@@ -105,8 +109,11 @@ def settle_terminal_attempt(
     )
     # D2: the Run's own end, from the settlement that ends the Generation. `continued`
     # records nothing -- the work goes on in the successor, and a Run that ended there
-    # would make the projection say a live execution had finished.
-    if linked_run_id is not None:
+    # would make the projection say a live execution had finished. A retryable failure
+    # records nothing either, for the same reason: the status projection reads
+    # `retryable`, not ended, and a retry runs under this same Run -- which, once ended
+    # `failed`, could never become the `succeeded` the retry earns.
+    if linked_run_id is not None and not (terminal_state == "failed" and retryable):
         record_run_terminal(
             connection,
             workspace_id=writer.workspace_id,

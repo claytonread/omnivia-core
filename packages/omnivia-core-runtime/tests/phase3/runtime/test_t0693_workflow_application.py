@@ -1217,6 +1217,7 @@ REACHABLE_REFUSERS: dict[str, tuple[str, ...]] = {
         "_decode",
         "_grant",
         "_view",
+        "_controllable_view",
         "workflow_control",
         "_cancel",
         "_pending_cancellation",

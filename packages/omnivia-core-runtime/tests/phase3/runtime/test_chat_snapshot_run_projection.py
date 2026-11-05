@@ -17,7 +17,7 @@ import test_chat_request_manifest as manifest
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.service import chat_snapshot
 from omnivia_core_runtime.service.chat_turn_run_admission import (
-    admit_chat_turn_run,
+    admit_chat_generation,
     link_attempt_to_run,
 )
 from omnivia_core_runtime.service.chat_turn_run_projection import (
@@ -25,7 +25,6 @@ from omnivia_core_runtime.service.chat_turn_run_projection import (
     project_job_run,
     project_run_attempts,
 )
-from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.storage import chat as chat_storage
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 
@@ -106,15 +105,16 @@ def test_a_run_that_has_started_nothing_is_empty(admitted: Any) -> None:
     # A Run admitted for a job with no attempt rows: admitted, and nothing has begun.
     # A second, genuinely different submission: another trigger message admits another Run,
     # and this one's job has recorded no attempt at all.
-    run_id = admit_chat_turn_run(
+    claim_id, audit_ref = manifest.seed_command_claim(admitted, key="idle")
+    with fenced_transaction(
         admitted.connection, admitted.identity, workspace_id=WS,
-        fencing_generation=admitted.generation, conversation_id=CONV,
-        trigger_message_id="msg-projection-idle", job_id="job-idle",
-        claim_id="claim-idle", principal_id="principal-1",
-        idempotency_key="idem-idle", request_digest="sha256:" + "b" * 64,
-        audit_ref="audit-manifest-idem-1", now_us=manifest.BASE_US + 20_000,
-        plan=chat_turn_plan(),
-    )
+        fencing_generation=admitted.generation,
+    ):
+        run_id = admit_chat_generation(
+            admitted.connection, workspace_id=WS, claim_id=claim_id, audit_ref=audit_ref,
+            generation_job_id="job-idle", conversation_id=CONV,
+            trigger_message_id="msg-projection-idle", now_us=manifest.BASE_US + 20_000,
+        )
     projected = project_job_run(
         admitted.connection, workspace_id=WS, generation_job_id="job-idle"
     )

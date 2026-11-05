@@ -21,7 +21,17 @@ from typing import Any
 
 import pytest
 import test_chat_request_manifest as base
+from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service import chat_snapshot
+from omnivia_core_runtime.service.runtime_recovery import (
+    CLASSIFICATION_TERMINAL_HISTORY,
+    recover_runtime_startup,
+)
+from omnivia_core_runtime.service.runtime_scheduler import RuntimeScheduler
+from omnivia_core_runtime.storage.jobs import (
+    application_job_event_count,
+    read_application_job_snapshot,
+)
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from test_chat_direction_continuation import Scripted, play, run, steer
 
@@ -149,3 +159,57 @@ def test_an_attempt_that_never_ran_leaves_the_run_admitted(seeded: Any) -> None:
     [projection] = _projections(seeded)
     assert (projection["displayState"], projection["terminal"]) == ("admitted", False)
     assert projection["state"] == "empty"
+
+
+def test_a_completed_chat_run_reads_as_finished_history_to_startup_recovery(
+    seeded: Any,
+) -> None:
+    """The durable job admission wrote ends with the Run, so RT-109 sees one history.
+
+    Nothing advanced that job, so every completed chat Run stood beside a `queued` job and
+    startup recovery reported each one as `contradictory_history`.
+    """
+    run(seeded, Scripted(play("hello")))
+    assert _summary(seeded) == ("succeeded", True)
+    assert seeded.connection.execute(
+        "SELECT state FROM omnivia_durable_jobs WHERE job_id = ?", (base.JOB_ID,)
+    ).fetchone() == ("succeeded",)
+
+    recovery = recover_runtime_startup(
+        RuntimeScheduler(
+            seeded.connection,
+            seeded.identity,
+            WORKSPACE_ID,
+            seeded.generation,
+            FakeClock(wall=base.WALL),
+        )
+    )
+    assert [(job.job_id, job.classification, job.detail) for job in recovery.jobs] == [
+        (base.JOB_ID, CLASSIFICATION_TERMINAL_HISTORY, None)
+    ]
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_a_chat_runs_carrying_job_is_not_served_as_an_application_job(
+    seeded: Any, finished: bool
+) -> None:
+    """`job.get`, `job.events`, `job.cancel` and `job.retry` all read this snapshot first.
+
+    The carrying job ends with its Run (RT-109 needs that), but nothing writes it an
+    application attempt or terminal observation -- the chat executor owns those -- so a
+    handle from these tables reads `succeeded` with no attempt, which `job.get`'s own
+    contract check refuses as an internal error. The chat job is not an application job
+    of that family: it answers `not_found`, finished or not.
+    """
+    if finished:
+        run(seeded, Scripted(play("hello")))
+        assert _summary(seeded) == ("succeeded", True)
+    assert seeded.connection.execute(
+        "SELECT state FROM omnivia_durable_jobs WHERE job_id = ?", (base.JOB_ID,)
+    ).fetchone() == ("succeeded" if finished else "queued",)
+    assert read_application_job_snapshot(
+        seeded.connection, workspace_id=WORKSPACE_ID, job_id=base.JOB_ID
+    ) is None
+    assert application_job_event_count(
+        seeded.connection, workspace_id=WORKSPACE_ID, job_id=base.JOB_ID
+    ) is None

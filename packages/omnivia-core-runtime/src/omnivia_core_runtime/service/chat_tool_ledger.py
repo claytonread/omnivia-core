@@ -25,6 +25,7 @@ from omnivia_core_runtime.storage import chat
 _TERMINAL_GENERATION_EVENTS: Final = frozenset(
     {"chat.generation.succeeded", "chat.generation.failed", "chat.generation.cancelled"}
 )
+_TERMINAL_JOB_STATES: Final = frozenset({"succeeded", "failed", "cancelled"})
 
 #: C8's transport event type. Admitted by migration 0072, which rebuilt the
 #: events table to store it -- without that, every append here raises on the
@@ -55,10 +56,14 @@ def publish_tool_state_changed(
     (`sequence != job.last_event_sequence`). Advancing one without the other
     would make every later steer conflict.
 
-    Silent in three cases, each real rather than convenient: no job row; a
-    stream already CLOSED by a terminal event, which is the state a late
-    expiry or cancellation runs in and where appending would contradict the
-    invariant above; and a call row that is gone.
+    A retry runs under a job row 0029 froze at attempt one's end, and no
+    steer can target it, so that row's counter is left where it froze -- as
+    the executor leaves it -- and the event takes the stream's next position.
+
+    Silent in three cases, each real rather than convenient: no job row; the
+    call's attempt already CLOSED by a terminal event, which is the state a
+    late expiry or cancellation runs in and where appending would contradict
+    the invariant above; and a call row that is gone.
 
     Identity only, per the event's own contract. The wait's detail reaches an
     admitted responder through `ToolCallProjection.review`; this reaches
@@ -81,9 +86,16 @@ def publish_tool_state_changed(
         workspace_id=writer.workspace_id,
         generation_job_id=call.generation_job_id,
     )
-    if any(event.event_type in _TERMINAL_GENERATION_EVENTS for event in existing):
+    # The call's own attempt, not the job: a retry streams on after attempt one's
+    # terminal event, under a job row 0029 froze there, so the next position is the
+    # stream's own, as the executor and Stop take it.
+    if any(
+        event.generation_attempt_id == call.generation_attempt_id
+        and event.event_type in _TERMINAL_GENERATION_EVENTS
+        for event in existing
+    ):
         return
-    sequence = job.last_event_sequence + 1
+    sequence = max((event.generation_event_sequence for event in existing), default=0) + 1
     payload: dict[str, Any] = {
         "toolCallId": tool_call_id,
         "turnId": call.turn_id,
@@ -107,6 +119,8 @@ def publish_tool_state_changed(
         occurred_at_us=now_us,
         schema_version=1,
     )
+    if job.state in _TERMINAL_JOB_STATES:
+        return  # a frozen row's counter stays where attempt one ended, as the executor leaves it
     # Every column this update does not own is read from the row and written
     # back unchanged -- the writer replaces them all at once, so a default
     # passed for any would silently drop a lease, an attempt or a result.

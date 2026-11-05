@@ -4135,34 +4135,71 @@ def _stop_generation(request: _StopGeneration) -> ChatCommand:
             workspace_id=writer.workspace_id,
             generation_job_id=request.job_id,
         )
-        if (
-            job is None
-            or job.conversation_id != request.conversation_id
-            or job.state != "running"
-            or job.current_attempt_id is None
-        ):
+        if job is None or job.conversation_id != request.conversation_id:
             raise ChatAggregateConflict("the generation job is not running")
         status = read_generation_job_status_projection(
             writer.connection,
             workspace_id=writer.workspace_id,
             generation_job_id=request.job_id,
         )
+        now = settlement.settled_at_us
+        if (
+            status is not None
+            and status.conversation_id == request.conversation_id
+            and status.state == "retryable"
+            and status.current_attempt_id is not None
+        ):
+            # A retryable failure has not ended the Generation -- a retry would continue it
+            # under the same Run -- so until this stop, nothing could end it, and its Run
+            # stayed active for ever. Stopping it is that end: the failed attempt and its
+            # turn already settled, so only the Generation and its Run end here.
+            settle_terminal_attempt(
+                writer.connection,
+                writer,
+                generation_job_id=request.job_id,
+                generation_attempt_id=status.current_attempt_id,
+                terminal_state="cancelled",
+                now_us=now,
+            )
+            writer.update_generation_job_status_projection(
+                generation_job_id=request.job_id,
+                expected_version=status.version,
+                state="cancelled",
+                current_attempt_id=status.current_attempt_id,
+                sanitized_error_code="cancelled",
+                updated_at_us=now,
+                finished_at_us=now,
+            )
+            return _ack(
+                STOP_GENERATION_COMMAND, request.command_id, request.conversation_id
+            )
         if (
             status is None
             or status.conversation_id != request.conversation_id
             or status.state != "running"
-            or status.current_attempt_id != job.current_attempt_id
+            or status.current_attempt_id is None
         ):
             raise ChatAggregateConflict(
                 "the generation job has no running status projection"
             )
+        # The status projection names the running attempt, as it does for the executor's own
+        # terminal path. The job row speaks for attempt one only: a retry runs under a row
+        # 0029 froze at its first terminal state (`failed`), so a stop that required that
+        # row to read `running` could stop no retry, and its status read `running` for ever.
+        attempt_id = status.current_attempt_id
+        job_row_runs = job.state == "running"
+        if (job_row_runs and job.current_attempt_id != attempt_id) or (
+            not job_row_runs and job.state != "failed"
+        ):
+            raise ChatAggregateConflict("the generation job is not running")
         events = read_generation_events(
             writer.connection,
             workspace_id=writer.workspace_id,
             generation_job_id=request.job_id,
         )
         if any(
-            event.event_type
+            event.generation_attempt_id == attempt_id
+            and event.event_type
             in {
                 "chat.generation.succeeded",
                 "chat.generation.failed",
@@ -4171,14 +4208,15 @@ def _stop_generation(request: _StopGeneration) -> ChatCommand:
             for event in events
         ):
             raise ChatAggregateConflict("the generation job is already terminal")
-        sequence = job.last_event_sequence + 1
-        now = settlement.settled_at_us
+        # The next position in the job's own event stream (0029 holds it contiguous); a
+        # frozen job row's `last_event_sequence` stopped where attempt one ended.
+        sequence = max((event.generation_event_sequence for event in events), default=0) + 1
         writer.append_generation_event(
             event_id=_generation_event_id(request.job_id, sequence),
             conversation_id=job.conversation_id,
             branch_id=job.branch_id,
             generation_job_id=request.job_id,
-            generation_attempt_id=job.current_attempt_id,
+            generation_attempt_id=attempt_id,
             event_type="chat.generation.cancelled",
             generation_event_sequence=sequence,
             trigger_message_id=job.trigger_message_id,
@@ -4192,7 +4230,7 @@ def _stop_generation(request: _StopGeneration) -> ChatCommand:
         writer.append_generation_attempt_outcome(
             conversation_id=job.conversation_id,
             generation_job_id=request.job_id,
-            generation_attempt_id=job.current_attempt_id,
+            generation_attempt_id=attempt_id,
             terminal_state="cancelled",
             retryable=False,
             sanitized_error_code="cancelled",
@@ -4204,28 +4242,29 @@ def _stop_generation(request: _StopGeneration) -> ChatCommand:
             writer.connection,
             writer,
             generation_job_id=request.job_id,
-            generation_attempt_id=job.current_attempt_id,
+            generation_attempt_id=attempt_id,
             terminal_state="cancelled",
             now_us=now,
         )
-        writer.update_generation_job(
-            generation_job_id=request.job_id,
-            expected_state=job.state,
-            expected_lease_epoch=job.lease_epoch,
-            state="cancelled",
-            lease_epoch=job.lease_epoch,
-            current_attempt_id=job.current_attempt_id,
-            last_event_sequence=sequence,
-            sanitized_error_code="cancelled",
-            updated_at_us=now,
-            started_at_us=job.started_at_us,
-            finished_at_us=now,
-        )
+        if job_row_runs:
+            writer.update_generation_job(
+                generation_job_id=request.job_id,
+                expected_state=job.state,
+                expected_lease_epoch=job.lease_epoch,
+                state="cancelled",
+                lease_epoch=job.lease_epoch,
+                current_attempt_id=job.current_attempt_id,
+                last_event_sequence=sequence,
+                sanitized_error_code="cancelled",
+                updated_at_us=now,
+                started_at_us=job.started_at_us,
+                finished_at_us=now,
+            )
         writer.update_generation_job_status_projection(
             generation_job_id=request.job_id,
             expected_version=status.version,
             state="cancelled",
-            current_attempt_id=job.current_attempt_id,
+            current_attempt_id=attempt_id,
             sanitized_error_code="cancelled",
             updated_at_us=now,
             finished_at_us=now,

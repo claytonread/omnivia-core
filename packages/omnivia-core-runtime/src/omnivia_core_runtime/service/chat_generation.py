@@ -215,8 +215,9 @@ _DIRECTION_REASONS: Final = {
 _TERMINAL_EVENT_TYPES: Final = frozenset({_SUCCEEDED, _FAILED, _CANCELLED})
 _TERMINAL_JOB_STATES: Final = frozenset({"succeeded", "failed", "cancelled"})
 #: 0029's attempt states outside `running`: an attempt that settled has one of these and a
-#: recorded end (0083). Identical words to the job's, for the same terminal fact.
-_TERMINAL_ATTEMPT_STATES: Final = _TERMINAL_JOB_STATES
+#: recorded end (0083). The job's words for the same terminal fact, plus 0084's `continued`:
+#: an attempt that ended at a boundary its successor carries on from.
+_TERMINAL_ATTEMPT_STATES: Final = _TERMINAL_JOB_STATES | {"continued"}
 
 #: The durable job state each terminal durable event moves the job to.
 _TERMINAL_JOB_STATE_OF: Final = {
@@ -612,6 +613,15 @@ def _record_provider_usage(
         )
         is None
     ):
+        return
+    # One fact per invocation (0085's UNIQUE). An iteration boundary that recorded it and
+    # then settled the same attempt -- its Direction refused, so the Generation ends on that
+    # very finish -- is the same report, not a second one.
+    if writer.connection.execute(
+        "SELECT 1 FROM omnivia_provider_usage_observations "
+        "WHERE workspace_id = ? AND provider_invocation_id = ?",
+        (writer.workspace_id, invocation_id),
+    ).fetchone() is not None:
         return
     reported = provider_usage_from_event(provider_event)
     writer.append_provider_usage_observation(
@@ -1237,6 +1247,7 @@ def append_provider_generation_event(
                 generation_attempt_id=generation_attempt_id,
                 terminal_state=terminal_state,
                 now_us=now_us,
+                retryable=retryable,
             )
             # D4: the invocation's usage, in the transaction that records its end. The
             # provider's own numbers where it reported both legs, and the honest unknown
@@ -2673,6 +2684,7 @@ def stage_direction_continuation(
             identities=identities,
             manifest_body=manifest_body,
             finish_id=finish_id,
+            provider_event=provider_event,
             prior_output_digest=prior_output_digest,
             lease_owner=lease_owner,
             now_us=now_us,
@@ -2691,6 +2703,7 @@ def _stage(
     identities: ContinuationIdentities,
     manifest_body: Mapping[str, Any],
     finish_id: str,
+    provider_event: Mapping[str, Any],
     prior_output_digest: str,
     lease_owner: str,
     now_us: int,
@@ -2815,6 +2828,17 @@ def _stage(
             sequence=next_sequence,
             now_us=now_us,
             lease_duration_us=lease_duration_us,
+        )
+        # D4: this iteration's invocation ENDED here, on this finish, and a continued
+        # attempt never reaches the terminal path that records usage -- so its usage is
+        # recorded in the commit that records its end, or a steered Run drops what the
+        # provider reported and reads as unknown for ever.
+        _record_provider_usage(
+            writer,
+            generation_job_id=generation_job_id,
+            generation_attempt_id=prior_attempt_id,
+            provider_event=provider_event,
+            now_us=now_us,
         )
     if invocation is None:
         writer.append_provider_invocation(

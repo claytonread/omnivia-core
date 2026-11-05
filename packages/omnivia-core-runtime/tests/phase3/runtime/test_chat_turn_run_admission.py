@@ -1,4 +1,8 @@
-"""D2: one chat turn admits one canonical Run, and a replay returns it."""
+"""D2: one chat turn admits one canonical Run, and a replay returns it.
+
+Every test drives `admit_chat_generation`, the function the send commands call, inside a
+fenced transaction the way the command's callback holds one.
+"""
 
 from __future__ import annotations
 
@@ -10,45 +14,17 @@ import test_chat_request_manifest as manifest
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.service.chat_turn_admission import admission_identity
 from omnivia_core_runtime.service.chat_turn_run_admission import (
-    admit_chat_turn_run,
+    ChatTurnUnadmitted,
+    admit_chat_generation,
     link_attempt_to_run,
     links_for_run,
 )
 from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
-from omnivia_core_runtime.storage.workflow_runs import workflow_writer
 
 WS = manifest.WORKSPACE_ID
 CONV = manifest.CONVERSATION_ID
 MSG = manifest.TRIGGER_MESSAGE_ID
-
-
-def prepare_admission(holder: manifest.m1.Owned, *, audit_ref: str = "audit-run") -> None:
-    """The audit event and the sealed plan admission needs on an already-seeded workspace.
-
-    Shared with the other suites that drive a real admitted Run, so the two rows a test
-    needs are written one way rather than three slightly different ways.
-    """
-    with fenced_transaction(
-        holder.connection, holder.identity, workspace_id=WS,
-        fencing_generation=holder.generation,
-    ):
-        holder.connection.execute(
-            "INSERT INTO omnivia_application_audit_events "
-            "(audit_ref, workspace_id, principal_id, operation, purpose, request_id, "
-            "correlation_id, trace_id, granted_authority_json, outcome_class, "
-            "error_code, recorded_at_us) "
-            "VALUES (?, ?, 'actor', 'chat.command', 'pilot', ?, "
-            "?, ?, '[]', 'succeeded', NULL, ?)",
-            (audit_ref, WS, audit_ref, audit_ref, audit_ref, manifest.BASE_US),
-        )
-    with workflow_writer(
-        holder.connection, holder.identity, workspace_id=WS,
-        fencing_generation=holder.generation,
-    ) as writer:
-        writer.seal_plan(
-            chat_turn_plan(), sealed_at_us=manifest.BASE_US, audit_ref=audit_ref
-        )
 
 
 @pytest.fixture
@@ -60,21 +36,26 @@ def sealed(tmp_path: Path) -> Iterator[manifest.m1.Owned]:
     # A real attempt to link: the link's foreign key is the attempt row itself. The
     # submission is deliberately NOT admitted here -- this suite is what tests admission.
     manifest.seed_running_attempt(holder, admit=False)
-    prepare_admission(holder)
     yield holder
     holder.connection.close()
 
 
-def admit(holder, *, job_id="job-run-1", claim_id="claim-run-1", policy=None):
-    kwargs = {} if policy is None else {"policy": policy}
-    return admit_chat_turn_run(
+def admit(holder, *, job_id="job-run-1", key="run-1"):
+    """Admit `job_id` under the command claim `key` names, writing that claim once."""
+    claim_id, audit_ref = f"claim-{key}", f"audit-{key}"
+    if holder.connection.execute(
+        "SELECT 1 FROM omnivia_idempotency_claims WHERE claim_id = ?", (claim_id,)
+    ).fetchone() is None:
+        manifest.seed_command_claim(holder, key=key)
+    with fenced_transaction(
         holder.connection, holder.identity, workspace_id=WS,
-        fencing_generation=holder.generation, conversation_id=CONV,
-        trigger_message_id=MSG, job_id=job_id, claim_id=claim_id,
-        principal_id="principal-1", idempotency_key="idem-" + claim_id,
-        request_digest="sha256:" + "a" * 64, audit_ref="audit-run",
-        now_us=manifest.BASE_US, plan=chat_turn_plan(), **kwargs,
-    )
+        fencing_generation=holder.generation,
+    ):
+        return admit_chat_generation(
+            holder.connection, workspace_id=WS, claim_id=claim_id, audit_ref=audit_ref,
+            generation_job_id=job_id, conversation_id=CONV, trigger_message_id=MSG,
+            now_us=manifest.BASE_US + 15,
+        )
 
 
 def test_one_turn_admits_one_run_and_a_replay_returns_it(sealed) -> None:
@@ -112,7 +93,7 @@ def test_a_different_job_is_a_different_execution_and_keeps_its_own_run(sealed) 
     resolution's word is "under its actual generation-job identity", and this is it.
     """
     first = admit(sealed)
-    second = admit(sealed, job_id="job-run-2", claim_id="claim-run-2")
+    second = admit(sealed, job_id="job-run-2", key="run-2")
     assert first != second
     assert sealed.connection.execute(
         "SELECT COUNT(DISTINCT run_id) FROM omnivia_runtime_runs"
@@ -122,8 +103,8 @@ def test_a_different_job_is_a_different_execution_and_keeps_its_own_run(sealed) 
 def test_a_second_claim_under_one_identity_is_refused(sealed) -> None:
     """Same identity, different claim: a different submission wearing the first one's name."""
     admit(sealed)
-    with pytest.raises(ValueError, match="refusing to re-admit"):
-        admit(sealed, claim_id="claim-second-plan")
+    with pytest.raises(ChatTurnUnadmitted, match="refusing to re-admit"):
+        admit(sealed, key="second-claim")
     assert sealed.connection.execute(
         "SELECT COUNT(*) FROM omnivia_runtime_runs"
     ).fetchone() == (1,)

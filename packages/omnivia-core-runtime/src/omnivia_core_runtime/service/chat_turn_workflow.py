@@ -22,8 +22,8 @@ from omnivia_core_runtime.execution.implementations import (
     CHAT_TURN_COMPONENT_ID,
     CHAT_TURN_COMPONENT_VERSION,
 )
+from omnivia_core_runtime.execution.profile import EXECUTION_CLASS_AGENT
 from omnivia_core_runtime.execution.workflow import (
-    EXECUTION_CLASS_AGENT,
     MaterialisedWorkflow,
     StepDefinition,
     WorkflowDefinition,
