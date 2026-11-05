@@ -441,10 +441,11 @@ class WorkflowHandlers:
         The chat executor owns a chat Run's execution, as it owns the job that carries it
         (which `job.*` answers `not_found` for), and its stop is `StopGeneration`. A cancel
         here recorded a stop and ended the Run while the executor, which never reads that
-        ledger, went on to dispatch. So control answers `not_found` for it too, before any
-        write. Inspect still serves it: the Run, its binding and its status are canonical
-        facts Core keeps true for chat Runs (`chat_run_lifecycle`), and reading them acts
-        on nothing.
+        ledger, went on to dispatch. So control answers `not_found` for it too, and
+        nothing it wrote commits. A cancel asks this inside its mutation, so a replay of
+        one an earlier build accepted is still the seam's to answer. Inspect still serves
+        it: the Run, its binding and its status are canonical facts Core keeps true for
+        chat Runs (`chat_run_lifecycle`), and reading them acts on nothing.
         """
         view = self._view(connection, workspace_id, run_id)
         if connection.execute(
@@ -701,13 +702,18 @@ class WorkflowHandlers:
         self, context: OperationContext, request: WorkflowControlInput
     ) -> AuditedOperationResult:
         connection, identity, _guard = self._authority()
-        self._controllable_view(connection, context.workspace_id, request.run_id)
+        self._view(connection, context.workspace_id, request.run_id)
         grant, equivalence, issued_under = self._grant(context, request.to_wire())
         reason = request.reason or "operator.cancelled"
 
         def mutate(
             fenced: Any, settlement: MutationSettlementContext
         ) -> Mapping[str, Any]:
+            # A chat Run is refused here, in the mutation, and not before the seam: a
+            # replay of a cancel an earlier build accepted is answered from its stored
+            # outcome, which only the seam can do. The refusal rolls back the seam's
+            # audit and claim with it, so a new request still writes nothing.
+            self._controllable_view(fenced, context.workspace_id, request.run_id)
             # What the run already is, read inside the fence and before anything is
             # written. The stop ledger decides the same question from the same event
             # stream a moment later, so this is not a second opinion -- it is the same

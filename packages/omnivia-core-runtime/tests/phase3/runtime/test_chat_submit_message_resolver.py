@@ -1748,6 +1748,47 @@ def test_workflow_control_refuses_a_chat_run_and_writes_nothing(seeded: m1.Owned
     assert inspected.result["run"]["run_status"] == "running"
 
 
+def test_a_replayed_chat_run_cancel_from_before_the_gate_answers_its_stored_outcome(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replay is the seam's to answer, from the outcome it stored.
+
+    A cancel a build before 61722ca2 accepted, replayed under its key after the upgrade
+    (its response lost, say), answered `not_found`: the chat-kind refusal ran before the
+    seam that answers a replay without running the mutation. A new request is still
+    refused, and writes nothing.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-wf-replay",
+    )
+    assert first is not None
+    payload = {"run_id": _chat_run_id(seeded, first.generation_job_id), "action": "cancel"}
+
+    def cancel(key: str) -> Any:
+        return _workflow_request(
+            seeded, WORKFLOW_CONTROL_OPERATION, payload, f"req-{key}", idempotency_key=key
+        )
+
+    with monkeypatch.context() as patch:  # the build before 61722ca2 served chat Runs
+        patch.setattr(WorkflowHandlers, "_controllable_view", WorkflowHandlers._view)
+        accepted = cancel("idem-wf-replay")
+    assert isinstance(accepted, SuccessResponseEnvelope), accepted
+    assert accepted.result["disposition"] == "cancellation_accepted"
+
+    replayed = cancel("idem-wf-replay")
+
+    assert isinstance(replayed, SuccessResponseEnvelope), replayed
+    assert replayed.result == accepted.result
+    before = _every_row_count(seeded)
+    refused = cancel("idem-wf-replay-new")
+    assert isinstance(refused, ErrorResponseEnvelope), refused
+    assert (refused.error.code, refused.error.message) == (
+        "not_found", "the requested workflow run was not found"
+    )
+    assert _every_row_count(seeded) == before
+
+
 def _seed_unresolved_effect(holder: m1.Owned, run_id: str, audit_ref: str) -> None:
     """One effect of this Run whose only answer is `unknown`, as a workflow Run's can be.
 
