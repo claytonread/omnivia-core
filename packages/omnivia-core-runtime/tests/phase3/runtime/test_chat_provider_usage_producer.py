@@ -27,7 +27,9 @@ from omnivia_core_runtime.service.chat_provider_usage import (
     provider_usage_from_event,
     read_budget_state,
 )
-from test_chat_direction_continuation import Scripted, play, run
+from omnivia_core_runtime.service import chat_generation_executor as executor_module
+from omnivia_core_runtime.service.chat_generation import BoundaryUnavailable
+from test_chat_direction_continuation import Scripted, play, run, status, steer
 
 m1 = base.m1
 WORKSPACE_ID = base.WORKSPACE_ID
@@ -263,3 +265,50 @@ def test_an_invocation_with_no_observation_yet_is_unresolved(seeded: Any) -> Non
     state = _budget(seeded)
     assert (state.consumed_tokens, state.unresolved_invocations) == (0, 1)
     assert remaining_tokens(B2_PILOT_V1, state) is None
+
+
+# --- a continued iteration's usage --------------------------------------------------------
+
+
+def _reported(**legs: int) -> dict[str, Any]:
+    return {"eventType": "finish", "finishReason": "stop",
+            "usage": {"reported": {"inputTokens": legs["i"], "outputTokens": legs["o"]}}}
+
+
+def test_a_continued_iteration_records_the_usage_its_provider_reported(seeded: Any) -> None:
+    """A steer ends the first invocation at its boundary, which is not the terminal path.
+
+    Usage was recorded only where a terminal event settles, so the first iteration's report
+    was dropped and the steered Run read one invocation unresolved, a budget it could never
+    prove, though both providers reported both legs.
+    """
+    run(seeded, Scripted(
+        play("first", before_finish=steer(seeded), finish=_reported(i=10, o=5)),
+        play("second", finish=_reported(i=20, o=7)),
+    ))
+    assert [row[:3] for row in _observations(seeded)] == [
+        ("reported", 10, 5), ("reported", 20, 7),
+    ]
+    state = _budget(seeded)
+    assert (state.consumed_tokens, state.unresolved_invocations) == (42, 0)
+    assert remaining_tokens(B2_PILOT_V1, state) == B2_PILOT_V1.provider_tokens - 42
+
+
+def test_a_boundary_whose_direction_is_refused_after_staging_records_its_usage_once(
+    seeded: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Staged, then refused: the attempt settles on the very finish the boundary recorded."""
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise BoundaryUnavailable("refused after staging")
+
+    monkeypatch.setattr(executor_module, "apply_direction_continuation", refuse)
+    run(seeded, Scripted(
+        play("only", before_finish=steer(seeded), finish=_reported(i=10, o=5)),
+    ))
+    # It settles on that finish: a second report of one invocation would break 0085's
+    # UNIQUE and fail the Generation's own settlement.
+    assert status(seeded).state == "succeeded"
+    assert [row[:3] for row in _observations(seeded)] == [("reported", 10, 5)]
+    # The one unresolved invocation is the successor the boundary staged and never
+    # dispatched: nothing reported for it, so it stays unknown -- the conservative reading.
+    assert (_budget(seeded).consumed_tokens, _budget(seeded).unresolved_invocations) == (15, 1)

@@ -614,6 +614,15 @@ def _record_provider_usage(
         is None
     ):
         return
+    # One fact per invocation (0085's UNIQUE). An iteration boundary that recorded it and
+    # then settled the same attempt -- its Direction refused, so the Generation ends on that
+    # very finish -- is the same report, not a second one.
+    if writer.connection.execute(
+        "SELECT 1 FROM omnivia_provider_usage_observations "
+        "WHERE workspace_id = ? AND provider_invocation_id = ?",
+        (writer.workspace_id, invocation_id),
+    ).fetchone() is not None:
+        return
     reported = provider_usage_from_event(provider_event)
     writer.append_provider_usage_observation(
         chat.ProviderUsageObservation(
@@ -2675,6 +2684,7 @@ def stage_direction_continuation(
             identities=identities,
             manifest_body=manifest_body,
             finish_id=finish_id,
+            provider_event=provider_event,
             prior_output_digest=prior_output_digest,
             lease_owner=lease_owner,
             now_us=now_us,
@@ -2693,6 +2703,7 @@ def _stage(
     identities: ContinuationIdentities,
     manifest_body: Mapping[str, Any],
     finish_id: str,
+    provider_event: Mapping[str, Any],
     prior_output_digest: str,
     lease_owner: str,
     now_us: int,
@@ -2817,6 +2828,17 @@ def _stage(
             sequence=next_sequence,
             now_us=now_us,
             lease_duration_us=lease_duration_us,
+        )
+        # D4: this iteration's invocation ENDED here, on this finish, and a continued
+        # attempt never reaches the terminal path that records usage -- so its usage is
+        # recorded in the commit that records its end, or a steered Run drops what the
+        # provider reported and reads as unknown for ever.
+        _record_provider_usage(
+            writer,
+            generation_job_id=generation_job_id,
+            generation_attempt_id=prior_attempt_id,
+            provider_event=provider_event,
+            now_us=now_us,
         )
     if invocation is None:
         writer.append_provider_invocation(
