@@ -363,6 +363,13 @@ def test_answer_links_are_the_links_micromark_renders(text: str, linked: tuple[s
         f"-:\nx|<!--\n[x]({A})-->",
         f":-\nx|`\n[x]({A})`",
         f"a | b\n-:\nx|<!--\n[x]({A})-->",
+        # A lone `|` is no table header (GFM), so the row is paragraph text and keeps its backtick.
+        f"|\n-|\nx|`\n[x]({A})`",
+        f"|\n-|\n`<{A}>|`",
+        f"-|\n`|[x]({A})\n|\n-|\n-|`",
+        # A delimiter row is never lazy, nor in another container than its header.
+        f">`\n-|\n[x]({A})|`",
+        f"a\n> -|\n> x|`\n> [x]({A})`",
     ],
 )
 def test_a_link_markdown_does_not_render_is_no_citation(text: str) -> None:
@@ -387,6 +394,10 @@ def test_a_link_markdown_does_not_render_is_no_citation(text: str) -> None:
         # A delimiter-like row below a header of another cell count is paragraph text.
         f"a | b\n-:\n[seen]({A})",
         f"| a | b | c |\n|---|---|\n| 1 | [seen]({A}) | 3 |",
+        # Two pipes are a header of one empty cell, and a table still starts in a quote or a list item.
+        f"||\n-|\n[seen]({A})",
+        f"> a | b\n> --|--\n> [seen]({A}) | y",
+        f"- a|b\n  -|-\n  [seen]({A})|y",
     ],
 )
 def test_a_link_markdown_renders_in_a_container_is_a_citation(text: str) -> None:

@@ -174,6 +174,12 @@ def test_a_link_the_reader_sees_cites_its_source(seeded: Any, text: str) -> None
         f'\n\n| a | b |\n|---|---|\n| <span title="| `"> [x]({A}) ` | z |\n',
         f"\n\n-:\nx|<!--\n[x]({A})-->\n",
         f"\n\n:-\nx|`\n[x]({A})`\n",
+        # r2-link round 2, second pass: a lone `|` is no table header, and a delimiter row on a
+        # lazy line starts no table, so no cut drops the backtick that closes the code span.
+        f"\n\n|\n-|\nx|`\n[x]({A})`\n",
+        f"\n\n|\n-|\n`<{A}>|`\n",
+        f"\n\n>`\n-|\n[x]({A})|`\n",
+        f"\n\n-|\n`|[x]({A})\n|\n-|\n-|`\n",
     ],
 )
 def test_a_link_markdown_does_not_render_gives_no_preview(seeded: Any, text: str) -> None:

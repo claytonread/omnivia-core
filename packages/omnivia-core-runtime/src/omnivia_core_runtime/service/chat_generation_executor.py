@@ -1423,8 +1423,10 @@ def _prose_lines(text: str) -> list[str]:
                 paragraph = hide = footnote  # a footnote's text is hidden to a blank line
                 table = False
                 continue
-            if not table and paragraph and _TABLE_DELIMITER.match(body) is not None and _cells(body) == _cells(header):
-                table, columns = True, _cells(body)  # GFM starts a table only below a header of its own cell count
+            if not table and cont and not lazy and header.strip(" \t") != "|" and _TABLE_DELIMITER.match(body) is not None and _cells(body) == _cells(header):
+                # GFM starts a table only on a delimiter row that is no lazy line, below a header
+                # of its own cell count in the same paragraph, and never below a lone `|`.
+                table, columns = True, _cells(body)
             elif table and len(ends := _cell_ends(rest)) >= columns:
                 rest = rest[: ends[columns - 1]]
         if not lazy and not new:
