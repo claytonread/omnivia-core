@@ -153,6 +153,7 @@ from omnivia_core_runtime.service.authorization import (
     AuthorizedApplicationContext,
     ServiceBinding,
 )
+from omnivia_core_runtime.service.chat_turn_run_admission import CHAT_TURN_JOB_TYPE
 from omnivia_core_runtime.service.handlers.skills import (
     resolve_run_skills,
     skill_selections_input,
@@ -432,6 +433,29 @@ class WorkflowHandlers:
             raise application_refusal(ERROR_CODE_NOT_FOUND, _MESSAGE_NOT_FOUND)
         return view
 
+    def _controllable_view(
+        self, connection: Any, workspace_id: str, run_id: str
+    ) -> WorkflowRunView:
+        """`_view` for a control request, which a chat Run is not this family's to take.
+
+        The chat executor owns a chat Run's execution, as it owns the job that carries it
+        (which `job.*` answers `not_found` for), and its stop is `StopGeneration`. A cancel
+        here recorded a stop and ended the Run while the executor, which never reads that
+        ledger, went on to dispatch. So control answers `not_found` for it too, before any
+        write. Inspect still serves it: the Run, its binding and its status are canonical
+        facts Core keeps true for chat Runs (`chat_run_lifecycle`), and reading them acts
+        on nothing.
+        """
+        view = self._view(connection, workspace_id, run_id)
+        if connection.execute(
+            "SELECT 1 FROM omnivia_runtime_runs r "
+            "JOIN omnivia_job_application_metadata m ON m.job_id = r.job_id "
+            "WHERE r.workspace_id = ? AND r.run_id = ? AND m.job_kind = ?",
+            (workspace_id, run_id, CHAT_TURN_JOB_TYPE),
+        ).fetchone() is not None:
+            raise application_refusal(ERROR_CODE_NOT_FOUND, _MESSAGE_NOT_FOUND)
+        return view
+
     def _grant(
         self, context: OperationContext, payload: Mapping[str, Any]
     ) -> tuple[MutationGrant, IdempotencyEquivalence, MutationGuard]:
@@ -677,7 +701,7 @@ class WorkflowHandlers:
         self, context: OperationContext, request: WorkflowControlInput
     ) -> AuditedOperationResult:
         connection, identity, _guard = self._authority()
-        self._view(connection, context.workspace_id, request.run_id)
+        self._controllable_view(connection, context.workspace_id, request.run_id)
         grant, equivalence, issued_under = self._grant(context, request.to_wire())
         reason = request.reason or "operator.cancelled"
 
@@ -976,7 +1000,7 @@ class WorkflowHandlers:
         resolution: str,
     ) -> AuditedOperationResult:
         connection, identity, _guard = self._authority()
-        self._view(connection, context.workspace_id, request.run_id)
+        self._controllable_view(connection, context.workspace_id, request.run_id)
         # The resume digest is the stored wait's own, read here rather than stated by
         # the caller or minted here. It addresses the state the step resumes from, so
         # a command carrying any other value would ask the wait authority to resume

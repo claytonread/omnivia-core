@@ -17,7 +17,9 @@ from omnivia_core_runtime.ownership.identity import FakeClock, SystemClock
 from omnivia_core_runtime.service import chat_provider_route, chat_submit
 from omnivia_core_runtime.service.application import (
     CHAT_FAMILY_PURPOSES,
+    WORKFLOW_FAMILY_PURPOSES,
     build_chat_application_dispatcher,
+    build_workflow_application_dispatcher,
 )
 from omnivia_core_runtime.service.authorization import Grant
 from omnivia_core_runtime.service.chat_generation import (
@@ -38,10 +40,18 @@ from omnivia_core_runtime.service.chat_submit import (
     retry_generation_attempt_id,
 )
 from omnivia_core_runtime.service.dispatch import Dispatcher
+from omnivia_core_runtime.service.handlers.workflow import (
+    WORKFLOW_CONTROL_OPERATION,
+    WORKFLOW_INSPECT_OPERATION,
+)
 from omnivia_core_runtime.service.main import _default_chat_generation
 from omnivia_core_runtime.service.operations import SERVICE_OPERATIONS
 from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
+from omnivia_core_runtime.storage.runtime_stop import (
+    RunStopRequest,
+    runtime_stop_writer,
+)
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
@@ -1631,6 +1641,185 @@ def test_a_retryable_failure_nobody_retries_can_be_stopped_and_its_run_ends(
         refused = command(name, command_id, body)
         assert isinstance(refused, ErrorResponseEnvelope), refused
         assert refused.error.code == "conflict"
+
+
+def _workflow_request(
+    holder: m1.Owned,
+    operation: str,
+    payload: Mapping[str, Any],
+    request_id: str,
+    *,
+    idempotency_key: str | None,
+) -> Any:
+    served = build_workflow_application_dispatcher(
+        service=holder,
+        principal_id=PRINCIPAL,
+        installation_id=INSTALLATION_ID,
+        workspace_id=WORKSPACE_ID,
+        fallback=_fallback(),
+        clock=FakeClock(wall=WALL),
+        allocate_identifier=lambda prefix: f"{prefix}-{request_id}",
+        resolve_release=None,
+        wait_policy=None,
+    )
+    return served.dispatch(
+        s0.envelope_for(
+            get_operation_metadata(operation),
+            operation_input=dict(payload),
+            request_id=request_id,
+            correlation_id=f"cor-{request_id}",
+            trace_id=f"trc-{request_id}",
+            idempotency_key=idempotency_key,
+            purpose=WORKFLOW_FAMILY_PURPOSES[operation],
+            workspace_id=WORKSPACE_ID,
+        )
+    )
+
+
+def _every_row_count(holder: m1.Owned) -> dict[str, int]:
+    return {
+        str(row[0]): m1.count(holder.connection, str(row[0]))
+        for row in holder.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+
+
+def _chat_run_id(holder: m1.Owned, job_id: str) -> str:
+    row = holder.connection.execute(
+        "SELECT run_id FROM omnivia_runtime_runs WHERE job_id = ?", (job_id,)
+    ).fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+def test_workflow_control_refuses_a_chat_run_and_writes_nothing(seeded: m1.Owned) -> None:
+    """The chat executor owns a chat Run's execution; `workflow.control` does not.
+
+    A cancel here was accepted and settled -- the Run and its job read `cancelled` -- while
+    the executor, which never reads the stop ledger, dispatched the next Retry anyway. It is
+    refused as the Run's carrying job is in `job.*`: `not_found`, before any write. Inspect
+    still reads the Run, whose status Core keeps true.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-wf-control",
+    )
+    assert first is not None
+    run_id = _chat_run_id(seeded, first.generation_job_id)
+    before = _every_row_count(seeded)
+
+    for action, payload in (
+        ("cancel", {"run_id": run_id, "action": "cancel"}),
+        ("resolve", {
+            "run_id": run_id, "action": "resolve_wait", "wait_id": "wait-none",
+            "resolution": "approved",
+        }),
+    ):
+        refused = _workflow_request(
+            seeded, WORKFLOW_CONTROL_OPERATION, payload, f"req-wf-{action}",
+            idempotency_key=f"idem-wf-{action}",
+        )
+        assert isinstance(refused, ErrorResponseEnvelope), refused
+        assert refused.error.code == "not_found"
+
+    assert _every_row_count(seeded) == before
+    assert _run_status(seeded) == ("running", False)
+    inspected = _workflow_request(
+        seeded, WORKFLOW_INSPECT_OPERATION, {"run_id": run_id}, "req-wf-inspect",
+        idempotency_key=None,
+    )
+    assert isinstance(inspected, SuccessResponseEnvelope), inspected
+    assert inspected.result["run"]["run_status"] == "running"
+
+
+@pytest.mark.parametrize("ended_by", ["settled-stop", "unsettled-stop"])
+def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider(
+    seeded: m1.Owned, ended_by: str
+) -> None:
+    """C05/T-0688: a Run that is terminal, or carries an unsettled stop, dispatches nothing.
+
+    The chat executor checked only that a Run existed. Retry opens under the Run it
+    continues, so a Run a stop had already ended still called the provider and its
+    Generation succeeded beside a `cancelled` Run. Both stops are written the way the old
+    `workflow.control` wrote them: settled (the Run ends `cancelled`), or intent only.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-run-stopped",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    run_id = _chat_run_id(seeded, job_id)
+    (audit_ref,) = seeded.connection.execute(
+        "SELECT audit_ref FROM omnivia_job_application_metadata WHERE job_id = ?", (job_id,)
+    ).fetchone()
+    stop = RunStopRequest(
+        stop_request_id="stop-run-stopped",
+        run_id=run_id,
+        requested_at_us=BASE_US + 2_000_000,
+        requested_by=PRINCIPAL,
+        reason="operator.cancelled",
+        audit_ref=str(audit_ref),
+    )
+    with runtime_stop_writer(
+        seeded.connection, seeded.identity,
+        workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation,
+    ) as writer:
+        if ended_by == "settled-stop":
+            writer.stop_run(
+                stop,
+                runtime_event_id="runtime-event-run-stopped",
+                occurred_at_us=BASE_US + 2_000_000,
+                completed_at_us=BASE_US + 2_000_000,
+            )
+        else:
+            writer.record_stop_intent(stop)
+    run_before = _run_status(seeded)
+    assert run_before == (
+        ("cancelled", True) if ended_by == "settled-stop" else ("running", False)
+    )
+
+    invoked: list[str] = []
+
+    def provider(request: Any) -> Iterator[Any]:
+        invoked.append(request.invocation_id)
+        yield from _stream(request, ("answer after the stop",))
+
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=provider,
+        config=_executor_config(),
+    )
+    retried = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(command_id="cmd-run-stopped-retry", job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key="idem-run-stopped-retry",
+            request_id="req-run-stopped-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(retried, SuccessResponseEnvelope), retried
+    assert invoked == []
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id, status.sanitized_error_code) == (
+        "failed", retry_generation_attempt_id("cmd-run-stopped-retry", job_id),
+        "invalid-request",
+    )
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_chat_messages WHERE generation_job_id = ?", (job_id,)
+    ).fetchone() == (0,)
+    if ended_by == "settled-stop":
+        assert _run_status(seeded) == run_before
 
 
 def test_retry_generation_non_retryable_job_conflicts_without_writes(

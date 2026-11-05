@@ -29,6 +29,7 @@ from omnivia_core.chat_contract.v1.generated import (
     DIRECTION_CONTENT_MAX_UTF8_BYTES,
     F2A_PROVIDER_EVENT_TYPES,
 )
+from omnivia_core.contracts.v1.semantics_runtime import is_terminal_run_status
 from omnivia_core_runtime.ownership.identity import Clock, ServiceInstanceIdentity
 from omnivia_core_runtime.service.chat_attachment_authority import (
     ATTACHMENT_PART_TYPE,
@@ -149,6 +150,10 @@ from omnivia_core_runtime.service.chat_tool_lifecycle import (
 from omnivia_core_runtime.service.chat_turn_run_admission import run_for_generation_job
 from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.projections.runtime_run_summary import (
+    read_runtime_run_summary,
+)
+from omnivia_core_runtime.storage.runtime_stop import read_unsettled_stop_request
 
 __all__ = [
     "AttachmentUnavailable",
@@ -178,6 +183,12 @@ _SAFE_MESSAGES: Final = {
 _UNADMITTED_MESSAGE: Final = (
     "this generation was created before its work could be admitted, so no request was "
     "sent; regenerate the response to run it again"
+)
+#: The refusal for an attempt whose Run admits no further dispatch: it has ended, or it
+#: carries a stop nobody settled (C05/T-0688). Same closed code, for the same reason.
+_STOPPED_RUN_MESSAGE: Final = (
+    "this generation's work has ended or was asked to stop, so no request was sent; "
+    "regenerate the response to run it again"
 )
 _TERMINAL_PROVIDER_EVENTS: Final = frozenset({"finish", "error"})
 #: `common.schema.json#/$defs/ProviderAttemptId` is a WorkspaceScopedId used for one
@@ -2055,20 +2066,36 @@ class ChatGenerationExecutor:
         `invalid-request` before any request exists, so its queue moves on and the user
         can regenerate. A refusal that settled nothing left the row claimable for ever,
         stalling its queue, and a retried attempt `running` with nothing to stop.
+
+        The same check is the scheduler's no-further-dispatch rule (C05/T-0688): a Run that
+        is terminal, or carries an unsettled stop, dispatches nothing. A retry opens under
+        the Run it continues, so without this a Run something had already ended still
+        reached the provider, and its Generation succeeded beside a `cancelled` Run.
         """
-        if (
-            run_for_generation_job(
-                self.connection,
-                workspace_id=self.workspace_id,
-                generation_job_id=job.generation_job_id,
+        run_id = run_for_generation_job(
+            self.connection,
+            workspace_id=self.workspace_id,
+            generation_job_id=job.generation_job_id,
+        )
+        refusal: str | None = None
+        if run_id is None:
+            refusal = _UNADMITTED_MESSAGE
+        else:
+            summary = read_runtime_run_summary(
+                self.connection, workspace_id=self.workspace_id, run_id=run_id
             )
-            is None
-        ):
+            if (
+                summary is not None and is_terminal_run_status(summary.status)
+            ) or read_unsettled_stop_request(
+                self.connection, workspace_id=self.workspace_id, run_id=run_id
+            ) is not None:
+                refusal = _STOPPED_RUN_MESSAGE
+        if refusal is not None:
             self._fail_generation(
                 job.generation_job_id,
                 attempt_id,
                 error_code="invalid-request",
-                safe_message=_UNADMITTED_MESSAGE,
+                safe_message=refusal,
             )
             return
         next_attempt_id: str | None = attempt_id
