@@ -1954,8 +1954,9 @@ def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider
     assert seeded.connection.execute(
         "SELECT COUNT(*) FROM omnivia_chat_messages WHERE generation_job_id = ?", (job_id,)
     ).fetchone() == (0,)
-    if ended_by != "unsettled-stop":
-        assert _run_status(seeded) == run_before
+    # The refusal leaves the Run where it found it: a terminal Run keeps its end, and an
+    # `uncertain` Run stays under its stop, which only the stop ledger may settle.
+    assert _run_status(seeded) == run_before
 
 
 def test_a_streaming_retry_can_be_stopped_after_it_appended_its_own_events(
