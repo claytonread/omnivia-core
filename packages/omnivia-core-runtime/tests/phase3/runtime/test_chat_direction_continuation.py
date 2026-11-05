@@ -941,22 +941,26 @@ def test_a_second_direction_at_the_successors_boundary_makes_a_third_attempt(
     settled_ok(seeded)
 
 
-def test_a_continued_answer_keeps_the_tool_calls_of_every_attempt_its_text_spans(
+def test_a_continued_answer_keeps_the_tool_and_reasoning_parts_of_every_attempt_it_spans(
     seeded: m1.Owned,
 ) -> None:
-    """The Message's tool parts span the attempts its text does: each hop's, then its own."""
+    """The Message's tool and reasoning parts span the attempts its text does: every hop's."""
 
     def calls_then(delta: str, call: str, **fields: Any) -> Callable[[Any], Iterator[dict[str, Any]]]:
         def script(request: Any) -> Iterator[dict[str, Any]]:
             yield wire(request, 0, "stream-start")
             yield wire(
-                request, 1, "tool-call", toolCallId=call, stepId="step-1",
+                request, 1, "reasoning-summary", partId="summary-1", stepId="step-1",
+                summary=f"why {call}",
+            )
+            yield wire(
+                request, 2, "tool-call", toolCallId=call, stepId="step-1",
                 toolName="read_file", input={"path": call},
             )
-            yield wire(request, 2, "text-delta", delta=delta, partId="part-1", stepId="step-1")
+            yield wire(request, 3, "text-delta", delta=delta, partId="part-1", stepId="step-1")
             if fields:
                 submit_direction(seeded, **fields)
-            yield wire(request, 3, "finish", finishReason="stop")
+            yield wire(request, 4, "finish", finishReason="stop")
 
         return script
 
@@ -981,7 +985,11 @@ def test_a_continued_answer_keeps_the_tool_calls_of_every_attempt_its_text_spans
     parts = chat.read_message_parts(
         seeded.connection, workspace_id=WORKSPACE_ID, message_id=message.message_id
     )
-    assert [(part.part_type, part.payload.get("text", part.payload.get("id"))) for part in parts] == [
+    assert [
+        (part.part_type, part.payload.get("text") or part.payload.get("id") or part.payload["detail"])
+        for part in parts
+    ] == [
+        ("reasoning.summary", "why call-1\n\nwhy call-2"),
         ("text", FIRST + SECOND + THIRD),
         ("tool.call", calls[staged_attempts[0].generation_attempt_id]),
         ("tool.call", calls[staged_attempts[1].generation_attempt_id]),

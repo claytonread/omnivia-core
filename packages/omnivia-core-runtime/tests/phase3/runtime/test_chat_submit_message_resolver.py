@@ -2139,15 +2139,20 @@ def test_a_retrys_message_carries_none_of_the_failed_attempts_tool_calls(
 ) -> None:
     """A Retry's answer is its own attempt's: no part for a call the failed attempt made.
 
-    The Message read its tool calls by JOB while its text is this attempt's, so a retry
-    that only wrote text stated attempt one's denied `read_file` as part of its answer.
+    The Message read its tool calls and reasoning summaries by JOB while its text is this
+    attempt's, so a retry that only wrote text stated attempt one's denied `read_file` and
+    attempt one's reasoning summary as part of its answer.
     """
 
     def first_provider(request: Any) -> Iterator[Any]:
         started = next(_stream(request, ()))
         yield started
         yield {
-            **started, "ordinal": 1, "eventType": "tool-call", "toolCallId": "call-1",
+            **started, "ordinal": 1, "eventType": "reasoning-summary", "partId": "summary-1",
+            "stepId": "provider-step-1", "summary": "attempt one's reasoning",
+        }
+        yield {
+            **started, "ordinal": 2, "eventType": "tool-call", "toolCallId": "call-1",
             "stepId": "provider-step-1", "toolName": "read_file", "input": {"path": "a"},
         }
         raise ProviderRouteUnavailable("the connection dropped mid-stream")

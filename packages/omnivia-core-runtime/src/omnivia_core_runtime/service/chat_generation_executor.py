@@ -3431,10 +3431,14 @@ class ChatGenerationExecutor:
             if plan_calls
             else None,
         )
-        reasoning_summaries = chat.read_generation_reasoning_summaries(
-            self.connection,
-            workspace_id=self.workspace_id,
-            generation_job_id=job.generation_job_id,
+        reasoning_summaries = tuple(
+            summary
+            for summary in chat.read_generation_reasoning_summaries(
+                self.connection,
+                workspace_id=self.workspace_id,
+                generation_job_id=job.generation_job_id,
+            )
+            if summary.generation_attempt_id in answered_by
         )
         structured_outputs = chat.read_generation_structured_outputs(
             self.connection,
