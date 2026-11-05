@@ -1558,6 +1558,81 @@ def test_a_running_retry_attempt_can_be_stopped(seeded: m1.Owned) -> None:
     assert isinstance(again, ErrorResponseEnvelope) and again.error.code == "conflict"
 
 
+def test_a_retryable_failure_nobody_retries_can_be_stopped_and_its_run_ends(
+    seeded: m1.Owned,
+) -> None:
+    """The Run stays open across a retryable failure, so something must be able to end it.
+
+    Only RetryGeneration moved a `retryable` generation, and StopGeneration refused one, so
+    a failure the user did not retry left its Run active for ever -- published as live
+    work, and under the pilot's one execution slot, holding it for good.
+    """
+    first = _run_executor(
+        seeded,
+        FakeClock(wall=WALL),
+        lambda _request: (),
+        _executor_config(connection_id=""),
+        "cmd-stop-retryable",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    failed_attempt_id = first.current_attempt_id
+    assert _run_status(seeded) == ("running", False)
+    events_before = chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+
+    def command(name: str, command_id: str, body: Mapping[str, Any]) -> Any:
+        return _dispatcher(seeded).dispatch(
+            _request(
+                body,
+                command_name=name,
+                idempotency_key=f"idem-{command_id}",
+                request_id=f"req-{command_id}",
+                expected_sequence=SEEDED_SEQUENCE + 1,
+            )
+        )
+
+    response = command(
+        "StopGeneration", "cmd-stop-retryable-stop",
+        _stop_generation_command(command_id="cmd-stop-retryable-stop", job_id=job_id),
+    )
+
+    assert isinstance(response, SuccessResponseEnvelope), response
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id, status.sanitized_error_code) == (
+        "cancelled", failed_attempt_id, "cancelled",
+    )
+    assert status.finished_at_us is not None
+    assert _run_status(seeded) == ("cancelled", True)
+    assert seeded.connection.execute(
+        "SELECT state FROM omnivia_durable_jobs WHERE job_id = ?", (job_id,)
+    ).fetchone() == ("cancelled",)
+    # The attempt's own history is not rewritten: it failed, and it said so once.
+    assert chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    ) == events_before
+    assert [
+        (outcome.terminal_state, outcome.retryable)
+        for outcome in chat.read_generation_attempt_outcomes(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+        )
+    ] == [("failed", True)]
+    # Ended: neither a retry nor a second stop can move it.
+    for name, command_id, body in (
+        ("RetryGeneration", "cmd-stop-retryable-retry",
+         _retry_generation_command(command_id="cmd-stop-retryable-retry", job_id=job_id)),
+        ("StopGeneration", "cmd-stop-retryable-again",
+         _stop_generation_command(command_id="cmd-stop-retryable-again", job_id=job_id)),
+    ):
+        refused = command(name, command_id, body)
+        assert isinstance(refused, ErrorResponseEnvelope), refused
+        assert refused.error.code == "conflict"
+
+
 def test_retry_generation_non_retryable_job_conflicts_without_writes(
     seeded: m1.Owned,
 ) -> None:

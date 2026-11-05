@@ -4142,6 +4142,37 @@ def _stop_generation(request: _StopGeneration) -> ChatCommand:
             workspace_id=writer.workspace_id,
             generation_job_id=request.job_id,
         )
+        now = settlement.settled_at_us
+        if (
+            status is not None
+            and status.conversation_id == request.conversation_id
+            and status.state == "retryable"
+            and status.current_attempt_id is not None
+        ):
+            # A retryable failure has not ended the Generation -- a retry would continue it
+            # under the same Run -- so until this stop, nothing could end it, and its Run
+            # stayed active for ever. Stopping it is that end: the failed attempt and its
+            # turn already settled, so only the Generation and its Run end here.
+            settle_terminal_attempt(
+                writer.connection,
+                writer,
+                generation_job_id=request.job_id,
+                generation_attempt_id=status.current_attempt_id,
+                terminal_state="cancelled",
+                now_us=now,
+            )
+            writer.update_generation_job_status_projection(
+                generation_job_id=request.job_id,
+                expected_version=status.version,
+                state="cancelled",
+                current_attempt_id=status.current_attempt_id,
+                sanitized_error_code="cancelled",
+                updated_at_us=now,
+                finished_at_us=now,
+            )
+            return _ack(
+                STOP_GENERATION_COMMAND, request.command_id, request.conversation_id
+            )
         if (
             status is None
             or status.conversation_id != request.conversation_id
@@ -4180,7 +4211,6 @@ def _stop_generation(request: _StopGeneration) -> ChatCommand:
         # The next position in the job's own event stream (0029 holds it contiguous); a
         # frozen job row's `last_event_sequence` stopped where attempt one ended.
         sequence = max((event.generation_event_sequence for event in events), default=0) + 1
-        now = settlement.settled_at_us
         writer.append_generation_event(
             event_id=_generation_event_id(request.job_id, sequence),
             conversation_id=job.conversation_id,
