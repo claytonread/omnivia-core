@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from omnivia_core_runtime.service.application import (
 from omnivia_core_runtime.service.authorization import Grant
 from omnivia_core_runtime.service.chat_generation import (
     GenerationConflict,
+    GenerationTerminal,
     claim_queued_generation,
     renew_generation_lease,
 )
@@ -1820,6 +1822,93 @@ def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider
     ).fetchone() == (0,)
     if ended_by == "settled-stop":
         assert _run_status(seeded) == run_before
+
+
+def test_a_streaming_retry_can_be_stopped_after_it_appended_its_own_events(
+    seeded: m1.Owned,
+) -> None:
+    """The stop's event takes the stream's next position, not the frozen job row's.
+
+    A retry runs under a job row 0029 froze at attempt one's last event, while the retry
+    appends its own `started` and text events after it. A stop placed at that row's
+    `last_event_sequence + 1` collides with the retry's first event once it has streamed,
+    and the retry then settled `failed` instead of `cancelled`.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), lambda _request: (),
+        _executor_config(connection_id=""), "cmd-stop-stream",
+    )
+    assert first is not None
+    job_id = first.generation_job_id
+    frozen_last_sequence = first.last_event_sequence
+    retry_attempt_id = retry_generation_attempt_id("cmd-stop-stream-retry", job_id)
+    stopped: list[Any] = []
+
+    def provider(request: Any) -> Iterator[Any]:
+        for index, event in enumerate(_stream(request, ("a", "b", "c"))):
+            if index == 2 and not stopped:
+                stopped.append(
+                    _dispatcher(seeded).dispatch(
+                        _request(
+                            _stop_generation_command(
+                                command_id="cmd-stop-stream-stop", job_id=job_id
+                            ),
+                            command_name="StopGeneration",
+                            idempotency_key="idem-cmd-stop-stream-stop",
+                            request_id="req-cmd-stop-stream-stop",
+                            expected_sequence=SEEDED_SEQUENCE + 1,
+                        )
+                    )
+                )
+            yield event
+
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=provider,
+        config=_executor_config(),
+    )
+    # The executor meets the stop at its next append and stops there, by raising.
+    with contextlib.suppress(GenerationTerminal):
+        _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+            _request(
+                _retry_generation_command(command_id="cmd-stop-stream-retry", job_id=job_id),
+                command_name="RetryGeneration",
+                idempotency_key="idem-stop-stream-retry",
+                request_id="req-stop-stream-retry",
+                expected_sequence=SEEDED_SEQUENCE + 1,
+            )
+        )
+
+    assert len(stopped) == 1 and isinstance(stopped[0], SuccessResponseEnvelope), stopped
+    events = chat.read_generation_events(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    retry_events = [
+        (event.event_type, event.generation_event_sequence)
+        for event in events
+        if event.generation_attempt_id == retry_attempt_id
+    ]
+    # The retry streamed past the frozen row before the stop landed.
+    assert [kind for kind, _sequence in retry_events[:-1]] == [
+        "chat.generation.started", "chat.generation.text_appended",
+    ]
+    assert retry_events[0][1] == frozen_last_sequence + 1
+    assert retry_events[-1] == (
+        "chat.generation.cancelled", retry_events[-2][1] + 1,
+    )
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    assert (status.state, status.current_attempt_id) == ("cancelled", retry_attempt_id)
+    assert _run_status(seeded) == ("cancelled", True)
+    assert seeded.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_chat_messages WHERE generation_job_id = ?", (job_id,)
+    ).fetchone() == (0,)
 
 
 def test_retry_generation_non_retryable_job_conflicts_without_writes(
