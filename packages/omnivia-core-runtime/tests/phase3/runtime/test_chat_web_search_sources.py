@@ -357,6 +357,12 @@ def test_answer_links_are_the_links_micromark_renders(text: str, linked: tuple[s
         f"See https://b.example/` [x](u) `<{A}>`",  # one takes the backtick, so the code span moves
         f"| a |\n|---|\n| b | [hidden]({A}) |",  # a table cell past its header's
         f"| a |\n|---|\n| [hid | den]({A}) |",  # a link a cell boundary cuts
+        # r2-link round 2: raw inline HTML a cell boundary cuts, so its backtick opens a code span.
+        f'| a | b |\n|---|---|\n| <span title="| `"> [x]({A}) ` | z |',
+        # A delimiter-like row with no header of its own cell count starts no table.
+        f"-:\nx|<!--\n[x]({A})-->",
+        f":-\nx|`\n[x]({A})`",
+        f"a | b\n-:\nx|<!--\n[x]({A})-->",
     ],
 )
 def test_a_link_markdown_does_not_render_is_no_citation(text: str) -> None:
@@ -376,6 +382,11 @@ def test_a_link_markdown_does_not_render_is_no_citation(text: str) -> None:
         f"- a\n\n  ```\n  code\n  ```\n\n  [seen]({A})",
         f"See https://b.example/ and [seen]({A}).",
         f"- [r]: {A}\n\n[seen][r]",  # a definition in a list item is the answer's
+        # A tag in a table cell that no cell boundary cuts is skipped whole, backtick and all.
+        f'| a | b |\n|---|---|\n| <b title="`"> [seen]({A}) ` | z |',
+        # A delimiter-like row below a header of another cell count is paragraph text.
+        f"a | b\n-:\n[seen]({A})",
+        f"| a | b | c |\n|---|---|\n| 1 | [seen]({A}) | 3 |",
     ],
 )
 def test_a_link_markdown_renders_in_a_container_is_a_citation(text: str) -> None:

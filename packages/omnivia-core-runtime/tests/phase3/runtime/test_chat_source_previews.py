@@ -170,6 +170,10 @@ def test_a_link_the_reader_sees_cites_its_source(seeded: Any, text: str) -> None
         f"\n\n<div>\n[hidden]({A})\n</div>\n",
         f"\n\n- ```\n  [hidden]({A})\n  ```\n",
         f"\n\n[^1]: [hidden]({A})\n",
+        # r2-link round 2: the three answers c94214c4 regressed against c6c38a06.
+        f'\n\n| a | b |\n|---|---|\n| <span title="| `"> [x]({A}) ` | z |\n',
+        f"\n\n-:\nx|<!--\n[x]({A})-->\n",
+        f"\n\n:-\nx|`\n[x]({A})`\n",
     ],
 )
 def test_a_link_markdown_does_not_render_gives_no_preview(seeded: Any, text: str) -> None:

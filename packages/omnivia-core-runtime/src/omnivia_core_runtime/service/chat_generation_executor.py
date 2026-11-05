@@ -1311,6 +1311,10 @@ def _hidden_block(body: str, containers: int, tag: bool) -> tuple[_Fence | None,
     return None
 
 
+# Core's scan is a best-effort pre-filter, not micromark: it can rarely cite a link Markdown
+# never draws, and where its reading is in doubt it reads nothing further rather than model
+# more. Platform's host gate decides what is drawn or opened: it keeps a link or web preview
+# only for the href of a link the renderer's own Markdown pipeline draws (r2-link, 5 Nov 2026).
 def _prose_lines(text: str) -> list[str]:
     """The answer's lines as Markdown reads their text, with any line that is not, or may not be, prose made empty.
 
@@ -1419,8 +1423,8 @@ def _prose_lines(text: str) -> list[str]:
                 paragraph = hide = footnote  # a footnote's text is hidden to a blank line
                 table = False
                 continue
-            if not table and _TABLE_DELIMITER.match(body) is not None:
-                table, columns = True, min(_cells(body), _cells(header) if paragraph else _cells(body))
+            if not table and paragraph and _TABLE_DELIMITER.match(body) is not None and _cells(body) == _cells(header):
+                table, columns = True, _cells(body)  # GFM starts a table only below a header of its own cell count
             elif table and len(ends := _cell_ends(rest)) >= columns:
                 rest = rest[: ends[columns - 1]]
         if not lazy and not new:
@@ -1767,6 +1771,8 @@ def _block_links(block: str, definitions: Mapping[str, str], table: bool = False
                 found.append((at, autolink.group(1)))
             at = autolink.end()
         elif character == "<" and (html_end := _inline_html_end(block, at, last)) is not None:
+            if table and ("|" in block[at:html_end] or "\n" in block[at:html_end]):
+                break  # a cell boundary may cut the tag, and which code span it then leaves is unknown
             at = html_end
         elif at >= bare_end and character in "wWhH" and _BARE_URL.match(block, at) is not None:
             stop = _BARE_URL_END.search(block, at)
