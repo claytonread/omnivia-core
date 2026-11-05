@@ -1702,6 +1702,9 @@ def test_workflow_control_refuses_a_chat_run_and_writes_nothing(seeded: m1.Owned
     the executor, which never reads the stop ledger, dispatched the next Retry anyway. It is
     refused as the Run's carrying job is in `job.*`: `not_found`, before any write. Inspect
     still reads the Run, whose status Core keeps true.
+
+    The message is the run-level refusal, not the wait lookup's own `not_found` ("this run
+    holds no such durable wait"), which `wait-none` would also draw without the gate.
     """
     first = _run_executor(
         seeded, FakeClock(wall=WALL), lambda _request: (),
@@ -1723,7 +1726,9 @@ def test_workflow_control_refuses_a_chat_run_and_writes_nothing(seeded: m1.Owned
             idempotency_key=f"idem-wf-{action}",
         )
         assert isinstance(refused, ErrorResponseEnvelope), refused
-        assert refused.error.code == "not_found"
+        assert (refused.error.code, refused.error.message) == (
+            "not_found", "the requested workflow run was not found"
+        )
 
     assert _every_row_count(seeded) == before
     assert _run_status(seeded) == ("running", False)
