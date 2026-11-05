@@ -14,6 +14,7 @@ import pytest
 import test_application_audit_idempotency_migration as m1
 import test_v06_5_s0_mutation_foundation as s0
 from jsonschema import Draft202012Validator
+from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import FakeClock, SystemClock
 from omnivia_core_runtime.service import chat_provider_route, chat_submit
 from omnivia_core_runtime.service.application import (
@@ -37,6 +38,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     DATA_TABLE_RESPONSE_SCHEMA_REF,
     NUMBER_TICKER_RESPONSE_SCHEMA_REF,
 )
+from omnivia_core_runtime.service.chat_run_lifecycle import record_run_terminal
 from omnivia_core_runtime.service.chat_submit import (
     resolve_chat_command,
     retry_generation_attempt_id,
@@ -1740,7 +1742,7 @@ def test_workflow_control_refuses_a_chat_run_and_writes_nothing(seeded: m1.Owned
     assert inspected.result["run"]["run_status"] == "running"
 
 
-@pytest.mark.parametrize("ended_by", ["settled-stop", "unsettled-stop"])
+@pytest.mark.parametrize("ended_by", ["settled-stop", "unsettled-stop", "legacy-failed-run"])
 def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider(
     seeded: m1.Owned, ended_by: str
 ) -> None:
@@ -1750,6 +1752,12 @@ def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider
     continues, so a Run a stop had already ended still called the provider and its
     Generation succeeded beside a `cancelled` Run. Both stops are written the way the old
     `workflow.control` wrote them: settled (the Run ends `cancelled`), or intent only.
+
+    `legacy-failed-run` is the shape a build between c6c38a06 and 9cbf8bc2 left: the Run
+    ended `failed` at a retryable failure, the Generation still `retryable`. Its Retry is
+    refused the same way, as the unadmitted legacy shape is: dispatching it would end the
+    Generation `succeeded` beside a `failed` Run, which RunProjection forbids ("terminal at
+    the settlement that ends the Generation"). Regenerate is the way on.
     """
     first = _run_executor(
         seeded, FakeClock(wall=WALL), lambda _request: (),
@@ -1769,23 +1777,36 @@ def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider
         reason="operator.cancelled",
         audit_ref=str(audit_ref),
     )
-    with runtime_stop_writer(
-        seeded.connection, seeded.identity,
-        workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation,
-    ) as writer:
-        if ended_by == "settled-stop":
-            writer.stop_run(
-                stop,
-                runtime_event_id="runtime-event-run-stopped",
-                occurred_at_us=BASE_US + 2_000_000,
-                completed_at_us=BASE_US + 2_000_000,
+    if ended_by == "legacy-failed-run":
+        with fenced_transaction(
+            seeded.connection, seeded.identity,
+            workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation,
+        ):
+            assert record_run_terminal(
+                seeded.connection, workspace_id=WORKSPACE_ID, run_id=run_id,
+                attempt_id=first.current_attempt_id, terminal_state="failed",
+                now_us=BASE_US + 2_000_000,
             )
-        else:
-            writer.record_stop_intent(stop)
+    else:
+        with runtime_stop_writer(
+            seeded.connection, seeded.identity,
+            workspace_id=WORKSPACE_ID, fencing_generation=seeded.generation,
+        ) as writer:
+            if ended_by == "settled-stop":
+                writer.stop_run(
+                    stop,
+                    runtime_event_id="runtime-event-run-stopped",
+                    occurred_at_us=BASE_US + 2_000_000,
+                    completed_at_us=BASE_US + 2_000_000,
+                )
+            else:
+                writer.record_stop_intent(stop)
     run_before = _run_status(seeded)
-    assert run_before == (
-        ("cancelled", True) if ended_by == "settled-stop" else ("running", False)
-    )
+    assert run_before == {
+        "settled-stop": ("cancelled", True),
+        "unsettled-stop": ("running", False),
+        "legacy-failed-run": ("failed", True),
+    }[ended_by]
 
     invoked: list[str] = []
 
@@ -1825,7 +1846,7 @@ def test_a_retry_whose_run_admits_no_further_dispatch_never_reaches_the_provider
     assert seeded.connection.execute(
         "SELECT COUNT(*) FROM omnivia_chat_messages WHERE generation_job_id = ?", (job_id,)
     ).fetchone() == (0,)
-    if ended_by == "settled-stop":
+    if ended_by != "unsettled-stop":
         assert _run_status(seeded) == run_before
 
 
