@@ -294,9 +294,10 @@ LINK_REFERENCE_VECTORS = [
 @pytest.mark.parametrize(("written", "linked"), LINK_REFERENCE_VECTORS)
 def test_answer_links_are_read_as_markdown_decodes_them(written: str, linked: str) -> None:
     # Inline, angle-bracketed and defined destinations decode alike; an autolink is never decoded.
+    # Each is followed by its rendered href where that is another spelling.
     text = f"[a]({written}) [b](<{written}>) [c]\n\n[c]: {written}"
-    assert answer_link_order(text) == (linked,)
-    assert answer_link_order(f"<{written}>") == (written,)
+    assert answer_link_order(text)[:1] == (linked,)
+    assert answer_link_order(f"<{written}>")[:1] == (written,)
 
 
 DEEP = "https://y.example/" + "(" * 33 + ")" * 33
@@ -336,3 +337,54 @@ DEEP = "https://y.example/" + "(" * 33 + ")" * 33
 )
 def test_answer_links_are_the_links_micromark_renders(text: str, linked: tuple[str, ...]) -> None:
     assert answer_link_order(text) == linked
+
+
+# 31OCT-2: Markdown renders no link in any of these, so none is a citation. Each checked
+# against micromark with remark-gfm, Platform's renderer.
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"Answer.\n\n    [hidden]({A})\n",  # indented code
+        f"Answer.\n\n<div>\n[hidden]({A})\n</div>\n",  # an HTML block, which runs to a blank line
+        f"<pre>\n\n[hidden]({A})\n</pre>",  # one that runs past it, to its end tag
+        f'x <span title="[hidden]({A})"> y',  # inside a tag
+        f"- ```\n  [hidden]({A})\n  ```",  # a fence in a list item
+        f"> a\n>\n>     [hidden]({A})",  # indented code in a block quote
+        f"1. a\n\n        [hidden]({A})",  # and in a list item, four columns past its text
+        f"- ```\n  x\n```\n[hidden]({A})\n```",  # the item ends its fence, and the next fence opens
+        f"[^1]: [hidden]({A})",  # a footnote nothing references
+        f"www.b.example/[r][]\n\n[r]: {A}",  # a GFM bare URL takes the `[`
+        f"See https://b.example/` [x](u) `<{A}>`",  # one takes the backtick, so the code span moves
+        f"| a |\n|---|\n| b | [hidden]({A}) |",  # a table cell past its header's
+        f"| a |\n|---|\n| [hid | den]({A}) |",  # a link a cell boundary cuts
+    ],
+)
+def test_a_link_markdown_does_not_render_is_no_citation(text: str) -> None:
+    assert A not in answer_link_order(text)
+
+
+# The same constructs where Markdown does render the link, so it is a citation.
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"1. a\n\n    [seen]({A})",  # a list item's own paragraph, at its content column
+        f"- a\n  - [seen]({A})",
+        f"> [seen]({A})",
+        f"> a\n[seen]({A})",  # a lazy paragraph line
+        f"| a | b |\n|---|---|\n| [seen]({A}) | x |",
+        f"<span>[seen]({A})</span>",
+        f"- a\n\n  ```\n  code\n  ```\n\n  [seen]({A})",
+        f"See https://b.example/ and [seen]({A}).",
+        f"- [r]: {A}\n\n[seen][r]",  # a definition in a list item is the answer's
+    ],
+)
+def test_a_link_markdown_renders_in_a_container_is_a_citation(text: str) -> None:
+    assert A in answer_link_order(text)
+
+
+def test_a_source_spelt_as_the_rendered_href_is_cited(seeded: Any) -> None:
+    # The href Markdown renders for `[M](https://a.example/München)` is the source's own URL.
+    encoded = source("https://a.example/M%C3%BCnchen", "München", "a.example")
+    run(seeded, Scripted(search_stream({"sources": [encoded]}, "See [M](https://a.example/München).")))
+    assert status(seeded).state == "succeeded", status(seeded)
+    assert cited_urls(seeded) == [encoded["url"]]

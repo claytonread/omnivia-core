@@ -317,6 +317,19 @@ _SHAPES: dict[str, Callable[[int], str]] = {
     "low-class marks out of order": lambda n: _HEADED + "a" + "\u05b1" * ((n - 7) // 4) + "\u05b0" * ((n - 7) // 4) + "z",
     "a heading of combining marks out of order": lambda n: "## a" + "\u0301" * ((n - 9) // 4) + "\u0316" * ((n - 9) // 4) + "\nbody",
     "Tibetan vowel signs": lambda n: _HEADED + "\u0f73\u0f71" * ((n - 5) // 6),
+    # The block reader's and the GFM scans' own: containers, raw HTML, bare URLs, tables.
+    "nested list markers": lambda n: _HEADED + "- * " * ((n - 6) // 4) + "x",
+    "nested block quotes": lambda n: _HEADED + "> " * ((n - 6) // 2) + "x",
+    "blank lines in deep list items": lambda n: _HEADED + "- " * 30 + "x" + "\n" * (n - 66),
+    "list items one a line": lambda n: _HEADED + "- x\n" * ((n - 5) // 4),
+    "a tab run before text": lambda n: _HEADED + "\t" * (n - 6) + "x",
+    "unclosed tag attributes": lambda n: _HEADED + "<a" + " b" * ((n - 7) // 2),
+    "unclosed attribute values": lambda n: _HEADED + "<a b='" * ((n - 5) // 6),
+    "raw HTML openers": lambda n: _HEADED + "x" + "<?<![CDATA[<!X" * ((n - 6) // 14),
+    "bare URLs": lambda n: _HEADED + "www." * ((n - 5) // 4),
+    "bare URLs with brackets": lambda n: _HEADED + "x www.a[" * ((n - 5) // 8),
+    "table rows": lambda n: _HEADED + "|a|\n|-|\n" + "|[a](u)|b|\n" * ((n - 13) // 11),
+    "fences in list items": lambda n: _HEADED + "- ```\n  x\n" * ((n - 5) // 12),
 }
 #: Short enough for the quadratic oracle, and long enough that each shape commits the same
 #: parts here as at every larger size, which the timing test checks.

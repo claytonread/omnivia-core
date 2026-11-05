@@ -162,6 +162,34 @@ def test_a_link_the_reader_sees_cites_its_source(seeded: Any, text: str) -> None
     ]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        # 31OCT-2: Markdown renders these as code, raw HTML or an unreferenced footnote, never a link.
+        f"\n\n    [hidden]({A})\n",
+        f"\n\n<div>\n[hidden]({A})\n</div>\n",
+        f"\n\n- ```\n  [hidden]({A})\n  ```\n",
+        f"\n\n[^1]: [hidden]({A})\n",
+    ],
+)
+def test_a_link_markdown_does_not_render_gives_no_preview(seeded: Any, text: str) -> None:
+    run(seeded, Scripted(search_stream({"sources": SOURCES}, f"Answer.{text}")))
+    assert status(seeded).state == "succeeded", status(seeded)
+    assert previews(seeded) == []
+
+
+def test_a_source_spelt_as_the_rendered_href_is_previewed(seeded: Any) -> None:
+    # `[M](https://a.example/München)` renders with the href `https://a.example/M%C3%BCnchen`,
+    # exactly this source's URL, so Open reaches the URL the link names.
+    encoded = "https://a.example/M%C3%BCnchen"
+    sources = [source(encoded, "München", "a.example", opened=True)]
+    run(seeded, Scripted(search_stream({"sources": sources}, "See [M](https://a.example/München).")))
+    assert previews(seeded) == [
+        (LINK_PREVIEW_PART_TYPE, {"title": "München", "siteName": "a.example", "url": encoded}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "München", "url": encoded}),
+    ]
+
+
 def test_a_preview_is_the_url_the_rendered_link_names(seeded: Any) -> None:
     # Markdown renders `&amp;` in a destination as `&`. A source spelt with a literal
     # `&amp;` is not the rendered link's URL, however the answer writes it; the
