@@ -41,6 +41,7 @@ from omnivia_core_runtime.service.chat_generation_executor import (
 from omnivia_core_runtime.service.chat_part_registry import (
     DATA_TABLE_RESPONSE_SCHEMA_REF,
     NUMBER_TICKER_RESPONSE_SCHEMA_REF,
+    RICH_PROSE_PART_TYPE,
 )
 from omnivia_core_runtime.service.chat_run_lifecycle import record_run_terminal
 from omnivia_core_runtime.service.chat_submit import (
@@ -2200,6 +2201,157 @@ def test_a_retrys_message_carries_none_of_the_failed_attempts_tool_calls(
     assert [(part.part_type, dict(part.payload)) for part in parts] == [
         ("text", {"text": "fresh answer"})
     ]
+
+
+def _retried(
+    seeded: m1.Owned, job_id: str, invoke: Any, name: str
+) -> tuple[str, list[tuple[str, Any]]]:
+    """Retry `job_id` with `invoke`: the job's settled state and its Message's parts."""
+    executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=invoke,
+        config=_executor_config(),
+    )
+    retried = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+        _request(
+            _retry_generation_command(command_id=f"{name}-retry", job_id=job_id),
+            command_name="RetryGeneration",
+            idempotency_key=f"idem-{name}-retry",
+            request_id=f"req-{name}-retry",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+    assert isinstance(retried, SuccessResponseEnvelope), retried
+    status = chat.read_generation_job_status_projection(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert status is not None
+    # The job row stays where 0029 froze it at attempt one.
+    job = chat.read_generation_job(
+        seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=job_id
+    )
+    assert job is not None and job.state == "failed"
+    messages = seeded.connection.execute(
+        "SELECT message_id FROM omnivia_chat_messages WHERE generation_job_id = ?", (job_id,)
+    ).fetchall()
+    parts = [
+        (part.part_type, part.payload.get("text") or part.payload.get("detail") or dict(part.payload))
+        for (message_id,) in messages
+        for part in chat.read_message_parts(
+            seeded.connection, workspace_id=WORKSPACE_ID, message_id=message_id
+        )
+    ]
+    return status.state, parts
+
+
+def _summaries_then_drop(*summaries: str) -> Any:
+    def provider(request: Any) -> Iterator[Any]:
+        started = next(_stream(request, ()))
+        yield started
+        for ordinal, summary in enumerate(summaries, start=1):
+            yield {
+                **started, "ordinal": ordinal, "eventType": "reasoning-summary",
+                "partId": f"summary-{ordinal}", "stepId": "provider-step-1", "summary": summary,
+            }
+        raise ProviderRouteUnavailable("the connection dropped mid-stream")
+
+    return provider
+
+
+def _summary_then_text(summary: str, text: str) -> Any:
+    def provider(request: Any) -> Iterator[Any]:
+        started = next(_stream(request, ()))
+        yield started
+        yield {
+            **started, "ordinal": 1, "eventType": "reasoning-summary", "partId": "summary-1",
+            "stepId": "provider-step-1", "summary": summary,
+        }
+        yield {
+            **started, "ordinal": 2, "eventType": "text-delta", "partId": "provider-part-1",
+            "stepId": "provider-step-1", "delta": text,
+        }
+        yield {**started, "ordinal": 3, "eventType": "finish", "finishReason": "stop"}
+
+    return provider
+
+
+def test_a_retry_may_stream_a_reasoning_summary_of_its_own(seeded: m1.Owned) -> None:
+    """The summary appender restated the job row 0029 froze at `failed`, without a code.
+
+    The CHECK refused that write, so a retry whose provider streamed any reasoning summary
+    failed as `malformed-response`, no longer retryable.
+    """
+    first = _run_executor(
+        seeded, FakeClock(wall=WALL), _summaries_then_drop("attempt one's reasoning"),
+        _executor_config(), "cmd-retry-summary",
+    )
+    assert first is not None
+
+    state, parts = _retried(
+        seeded, first.generation_job_id, _summary_then_text("retry thought", "fresh answer"),
+        "cmd-retry-summary",
+    )
+
+    assert state == "succeeded"
+    assert parts == [("reasoning.summary", "retry thought"), ("text", "fresh answer")]
+
+
+def test_a_retry_may_stream_a_structured_output(seeded: m1.Owned) -> None:
+    """The structured-output appender restated the frozen `failed` job row as well."""
+
+    def first_provider(request: Any) -> Iterator[Any]:
+        yield next(_stream(request, ()))
+        raise ProviderRouteUnavailable("the connection dropped mid-stream")
+
+    first_executor = ChatGenerationExecutor(
+        connection=seeded.connection,
+        identity=seeded.identity,
+        fencing_generation=seeded.generation,
+        workspace_id=WORKSPACE_ID,
+        clock=FakeClock(wall=WALL),
+        invoke=first_provider,
+        config=_executor_config(),
+    )
+    dispatcher = build_chat_application_dispatcher(
+        service=seeded,
+        principal_id=PRINCIPAL,
+        installation_id=INSTALLATION_ID,
+        workspace_id=WORKSPACE_ID,
+        fallback=_fallback(),
+        clock=FakeClock(wall=WALL),
+        execute_generation=first_executor.execute_submission,
+    )
+    command = _submit_command(
+        command_id="cmd-retry-table",
+        editable_parts=(
+            {"type": "text", "payload": {"text": "Compare the routes"}},
+            {
+                "type": "response.format",
+                "visibility": "internal",
+                "payload": {"schemaRef": DATA_TABLE_RESPONSE_SCHEMA_REF},
+            },
+        ),
+    )
+    assert isinstance(dispatcher.dispatch(_request(command)), SuccessResponseEnvelope)
+    table = {"cols": ["Provider", "Model"], "rows": [["OpenAI", "gpt-5"]]}
+
+    def retry_provider(request: Any) -> Iterator[Any]:
+        started = next(_stream(request, ()))
+        yield started
+        yield {
+            **started, "ordinal": 1, "eventType": "structured-output",
+            "schemaRef": DATA_TABLE_RESPONSE_SCHEMA_REF, "output": table,
+        }
+        yield {**started, "ordinal": 2, "eventType": "finish", "finishReason": "stop"}
+
+    state, parts = _retried(seeded, "cmd-retry-table.gen", retry_provider, "cmd-retry-table")
+
+    assert state == "succeeded"
+    assert parts == [(RICH_PROSE_PART_TYPE, {"blocks": [{"kind": "table", **table}]})]
 
 
 def test_retry_generation_non_retryable_job_conflicts_without_writes(

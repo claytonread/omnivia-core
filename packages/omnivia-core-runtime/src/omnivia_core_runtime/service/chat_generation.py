@@ -1712,20 +1712,21 @@ def append_provider_reasoning_summary(
             occurred_at_us=now_us,
             schema_version=1,
         )
-        writer.update_generation_job(
-            generation_job_id=generation_job_id,
-            expected_state=job.state,
-            expected_lease_epoch=job.lease_epoch,
-            state=job.state,
-            lease_epoch=job.lease_epoch,
-            current_attempt_id=job.current_attempt_id,
-            lease_owner=job.lease_owner,
-            lease_expires_at_us=expires_at_us,
-            heartbeat_at_us=now_us,
-            last_event_sequence=job.last_event_sequence,
-            updated_at_us=now_us,
-            started_at_us=job.started_at_us,
-        )
+        if job.state not in _TERMINAL_JOB_STATES:
+            writer.update_generation_job(
+                generation_job_id=generation_job_id,
+                expected_state=job.state,
+                expected_lease_epoch=job.lease_epoch,
+                state=job.state,
+                lease_epoch=job.lease_epoch,
+                current_attempt_id=job.current_attempt_id,
+                lease_owner=job.lease_owner,
+                lease_expires_at_us=expires_at_us,
+                heartbeat_at_us=now_us,
+                last_event_sequence=job.last_event_sequence,
+                updated_at_us=now_us,
+                started_at_us=job.started_at_us,
+            )
         _restate_status(writer, status, updated_at_us=now_us)
 
     appended = chat.read_generation_reasoning_summaries(
@@ -2047,20 +2048,21 @@ def append_provider_structured_output(
             occurred_at_us=now_us,
             schema_version=1,
         )
-        writer.update_generation_job(
-            generation_job_id=generation_job_id,
-            expected_state=job.state,
-            expected_lease_epoch=job.lease_epoch,
-            state=job.state,
-            lease_epoch=job.lease_epoch,
-            current_attempt_id=job.current_attempt_id,
-            lease_owner=job.lease_owner,
-            lease_expires_at_us=expires_at_us,
-            heartbeat_at_us=now_us,
-            last_event_sequence=job.last_event_sequence,
-            updated_at_us=now_us,
-            started_at_us=job.started_at_us,
-        )
+        if job.state not in _TERMINAL_JOB_STATES:
+            writer.update_generation_job(
+                generation_job_id=generation_job_id,
+                expected_state=job.state,
+                expected_lease_epoch=job.lease_epoch,
+                state=job.state,
+                lease_epoch=job.lease_epoch,
+                current_attempt_id=job.current_attempt_id,
+                lease_owner=job.lease_owner,
+                lease_expires_at_us=expires_at_us,
+                heartbeat_at_us=now_us,
+                last_event_sequence=job.last_event_sequence,
+                updated_at_us=now_us,
+                started_at_us=job.started_at_us,
+            )
         _restate_status(writer, status, updated_at_us=now_us)
 
     appended = chat.read_generation_structured_outputs(
