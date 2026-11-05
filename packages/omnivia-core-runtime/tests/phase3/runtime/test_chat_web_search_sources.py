@@ -259,6 +259,47 @@ def test_answer_links_are_read_in_the_exact_form_written() -> None:
     assert answer_link_urls(text) == {A, B, WIKI, C, "https://en.wikipedia.org/wiki/Ender's_Game"}
 
 
+#: A link destination as written, and the URL Markdown links after decoding its
+#: escapes and character references. SHARED with Platform's
+#: packages/chat/src/assistant-ui/production-renderer.test.ts (LINK_REFERENCE_VECTORS),
+#: which holds every pair to micromark's own `decodeString`; change both together.
+LINK_REFERENCE_VECTORS = [
+    ("https://a.example/?x=1&amp;y=2", "https://a.example/?x=1&y=2"),
+    ("https://a.example/?x=1&AMP;y=2", "https://a.example/?x=1&y=2"),
+    # Any HTML named reference, not only `&amp;`: the longest name, and one of two code points.
+    ("https://a.example/x&colon;y", "https://a.example/x:y"),
+    ("https://a.example/&CounterClockwiseContourIntegral;", "https://a.example/∳"),
+    ("https://a.example/&NotEqualTilde;", "https://a.example/≂̸"),
+    # Numeric, decimal and hex, with micromark's replacements.
+    ("https://a.example/a&#95;b", "https://a.example/a_b"),
+    ("https://a.example/b&#X5f;c", "https://a.example/b_c"),
+    ("https://a.example/c&#0;d", "https://a.example/c�d"),
+    ("https://a.example/d&#x110000;e", "https://a.example/d�e"),
+    ("https://a.example/e&#xD800;f", "https://a.example/e�f"),
+    # Not references: too many digits, no semicolon (legacy forms `html.unescape`
+    # would decode), a case the table lacks, an unknown name.
+    ("https://a.example/f&#12345678;g", "https://a.example/f&#12345678;g"),
+    ("https://a.example/?x=1&amp", "https://a.example/?x=1&amp"),
+    ("https://a.example/?x=1&ampy=2", "https://a.example/?x=1&ampy=2"),
+    ("https://a.example/?x=1&notit;", "https://a.example/?x=1&notit;"),
+    ("https://a.example/?x=1&Amp;y=2", "https://a.example/?x=1&Amp;y=2"),
+    ("https://a.example/?x=1&bogus;", "https://a.example/?x=1&bogus;"),
+    # Backslash escapes, and a reference decoded once.
+    ("https://a.example/a\\_b", "https://a.example/a_b"),
+    ("https://a.example/a\\&amp;b", "https://a.example/a&amp;b"),
+    ("https://a.example/&#x26;amp;", "https://a.example/&amp;"),
+]
+
+
+@pytest.mark.parametrize(("written", "linked"), LINK_REFERENCE_VECTORS)
+def test_answer_links_are_read_as_markdown_decodes_them(written: str, linked: str) -> None:
+    # Inline, angle-bracketed and defined destinations decode alike; an autolink is never decoded.
+    # Each is followed by its rendered href where that is another spelling.
+    text = f"[a]({written}) [b](<{written}>) [c]\n\n[c]: {written}"
+    assert answer_link_order(text)[:1] == (linked,)
+    assert answer_link_order(f"<{written}>")[:1] == (written,)
+
+
 DEEP = "https://y.example/" + "(" * 33 + ")" * 33
 
 
@@ -296,3 +337,86 @@ DEEP = "https://y.example/" + "(" * 33 + ")" * 33
 )
 def test_answer_links_are_the_links_micromark_renders(text: str, linked: tuple[str, ...]) -> None:
     assert answer_link_order(text) == linked
+
+
+# Markdown renders no link in any of these, and c6c38a06's reading cites none of them. Core's
+# scan is a best-effort pre-filter (Platform's host gate decides what is drawn or opened), so
+# these only hold it to that reading: all but the first are answers a reading that modelled
+# GFM tables and bare URLs did cite (r2-link rounds 1-2). Each checked against Platform's renderer.
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"- ```\n  x\n```\n[hidden]({A})\n```",  # the item ends its fence, and the next fence opens
+        # Raw inline HTML a cell boundary cuts, so its backtick opens a code span.
+        f'| a | b |\n|---|---|\n| <span title="| `"> [x]({A}) ` | z |',
+        # A delimiter-like row with no header of its own cell count starts no table.
+        f"-:\nx|<!--\n[x]({A})-->",
+        f":-\nx|`\n[x]({A})`",
+        f"a | b\n-:\nx|<!--\n[x]({A})-->",
+        # A lone `|` is no table header (GFM), so the row is paragraph text and keeps its backtick.
+        f"|\n-|\nx|`\n[x]({A})`",
+        f"|\n-|\n`<{A}>|`",
+        f"-|\n`|[x]({A})\n|\n-|\n-|`",
+        # A delimiter row is never lazy, nor in another container than its header.
+        f">`\n-|\n[x]({A})|`",
+        f"a\n> -|\n> x|`\n> [x]({A})`",
+        # A link in an image's alt text is none, wherever a table or bare URL stops the reading.
+        f'| a |\n|---|\n| ![x [y]({A}) <i title="\\|">](https://img.example/b.png) |',
+        f'| a | b |\n|---|---|\n| ![x [y]({A}) <i title="\\|">](https://img.example/b.png) | z |',
+        f'Intro ![logo [docs]({A}) <img\nsrc="x">](https://img.example/b.png)\n| a | b |\n|---|---|\n| c | d |',
+        f'-|\n]|![[]({A})<n e="|">]()',
+        f"![a [docs]({A}) www.x.example/`b](https://img.example/b.png)",
+        # A lazy line after a table in a container is no table row, so no cell cut drops its opener.
+        f"* h||\n  -|-\nd||<!--\n<{A}>-->",
+        f"1. h||\n   -|-\na||`\n[x]({A})`",
+        f">a\n>-:\n`|`\n`<{A}>`",
+        f"- | Tool | Notes |\n  |---|---|\n| npm | `npm i` | `\n[docs]({A})`",
+        f"> | a | b |\n> |---|---|\n| x | y | <!--\n[docs]({A}) -->",
+        # Round 2's minimised fuzz cases: code spans and lazy lines a table or quote reading cut.
+        f"a\n>-\n``\n><{A}>``",
+        f"|\n-|\n`[]({A})|`",
+        f"|\n-|\n``i`[]({A})|`",
+        f"|\n-|\n``<{A}>|``",
+        f"a\n>-\n``[]({A})\n>``",
+        f"- [r0]:{A}\n\t  [r0]:0",
+        f">`\n-|\n`|`\n[]({A} \"\")`",
+        f"- `\n<x>\n  <{A}>\n>`",
+        f">h||\n-|-\n)||`\n<{A}>`",
+        f"h||\n-|-\na||`\n`|`[]({A})`",
+    ],
+)
+def test_a_link_markdown_does_not_render_is_no_citation(text: str) -> None:
+    assert A not in answer_link_order(text)
+
+
+# The same constructs where Markdown does render the link, so it is a citation.
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"1. a\n\n    [seen]({A})",  # a list item's own paragraph, at its content column
+        f"- a\n  - [seen]({A})",
+        f"> [seen]({A})",
+        f"> a\n[seen]({A})",  # a lazy paragraph line
+        f"| a | b |\n|---|---|\n| [seen]({A}) | x |",
+        f"<span>[seen]({A})</span>",
+        f"- a\n\n  ```\n  code\n  ```\n\n  [seen]({A})",
+        f"See https://b.example/ and [seen]({A}).",
+        # A delimiter-like row below a header of another cell count is paragraph text.
+        f"a | b\n-:\n[seen]({A})",
+        f"| a | b | c |\n|---|---|\n| 1 | [seen]({A}) | 3 |",
+        # Two pipes are a header of one empty cell, and a table still starts in a quote or a list item.
+        f"||\n-|\n[seen]({A})",
+        f"> a | b\n> --|--\n> [seen]({A}) | y",
+        f"- a|b\n  -|-\n  [seen]({A})|y",
+    ],
+)
+def test_a_link_markdown_renders_in_a_container_is_a_citation(text: str) -> None:
+    assert A in answer_link_order(text)
+
+
+def test_a_source_spelt_as_the_rendered_href_is_cited(seeded: Any) -> None:
+    # The href Markdown renders for `[M](https://a.example/München)` is the source's own URL.
+    encoded = source("https://a.example/M%C3%BCnchen", "München", "a.example")
+    run(seeded, Scripted(search_stream({"sources": [encoded]}, "See [M](https://a.example/München).")))
+    assert status(seeded).state == "succeeded", status(seeded)
+    assert cited_urls(seeded) == [encoded["url"]]

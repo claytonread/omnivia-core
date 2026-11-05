@@ -162,6 +162,71 @@ def test_a_link_the_reader_sees_cites_its_source(seeded: Any, text: str) -> None
     ]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        # r2-link round 2: answers that draw no link and that c6c38a06's reading does not cite,
+        # which a reading that modelled GFM tables did. (What is drawn or opened is Platform's
+        # host gate's call; Core's scan is a pre-filter that only must not regress here.)
+        f'\n\n| a | b |\n|---|---|\n| <span title="| `"> [x]({A}) ` | z |\n',
+        f"\n\n-:\nx|<!--\n[x]({A})-->\n",
+        f"\n\n:-\nx|`\n[x]({A})`\n",
+        # r2-link round 2, second pass: a lone `|` is no table header, and a delimiter row on a
+        # lazy line starts no table, so no cut drops the backtick that closes the code span.
+        f"\n\n|\n-|\nx|`\n[x]({A})`\n",
+        f"\n\n|\n-|\n`<{A}>|`\n",
+        f"\n\n>`\n-|\n[x]({A})|`\n",
+        f"\n\n-|\n`|[x]({A})\n|\n-|\n-|`\n",
+    ],
+)
+def test_a_link_markdown_does_not_render_gives_no_preview(seeded: Any, text: str) -> None:
+    run(seeded, Scripted(search_stream({"sources": SOURCES}, f"Answer.{text}")))
+    assert status(seeded).state == "succeeded", status(seeded)
+    assert previews(seeded) == []
+
+
+def test_a_source_spelt_as_the_rendered_href_is_previewed(seeded: Any) -> None:
+    # `[M](https://a.example/München)` renders with the href `https://a.example/M%C3%BCnchen`,
+    # exactly this source's URL, so Open reaches the URL the link names.
+    encoded = "https://a.example/M%C3%BCnchen"
+    sources = [source(encoded, "München", "a.example", opened=True)]
+    run(seeded, Scripted(search_stream({"sources": sources}, "See [M](https://a.example/München).")))
+    assert previews(seeded) == [
+        (LINK_PREVIEW_PART_TYPE, {"title": "München", "siteName": "a.example", "url": encoded}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "München", "url": encoded}),
+    ]
+
+
+def test_a_preview_is_the_url_the_rendered_link_names(seeded: Any) -> None:
+    # Markdown renders `&amp;` in a destination as `&`. A source spelt with a literal
+    # `&amp;` is not the rendered link's URL, however the answer writes it; the
+    # source spelt with `&` is, so only it is cited and previewed.
+    literal = "https://a.example/l?x=1&amp;y=2"
+    decoded = "https://a.example/d?x=1&y=2"
+    sources = [source(literal, "Literal", "a.example", opened=True), source(decoded, "Decoded", "a.example", opened=True)]
+    text = "See [l](https://a.example/l?x=1&amp;y=2) and [d](https://a.example/d?x=1&amp;y=2)."
+    run(seeded, Scripted(search_stream({"sources": sources}, text)))
+    assert status(seeded).state == "succeeded", status(seeded)
+    assert previews(seeded) == [
+        (LINK_PREVIEW_PART_TYPE, {"title": "Decoded", "siteName": "a.example", "url": decoded}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "Decoded", "url": decoded}),
+    ]
+
+
+def test_a_source_markdown_would_re_encode_gives_no_preview() -> None:
+    # WHATWG keeps these as written, but Markdown's href percent-encodes `|`, `[`,
+    # `]` and a bare `%`, so Open would reach a URL the rendered link did not name.
+    re_encoded = ["https://a.example/a|b", "https://a.example/?f[a]=1", "https://a.example/100%"]
+    for url in re_encoded:
+        validate_registered_payload(WEB_PREVIEW_PART_TYPE, {"title": "T", "url": url})
+    kept = "https://a.example/a%7Cb"
+    derived = source_preview_parts([search(*(cited(url, opened=True) for url in [*re_encoded, kept]))])
+    assert derived == [
+        (LINK_PREVIEW_PART_TYPE, {"title": "T 7Cb", "siteName": "a.example", "url": kept}),
+        (WEB_PREVIEW_PART_TYPE, {"title": "T 7Cb", "url": kept}),
+    ]
+
+
 def test_a_source_platform_would_refuse_gives_no_preview() -> None:
     long_host = ".".join(["a" * 63, "b" * 63, "c"]) + ".example"
     derived = source_preview_parts(
