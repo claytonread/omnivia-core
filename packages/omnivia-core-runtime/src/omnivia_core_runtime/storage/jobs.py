@@ -44,7 +44,8 @@ _RECOVERY_ERROR: Final[dict[str, object]] = {
 #: durable `job_kind` migration 0015 records for every application job.
 #:
 #: An allowlist, and fail-closed by construction: a kind absent from it is *inspectable*
-#: through `job.get` and `job.events` and *controllable* through nothing here. That is the
+#: through `job.get` and `job.events` (all but `_CHAT_GENERATION_JOB_KIND`, below) and
+#: *controllable* through nothing here. That is the
 #: whole policy, and it is stated once so a snapshot and a control request cannot disagree
 #: about it.
 #:
@@ -60,6 +61,16 @@ _RECOVERY_ERROR: Final[dict[str, object]] = {
 #: A kind added to the schema later is refused until it is listed, which is the direction a
 #: control policy should fail in.
 _CONTROLLABLE_JOB_KINDS: Final = frozenset({"ingestion.import"})
+
+#: The one kind the `job.*` family does not serve at all: a chat Run's carrying job
+#: (`chat_turn_run_admission.CHAT_TURN_JOB_TYPE`). Its row and metadata exist only because
+#: 0018 binds every canonical Run to one, and the chat executor -- not this layer -- owns
+#: its execution, so its attempts, events and terminal outcome live in the chat tables and
+#: none is ever written here. A handle built from these tables would therefore be false:
+#: `queued` while it runs, and a `succeeded`/`failed` job with no attempt once it ends,
+#: which the job contract refuses. It answers `not_found`, as it did before admission
+#: created the row; the Generation's own status is the chat surface's.
+_CHAT_GENERATION_JOB_KIND: Final = "chat.generation"
 
 _STRANDED_APPLICATION_JOBS: Final = (
     "SELECT j.job_id, m.max_attempts FROM omnivia_durable_jobs j "
@@ -248,8 +259,8 @@ def read_application_job_snapshot(
         "CAST(strftime('%s', j.updated_at) AS INTEGER) * 1000000 "
         "FROM omnivia_durable_jobs j "
         "JOIN omnivia_job_application_metadata m ON m.job_id = j.job_id "
-        "WHERE m.workspace_id = ? AND m.job_id = ?",
-        (workspace_id, job_id),
+        "WHERE m.workspace_id = ? AND m.job_id = ? AND m.job_kind <> ?",
+        (workspace_id, job_id, _CHAT_GENERATION_JOB_KIND),
     ).fetchone()
     if row is None:
         return None
