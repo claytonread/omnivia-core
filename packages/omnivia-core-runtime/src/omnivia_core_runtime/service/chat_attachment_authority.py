@@ -3,8 +3,10 @@
 `SubmitMessage`/`EnqueueMessage` admission (`service/chat_submit.py`) and the generation
 executor (`service/chat_generation_executor.py`) must agree on what "this attachment is
 still good" means, so both call :func:`revalidate_attachments`. It reads the staged row
-(`omnivia_chat_staged_attachments`), the evidence tables behind it and the physical blob,
-and nothing else: no path, URL or byte ever leaves it, and it writes nothing.
+(`omnivia_chat_staged_attachments`), the evidence tables behind it (the file's labels
+among them) and the physical blob, and nothing else: no path, URL or byte ever leaves it,
+and it writes nothing. :func:`label_grant_admits` is the one evidence-label check that
+send admission, the executor, `AttachmentListQuery` and the reference reads share.
 
 An accepted user Message keeps each attachment as a standard `attachment` part whose
 payload carries the contract's opaque :class:`AttachmentReference` -- with the revision
@@ -54,6 +56,7 @@ __all__ = [
     "attachment_part_payload",
     "attachment_reference_of_part",
     "attachment_unavailable",
+    "label_grant_admits",
     "resolve_reference",
     "revalidate_attachments",
 ]
@@ -64,8 +67,12 @@ ATTACHMENT_PART_TYPE: Final = "attachment"
 
 #: Why a reference was refused. Deliberately coarse: one kind covers a missing, removed,
 #: foreign-actor, foreign-conversation and foreign-workspace reference, so a refusal never
-#: tells a caller anything about a file it did not stage.
-AttachmentRefusal = Literal["duplicate", "not_staged", "unavailable", "revision"]
+#: tells a caller anything about a file it did not stage. `permission_denied` is R151.D13's
+#: revoked: a file the actor's evidence-label grant no longer admits (a tombstoned source
+#: is `unavailable`, D13's deleted).
+AttachmentRefusal = Literal[
+    "duplicate", "not_staged", "unavailable", "permission_denied", "revision"
+]
 
 
 class AttachmentRefused(Exception):
@@ -143,6 +150,20 @@ def attachment_reference_of_part(payload: Mapping[str, Any]) -> Mapping[str, str
     }
 
 
+def label_grant_admits(
+    evidence: AttachmentEvidence, *, actor_id: str, workspace_id: str
+) -> bool:
+    """Whether `actor_id`'s evidence-label grant still admits this file (R151.D13).
+
+    Deny by default: `local_owner_label_grant` gives every label to the configured local
+    owner in its own workspace and none to anyone else, so an unlabelled file is admitted
+    for any actor and a labelled one only for that owner.
+    """
+    return local_owner_label_grant(
+        principal_id=actor_id, workspace_id=workspace_id, granted_workspace=workspace_id
+    ).permits(evidence.permission_labels)
+
+
 def attachment_unavailable(
     evidence: AttachmentEvidence, blobs_root: Path, *, rehash: bool
 ) -> bool:
@@ -186,7 +207,8 @@ def revalidate_attachments(
     evidence is re-proved: the composer's later removal of a staged file does not
     retroactively unsend an earlier turn.
 
-    Either way the evidence must still exist at that exact revision and blob, and must be
+    Either way the evidence must still exist at that exact revision and blob, `actor_id`'s
+    evidence-label grant must still admit it (else `permission_denied`), and it must be
     neither tombstoned, unverified in its ancestry, integrity-failed nor physically
     absent. `rehash` also re-reads the bytes against their address.
     """
@@ -217,11 +239,11 @@ def revalidate_attachments(
         evidence = read_attachment_evidence(
             connection, workspace_id=workspace_id, evidence_id=reference_id
         )
-        if (
-            evidence is None
-            or blobs_root is None
-            or attachment_unavailable(evidence, blobs_root, rehash=rehash)
-        ):
+        if evidence is None or blobs_root is None:
+            raise AttachmentRefused("unavailable")
+        if not label_grant_admits(evidence, actor_id=actor_id, workspace_id=workspace_id):
+            raise AttachmentRefused("permission_denied")
+        if attachment_unavailable(evidence, blobs_root, rehash=rehash):
             raise AttachmentRefused("unavailable")
         if (
             (stated is not None and stated != revision)
@@ -313,10 +335,7 @@ def resolve_reference(
     )
     if evidence is None:
         raise ReferenceUnavailable("not_found")
-    grant = local_owner_label_grant(
-        principal_id=actor_id, workspace_id=workspace_id, granted_workspace=workspace_id
-    )
-    if not grant.permits(evidence.permission_labels):
+    if not label_grant_admits(evidence, actor_id=actor_id, workspace_id=workspace_id):
         raise ReferenceUnavailable("permission_denied")
     if evidence.tombstoned:
         raise ReferenceUnavailable("not_found")

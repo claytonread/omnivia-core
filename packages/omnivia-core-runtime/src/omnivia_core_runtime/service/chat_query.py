@@ -59,6 +59,7 @@ from omnivia_core.contracts.v1.generated import ChatQueryInput, ChatQueryResult
 from omnivia_core_runtime.service.chat_attachment_authority import (
     ReferenceUnavailable,
     attachment_unavailable,
+    label_grant_admits,
     resolve_reference,
 )
 from omnivia_core_runtime.service.chat_snapshot import (
@@ -408,9 +409,12 @@ def _attachment_summary(
         or evidence.blob_content_digest != row.blob_content_digest
     ):
         document["availability"] = "not_found"
-    elif evidence.tombstoned:
+    elif not label_grant_admits(
+        evidence, actor_id=row.actor_id, workspace_id=row.workspace_id
+    ):
+        # R151.D13's revoked: the grant send admission and the reference reads hold.
         document["availability"] = "revoked"
-    elif attachment_unavailable(evidence, blobs_root, rehash=False):
+    elif attachment_unavailable(evidence, blobs_root, rehash=False):  # a tombstone too
         document["availability"] = "not_found"
     else:
         document["availability"] = "available"

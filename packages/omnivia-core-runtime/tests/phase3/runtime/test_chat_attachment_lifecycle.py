@@ -372,7 +372,9 @@ def test_the_attachment_list_states_each_files_lifecycle_holders_and_availabilit
             _summary("file-missing", revision["missing"], "active", "not_found"),
             available("queued", queuedSubmissionIds=[queued_id]),
             _summary("file-removed", revision["removed"], "removed", "removed"),
-            _summary("file-revoked", revision["revoked"], "active", "revoked"),
+            # R151.D13: a tombstoned source is deleted (`not_found`); `revoked` is the
+            # label grant's (test_chat_document_reference).
+            _summary("file-revoked", revision["revoked"], "active", "not_found"),
             available("sent", "bound"),
         ],
         "hasMore": False,

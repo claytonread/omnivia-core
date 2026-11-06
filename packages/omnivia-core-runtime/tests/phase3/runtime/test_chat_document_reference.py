@@ -589,3 +589,73 @@ def test_every_sanitised_name_is_one_the_schema_admits() -> None:
         given = "".join(chr(rng.randint(*rng.choice(pools))) for _ in range(rng.choice([1, 5, 50, 121, 300])))
         name = _safe_display_name(given)
         assert name is None or _name_valid(name), ascii(name)
+
+
+# --- The send and the attachment list hold the same grant the resolve does --------------
+
+
+def _listed_availability(service: Any) -> dict[str, str]:
+    import test_chat_attachment_lifecycle as d7
+
+    return {
+        entry["attachmentReference"]["referenceId"]: entry["availability"]
+        for entry in d7._listed(service)["attachments"]
+    }
+
+
+def test_a_file_the_grant_no_longer_admits_is_never_sent(svc: Any) -> None:
+    revision = _staged(svc, "file-relabelled-send", b"was readable")
+    _label(svc, "file-relabelled-send")
+    refused = sub._submit(svc, [_ref("file-relabelled-send", revision)])
+    _refused(refused, "conflict")
+    assert "label grant" in refused.error.message
+    assert chat_attachments.read_staged_attachment(
+        svc.connection,
+        workspace_id=WORKSPACE_ID,
+        conversation_id=CONVERSATION_ID,
+        actor_id=PRINCIPAL,
+        attachment_reference_id="file-relabelled-send",
+    ).lifecycle == "active"  # type: ignore[union-attr]
+    _refused(sub._enqueue(svc, [_ref("file-relabelled-send", revision)]), "conflict")
+
+
+def test_the_attachment_list_follows_d13s_split(svc: Any) -> None:
+    _staged(svc, "file-list-relabelled", b"relabelled")
+    _label(svc, "file-list-relabelled")
+    _staged(svc, "file-list-tombstoned", b"tombstoned")
+    att._tombstone(svc, "file-list-tombstoned")
+    _staged(svc, "file-list-fine", b"fine")
+    assert _listed_availability(svc) == {
+        "file-list-fine": "available",
+        "file-list-relabelled": "revoked",
+        "file-list-tombstoned": "not_found",
+    }
+
+
+def test_a_sent_file_the_grant_stops_admitting_is_not_given_to_a_retry(svc: Any) -> None:
+    """The executor shares send admission's check, so a Retry fails closed in Core."""
+    from omnivia_core_runtime.service.chat_generation_executor import (
+        AttachmentUnavailable,
+        _attachment_file_part,
+    )
+
+    revision = _staged(svc, "file-sent-then-labelled", b"sent while readable")
+    assert isinstance(sub._submit(svc, [_ref("file-sent-then-labelled", revision)]), SuccessResponseEnvelope)
+    (message_id,) = svc.connection.execute(
+        "SELECT message_id FROM omnivia_chat_message_parts WHERE part_type = 'attachment'"
+    ).fetchone()
+    message = chat.read_message(
+        svc.connection, workspace_id=WORKSPACE_ID, conversation_id=CONVERSATION_ID, message_id=message_id
+    )
+    assert message is not None
+    payload = {"attachmentReference": {"referenceId": "file-sent-then-labelled", "sourceRevision": revision}}
+
+    def part() -> Any:
+        return _attachment_file_part(
+            svc.connection, message=message, payload=payload, current=True, blobs_root=svc.layout.blobs_path
+        )
+
+    assert part()["kind"] == "file"
+    _label(svc, "file-sent-then-labelled")
+    with pytest.raises(AttachmentUnavailable):
+        part()

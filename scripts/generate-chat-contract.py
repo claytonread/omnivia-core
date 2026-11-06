@@ -580,6 +580,11 @@
 #     every read with ReferenceResolveQuery's authority; a `valid` result
 #     carries the range as base64, an `invalid` one nothing about the file.
 #     New $defs only; no fixture moves.
+#   queries.schema.json#/$defs/AttachmentAvailability -- R151.D13's split
+#     carried into the list (description only): `revoked` is now a file the
+#     actor's evidence-label grant no longer admits (send admission refuses it
+#     too), and a tombstoned source is `not_found`, D13's deleted. The
+#     vocabulary is unchanged, so every document still validates.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -684,7 +689,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "5a1be17f4f105e5962f16b56523c0d711921acd49dcf5141c3abb5f25f730e31"
+    "3b6e642d023ce0b726ef77ca523cfd51290f5bc0e5cca8688d82f9415571ee98"
 )
 
 

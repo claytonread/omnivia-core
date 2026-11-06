@@ -5128,10 +5128,16 @@ def _remove_staged_attachment(request: _AttachmentCommand) -> ChatCommand:
 _ATTACHMENT_REPEATED: Final = (
     "the request names the same attachment reference more than once"
 )
+#: R151.D13's revoked, at send: the grant `ReferenceResolveQuery` and `AttachmentListQuery`
+#: hold, so a file the list shows `revoked` is never committed into a Message.
+_ATTACHMENT_NOT_ADMITTED: Final = (
+    "the actor's evidence-label grant no longer admits a file this message names"
+)
 _ATTACHMENT_REFUSALS: Final = {
     "duplicate": _ATTACHMENT_REPEATED,
     "not_staged": _ATTACHMENT_NOT_STAGED,
     "unavailable": _ATTACHMENT_UNAVAILABLE,
+    "permission_denied": _ATTACHMENT_NOT_ADMITTED,
     "revision": _ATTACHMENT_REVISION,
 }
 
