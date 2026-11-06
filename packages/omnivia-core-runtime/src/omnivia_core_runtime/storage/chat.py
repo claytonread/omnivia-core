@@ -5285,11 +5285,11 @@ def read_chat_tool_calls_for_generation_job(
 ) -> tuple[ChatToolCall, ...]:
     """Every tool call of one generation JOB, across all of its attempts.
 
-    By job rather than by attempt because the committed assistant Message is
-    the job's, not one attempt's: a Direction continuation assembles its text
-    from the durable chunks of every attempt, so the parts beside that text
-    have to span the same set or the Message would state the tool calls of only
-    its last hop.
+    By job rather than by attempt because a Direction continuation assembles its
+    text from the durable chunks of several attempts, so the parts beside that
+    text have to span the same set. Not every attempt of a job is in that set:
+    a Retry's answer is its own attempt's, so the caller keeps the attempts its
+    text spans.
 
     Ordered by PROVIDER order: attempt number, then the call's step ordinal within
     its turn. The step ordinal is assigned in stream order, whereas `created_at_us`

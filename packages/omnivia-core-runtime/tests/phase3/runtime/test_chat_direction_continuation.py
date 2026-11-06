@@ -941,6 +941,93 @@ def test_a_second_direction_at_the_successors_boundary_makes_a_third_attempt(
     settled_ok(seeded)
 
 
+def test_a_continued_answer_keeps_the_tool_and_reasoning_parts_of_every_attempt_it_spans(
+    seeded: m1.Owned,
+) -> None:
+    """The Message's tool and reasoning parts span the attempts its text does: every hop's."""
+
+    def calls_then(delta: str, call: str, **fields: Any) -> Callable[[Any], Iterator[dict[str, Any]]]:
+        def script(request: Any) -> Iterator[dict[str, Any]]:
+            yield wire(request, 0, "stream-start")
+            yield wire(
+                request, 1, "reasoning-summary", partId="summary-1", stepId="step-1",
+                summary=f"why {call}",
+            )
+            yield wire(
+                request, 2, "tool-call", toolCallId=call, stepId="step-1",
+                toolName="read_file", input={"path": call},
+            )
+            yield wire(request, 3, "text-delta", delta=delta, partId="part-1", stepId="step-1")
+            if fields:
+                submit_direction(seeded, **fields)
+            yield wire(request, 4, "finish", finishReason="stop")
+
+        return script
+
+    run(
+        seeded,
+        Scripted(
+            calls_then(FIRST, "call-1", sequence=1),
+            calls_then(SECOND, "call-2", sequence=2, text=STEER_AGAIN),
+            play(THIRD),
+        ),
+    )
+
+    staged_attempts = attempts(seeded)
+    assert len(staged_attempts) == 3
+    calls = {
+        str(attempt_id): str(call_id)
+        for call_id, attempt_id in seeded.connection.execute(
+            "SELECT tool_call_id, generation_attempt_id FROM omnivia_chat_tool_calls"
+        )
+    }
+    (message,) = assistant_messages(seeded)
+    parts = chat.read_message_parts(
+        seeded.connection, workspace_id=WORKSPACE_ID, message_id=message.message_id
+    )
+    assert [
+        (part.part_type, part.payload.get("text") or part.payload.get("id") or part.payload["detail"])
+        for part in parts
+    ] == [
+        ("reasoning.summary", "why call-1\n\nwhy call-2"),
+        ("text", FIRST + SECOND + THIRD),
+        ("tool.call", calls[staged_attempts[0].generation_attempt_id]),
+        ("tool.call", calls[staged_attempts[1].generation_attempt_id]),
+    ]
+    settled_ok(seeded)
+
+
+def test_the_reasoning_summary_bound_still_spans_every_attempt_a_continued_answer_joins(
+    seeded: m1.Owned,
+) -> None:
+    """The bound counts each hop's summaries, because the continued Message joins them all."""
+    full = 65_536
+
+    def first(request: Any) -> Iterator[dict[str, Any]]:
+        yield wire(request, 0, "stream-start")
+        for ordinal, letter in enumerate("abc", start=1):
+            yield wire(
+                request, ordinal, "reasoning-summary", partId=f"summary-{ordinal}",
+                stepId="step-1", summary=letter * full,
+            )
+        yield wire(request, 4, "text-delta", delta=FIRST, partId="part-1", stepId="step-1")
+        submit_direction(seeded)
+        yield wire(request, 5, "finish", finishReason="stop")
+
+    def second(request: Any) -> Iterator[dict[str, Any]]:
+        yield wire(request, 0, "stream-start")
+        yield wire(
+            request, 1, "reasoning-summary", partId="summary-1", stepId="step-1",
+            summary="d" * full,
+        )
+        yield wire(request, 2, "finish", finishReason="stop")
+
+    with pytest.raises(gen.GenerationConflict, match="reasoning summary bound"):
+        run(seeded, Scripted(first, second))
+    assert len(attempts(seeded)) == 2
+    assert assistant_messages(seeded) == []
+
+
 def test_replaying_a_boundary_whose_successor_was_itself_continued_is_a_replay(
     seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
 ) -> None:
