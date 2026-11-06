@@ -8,7 +8,7 @@ real-host records are dated historical evidence for qualified runtime commit
 `0d8cf362d15b43077a744542974b6160c283e1dc` and candidate
 `857a914d1f98f4111019bed2de1a5a4ed0325f19152a847f1d3968897f98009b`. They use
 the 13/18-tool snapshot and superseded harness and schema digests, so they do not
-qualify the live candidate, which is manifest 2.8 with 14 restricted and 35
+qualify the live candidate, which is manifest 2.9 with 14 restricted and 35
 authoring tools. Final exact-head preflight, hosted checks, a fresh credentialed
 current-candidate host run and merge authorization remain outside this record.
 
@@ -206,7 +206,7 @@ step is decided.
 B-12 is not closed. The retained installed-wheel result is a dated historical
 record for candidate key
 `857a914d1f98f4111019bed2de1a5a4ed0325f19152a847f1d3968897f98009b`. It contains
-the 18-tool authoring inventory, not the live 35-tool inventory of manifest 2.8,
+the 18-tool authoring inventory, not the live 35-tool inventory of manifest 2.9,
 and the current candidate has no retained result.
 The two records in 13.I are historical real-host records. They are separate from
 the installed-wheel journey and are not used to relabel it as host evidence.
@@ -500,7 +500,7 @@ token-only file from `claude setup-token` is still required to run it. Phase 8
 still owns:
 
 1. Run the empty-workspace and import journeys against the current frozen
-   candidate, with the live 14/35 inventories under manifest 2.8, on the approved
+   candidate, with the live 14/35 inventories under manifest 2.9, on the approved
    baseline: Claude Code 2.1.289, Codex CLI 0.146.0, and macOS 27.0 build
    26A428 on arm64; retain a
    redacted record of discovery, capture and search, proposed-memory creation,

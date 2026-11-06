@@ -14,7 +14,7 @@ of the harness, checkpointed on the working branch)
 The exact candidate passed its restricted, authoring and lifecycle journeys and
 both pinned real hosts produced schema-valid passing records. Those records are
 historical: they carry the 13/18-tool inventories and superseded harness and
-schema digests. They do not qualify the live candidate, which is manifest 2.8
+schema digests. They do not qualify the live candidate, which is manifest 2.9
 with 14 restricted and 35 authoring tools. Current-candidate installed-wheel and
 real-host qualification is an external credentialed residual. Full preflight and
 hosted checks remain before exact-head acceptance.
@@ -53,7 +53,7 @@ revision only and closes no current row. H-5 through H-7 and B-12 stay partial
 until the current release candidate is retested at one exact frozen commit,
 because the repository has changed since the merge.
 
-The live candidate is manifest 2.8, with fourteen restricted and thirty-five
+The live candidate is manifest 2.9, with fourteen restricted and thirty-five
 authoring tools and fifteen admitted mutations. Every gate below applies to that
 candidate. The 13/18 evidence at `0d8cf362` is historical: it satisfied the
 13/18 rows at that snapshot and satisfies none of them for the live candidate.
@@ -526,7 +526,7 @@ this evidence-only reconciliation, prove the diff from `0d8cf362` contains no
 executable or acceptance-rule change, then run full preflight, push PR #167 and
 obtain fresh hosted checks.
 
-Live next step for the manifest 2.8 candidate (fourteen restricted, thirty-five
+Live next step for the manifest 2.9 candidate (fourteen restricted, thirty-five
 authoring): freeze a clean exact tip, build and install its release-form wheels,
 run the restricted and authoring installed-wheel journeys against them, run both
 real hosts against that same tip to retain new records bound to the current

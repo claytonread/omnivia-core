@@ -96,7 +96,7 @@ Completed on the branch:
 
 - a v1.4 addendum, a dated snapshot, accepts and classifies the thirteen-tool
   restricted and eighteen-tool authoring inventories that were live then; the
-  live inventories are now fourteen and thirty-five under manifest 2.8;
+  live inventories are now fourteen and thirty-five under manifest 2.9;
 - installed-wheel restricted and authoring journeys, a closed redacted record
   schema, and deterministic conformance tests exist locally. The retained-record
   gate is not current frozen-candidate evidence, so B-12 and H-5 through H-7
@@ -141,7 +141,7 @@ Remaining before completion, as the `0d8cf362` closeout stated them (historical)
 7. merge only with explicit user authorization, record the release decision,
    and archive temporary worktrees only after separate cleanup authorization.
 
-Live residuals for the manifest 2.8 candidate (fourteen restricted, thirty-five
+Live residuals for the manifest 2.9 candidate (fourteen restricted, thirty-five
 authoring, fifteen admitted mutations, 79 catalogue operations). None of the
 `0d8cf362` records qualifies it, so all of the following remain open:
 
@@ -161,7 +161,7 @@ authoring, fifteen admitted mutations, 79 catalogue operations). None of the
 | 1 | Stabilize current branch | historical: complete at qualified runtime `0d8cf362` (13/18 snapshot) | Final hardening passed independent review and is committed |
 | 2 | Close planning evidence | historical: complete | This plan and the complete 121-path PR #108 file-disposition map are tracked |
 | 3 | Complete harness coverage | historical: complete for the 13/18 inventories | Automated tests prove every section 8 case and reject incomplete evidence |
-| 4 | Freeze candidate | historical: complete at `0d8cf362`; not the live candidate | Clean runtime tip `0d8cf362`, release wheels, SDK pins and host versions are immutable; the live manifest 2.8 candidate needs its own freeze |
+| 4 | Freeze candidate | historical: complete at `0d8cf362`; not the live candidate | Clean runtime tip `0d8cf362`, release wheels, SDK pins and host versions are immutable; the live manifest 2.9 candidate needs its own freeze |
 | 5 | Run real hosts | historical: Claude Code 2.1.289 and Codex CLI 0.146.0 each produced passing records for the 13/18 candidate | Those records are bound to superseded digests and cannot be validated as current; the live candidate needs new records |
 | 6 | Reconcile records | in this evidence-only diff: historical records labelled, live residuals listed | Traceability and docs cite the exact qualified source tree without overstating historical evidence |
 | 7 | Accept exact tip (live 14/35 candidate) | pending | Independent review, focused suites, full preflight, and hosted checks are green at the live tip |
@@ -175,7 +175,7 @@ authoring, fifteen admitted mutations, 79 catalogue operations). None of the
 
 - a small requirements completion addendum or successor baseline;
 - reconciliation of the thirteen/eighteen-tool snapshot with the live
-  fourteen/thirty-five inventories under manifest 2.8;
+  fourteen/thirty-five inventories under manifest 2.9;
 - selective porting and adaptation of the useful PR #108 qualification harness;
 - installed-wheel qualification using the reviewed MCP SDK pins;
 - isolated real-host qualification for Claude Code and Codex;
@@ -272,7 +272,7 @@ This is a product-security gate and must precede host qualification.
 Retain the thirteen/eighteen inventories as the reviewed 13/18 snapshot and issue
 a completion addendum that supersedes only the frozen inventory counts and
 restricted-profile wording in v1.3. The live inventories are now fourteen and
-thirty-five under manifest 2.8; the addendum records the snapshot, not the live
+thirty-five under manifest 2.9; the addendum records the snapshot, not the live
 contract. Do not roll back later accepted Engineering Memory or decision-runtime
 tools merely to reproduce the September six/eleven count.
 
@@ -326,7 +326,7 @@ restricted profile. Do not silently call the profile read-only.
    - a versioned evidence fixture under
      `docs/development/qualification-evidence/`.
 3. Make expected inventories explicit and validate them independently against
-   the manifest version current at this phase: 2.3 at the 13/18 snapshot, and 2.8
+   the manifest version current at this phase: 2.3 at the 13/18 snapshot, and 2.9
    for the live candidate. A host exposing fewer, more or reordered tools must fail.
 4. Build all Core distributions and acquire the reviewed wheelhouse.
 5. Install into a fresh environment with:
