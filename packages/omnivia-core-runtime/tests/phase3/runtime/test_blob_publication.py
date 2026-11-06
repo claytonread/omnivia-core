@@ -420,6 +420,7 @@ def test_the_primitive_writes_no_database_and_captures_no_source() -> None:
         "blob_is_intact",
         "blob_path",
         "publish_blob",
+        "read_verified_blob_range",
     ]
     assert list(inspect.signature(publish_blob).parameters) == [
         "blobs_root",
@@ -444,6 +445,16 @@ def test_the_primitive_writes_no_database_and_captures_no_source() -> None:
         "digest",
         "length",
         "rehash",
+    ]
+    # `read_verified_blob_range` (R151.D13, the Document Reference read) is the same
+    # boundary again: a root, a digest, a length and a byte range, and the bytes it
+    # returns are re-verified against their address -- no connection, source or SQL.
+    assert list(inspect.signature(blob_publication.read_verified_blob_range).parameters) == [
+        "blobs_root",
+        "digest",
+        "length",
+        "offset",
+        "count",
     ]
 
     # The only things it imports are the standard library's hashing and filesystem

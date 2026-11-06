@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '1a77d3e8144afa7c34b373890ef0f8f409b6f364b3721be3b6f2afd09182324d'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '5a1be17f4f105e5962f16b56523c0d711921acd49dcf5141c3abb5f25f730e31'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -974,6 +974,10 @@ RECORD_VALIDATION_REFS: Final[Mapping[str, str]] = MappingProxyType(
         'MessagePageResult': 'queries.schema.json#/$defs/MessagePageResult',
         'ProviderInvocationRecord': 'provider.schema.json#/$defs/ProviderInvocationRecord',
         'ProviderInvocationRequest': 'provider.schema.json#/$defs/ProviderInvocationRequest',
+        'ReferenceReadQuery': 'queries.schema.json#/$defs/ReferenceReadQuery',
+        'ReferenceReadResult': 'queries.schema.json#/$defs/ReferenceReadResult',
+        'ReferenceResolveQuery': 'queries.schema.json#/$defs/ReferenceResolveQuery',
+        'ReferenceResolveResult': 'queries.schema.json#/$defs/ReferenceResolveResult',
         'ResnapshotResponse': 'events.schema.json#/$defs/ResnapshotResponse',
         'SubmitSteeringInputRequest': 'commands.schema.json#/$defs/SubmitSteeringInputRequest',
     }
@@ -1590,6 +1594,46 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
         },
         'common.schema.json#/$defs/QueuedSubmissionId': {
             '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+        },
+        'common.schema.json#/$defs/ReferenceFailure': {
+            'additionalProperties': False,
+            'properties': {
+                'reason': {
+                    '$ref': 'common.schema.json#/$defs/ReferenceFailureReason',
+                },
+                'referenceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+                },
+                'safeMessage': {
+                    'maxLength': 500,
+                    'minLength': 1,
+                    'type': 'string',
+                },
+            },
+            'required': [
+                'referenceId',
+                'reason',
+                'safeMessage',
+            ],
+            'type': 'object',
+        },
+        'common.schema.json#/$defs/ReferenceFailureReason': {
+            'enum': [
+                'not_found',
+                'workspace_mismatch',
+                'permission_denied',
+                'retention_expired',
+                'source_revision_unavailable',
+                'security_or_malware_hold',
+                'target_incompatible',
+                'size_or_content_policy_denied',
+            ],
+        },
+        'common.schema.json#/$defs/ReferenceRevalidationOutcome': {
+            'enum': [
+                'valid',
+                'invalid',
+            ],
         },
         'common.schema.json#/$defs/RequestId': {
             '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
@@ -4597,6 +4641,241 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             ],
             'type': 'object',
         },
+        'queries.schema.json#/$defs/ReferenceReadQuery': {
+            'additionalProperties': False,
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'conversationId': {
+                    '$ref': 'common.schema.json#/$defs/ConversationId',
+                },
+                'length': {
+                    'maximum': 1048576,
+                    'minimum': 1,
+                    'type': 'integer',
+                },
+                'offset': {
+                    'maximum': 9007199254740991,
+                    'minimum': 0,
+                    'type': 'integer',
+                },
+                'referenceId': {
+                    '$ref': 'common.schema.json#/$defs/AttachmentReferenceId',
+                },
+                'requestId': {
+                    '$ref': 'common.schema.json#/$defs/RequestId',
+                },
+                'sourceRevision': {
+                    'maxLength': 128,
+                    'minLength': 1,
+                    'type': 'string',
+                },
+                'workspaceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceId',
+                },
+            },
+            'required': [
+                'actorId',
+                'conversationId',
+                'length',
+                'offset',
+                'referenceId',
+                'requestId',
+                'sourceRevision',
+                'workspaceId',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/ReferenceReadResult': {
+            'additionalProperties': False,
+            'else': {
+                'not': {
+                    'anyOf': [
+                        {
+                            'required': [
+                                'mediaType',
+                            ],
+                        },
+                        {
+                            'required': [
+                                'sizeBytes',
+                            ],
+                        },
+                        {
+                            'required': [
+                                'offset',
+                            ],
+                        },
+                        {
+                            'required': [
+                                'contentBase64',
+                            ],
+                        },
+                    ],
+                },
+            },
+            'if': {
+                'properties': {
+                    'revalidation': {
+                        'properties': {
+                            'outcome': {
+                                'const': 'valid',
+                            },
+                        },
+                        'required': [
+                            'outcome',
+                        ],
+                    },
+                },
+                'required': [
+                    'revalidation',
+                ],
+            },
+            'properties': {
+                'contentBase64': {
+                    'maxLength': 1398104,
+                    'pattern': '^[A-Za-z0-9+/]*={0,2}$(?![\\s\\S])',
+                    'type': 'string',
+                },
+                'mediaType': {
+                    'enum': [
+                        'text/plain',
+                        'text/markdown',
+                    ],
+                },
+                'offset': {
+                    'maximum': 9007199254740991,
+                    'minimum': 0,
+                    'type': 'integer',
+                },
+                'revalidation': {
+                    '$ref': 'references.schema.json#/$defs/ReferenceRevalidation',
+                },
+                'sizeBytes': {
+                    'minimum': 0,
+                    'type': 'integer',
+                },
+            },
+            'required': [
+                'revalidation',
+            ],
+            'then': {
+                'required': [
+                    'contentBase64',
+                    'mediaType',
+                    'offset',
+                    'sizeBytes',
+                ],
+            },
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/ReferenceResolveQuery': {
+            'additionalProperties': False,
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'conversationId': {
+                    '$ref': 'common.schema.json#/$defs/ConversationId',
+                },
+                'referenceId': {
+                    '$ref': 'common.schema.json#/$defs/AttachmentReferenceId',
+                },
+                'requestId': {
+                    '$ref': 'common.schema.json#/$defs/RequestId',
+                },
+                'sourceRevision': {
+                    'maxLength': 128,
+                    'minLength': 1,
+                    'type': 'string',
+                },
+                'workspaceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceId',
+                },
+            },
+            'required': [
+                'actorId',
+                'conversationId',
+                'referenceId',
+                'requestId',
+                'sourceRevision',
+                'workspaceId',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/ReferenceResolveResult': {
+            'additionalProperties': False,
+            'else': {
+                'not': {
+                    'anyOf': [
+                        {
+                            'required': [
+                                'mediaType',
+                            ],
+                        },
+                        {
+                            'required': [
+                                'sizeBytes',
+                            ],
+                        },
+                        {
+                            'required': [
+                                'displayName',
+                            ],
+                        },
+                    ],
+                },
+            },
+            'if': {
+                'properties': {
+                    'revalidation': {
+                        'properties': {
+                            'outcome': {
+                                'const': 'valid',
+                            },
+                        },
+                        'required': [
+                            'outcome',
+                        ],
+                    },
+                },
+                'required': [
+                    'revalidation',
+                ],
+            },
+            'properties': {
+                'displayName': {
+                    'maxLength': 120,
+                    'minLength': 1,
+                    'pattern': '^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ud800-\\udfff\\ufeff\\ufff9-\\ufffb\U000110bd\U000110cd\U00013430-\U00013438\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001\U000e0020-\U000e007f]+$(?![\\s\\S])',
+                    'type': 'string',
+                },
+                'mediaType': {
+                    'enum': [
+                        'text/plain',
+                        'text/markdown',
+                    ],
+                },
+                'revalidation': {
+                    '$ref': 'references.schema.json#/$defs/ReferenceRevalidation',
+                },
+                'sizeBytes': {
+                    'minimum': 0,
+                    'type': 'integer',
+                },
+            },
+            'required': [
+                'revalidation',
+            ],
+            'then': {
+                'required': [
+                    'mediaType',
+                    'sizeBytes',
+                ],
+            },
+            'type': 'object',
+        },
         'queries.schema.json#/$defs/StagedAttachmentSummary': {
             'additionalProperties': False,
             'properties': {
@@ -4640,6 +4919,67 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'lifecycle',
                 'queuedSubmissionIds',
             ],
+            'type': 'object',
+        },
+        'references.schema.json#/$defs/ReferenceKind': {
+            'enum': [
+                'attachment',
+                'context',
+            ],
+        },
+        'references.schema.json#/$defs/ReferenceRevalidation': {
+            'additionalProperties': False,
+            'else': {
+                'not': {
+                    'required': [
+                        'failure',
+                    ],
+                },
+            },
+            'if': {
+                'properties': {
+                    'outcome': {
+                        'const': 'invalid',
+                    },
+                },
+                'required': [
+                    'outcome',
+                ],
+            },
+            'properties': {
+                'failure': {
+                    '$ref': 'common.schema.json#/$defs/ReferenceFailure',
+                },
+                'kind': {
+                    '$ref': 'references.schema.json#/$defs/ReferenceKind',
+                },
+                'outcome': {
+                    '$ref': 'common.schema.json#/$defs/ReferenceRevalidationOutcome',
+                },
+                'referenceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+                },
+                'sourceRevision': {
+                    'maxLength': 128,
+                    'minLength': 1,
+                    'type': 'string',
+                },
+            },
+            'required': [
+                'kind',
+                'outcome',
+                'referenceId',
+            ],
+            'then': {
+                'not': {
+                    'required': [
+                        'sourceRevision',
+                    ],
+                },
+                'required': [
+                    'failure',
+                ],
+            },
             'type': 'object',
         },
     }

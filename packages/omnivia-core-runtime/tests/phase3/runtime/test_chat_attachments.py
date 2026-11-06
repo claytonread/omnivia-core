@@ -309,6 +309,8 @@ def test_0070_is_the_next_forward_only_migration_and_its_objects_exist(svc: Any)
         "omnivia_guard_chat_staged_attachments_insert",
         "omnivia_guard_chat_staged_attachments_update",
         "omnivia_guard_chat_staged_attachments_delete",
+        # 0088 (R151.D13): the display name is set once.
+        "omnivia_guard_chat_staged_attachments_display_name",
     }
     columns = {row[1] for row in svc.connection.execute(f"PRAGMA table_info({STAGED})")}
     # Identity, scope, revision and lifecycle only: no path, URL, bytes or handle.
@@ -328,6 +330,8 @@ def test_0070_is_the_next_forward_only_migration_and_its_objects_exist(svc: Any)
         # 0082 (R151.D7): binding to a sent message, and the expiry backstop.
         "bound_at_us",
         "expired_at_us",
+        # 0088 (R151.D13): a bounded safe base name, descriptive text only.
+        "display_name",
     }
 
 

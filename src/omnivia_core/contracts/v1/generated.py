@@ -4996,18 +4996,20 @@ class ChatDraftResult:
 
 @dataclass(frozen=True, slots=True)
 class ChatQueryInput:
-    """Input for `chat.query`: one of exactly five Chat Contract v1 list reads the hosted UI
-    needs, and nothing else. `query_name` is a closed enumeration -- `BranchListQuery`,
-    `DescendantsQuery`, `ConversationListQuery`, `AttachmentListQuery` or `MessagePageQuery`
-    -- and `query` is that query's own document, carried verbatim and opaque to this
-    envelope, for the same reason `chat.command` carries its command that way: the query
-    shapes are already frozen in `contracts/chat/v1`, and restating them here would create a
-    second, drifting copy. The runtime validates `query` against the exact Chat Contract
-    definition `query_name` selects and refuses a name that does not match its document. This
-    is deliberately not a generic query operation: a name outside the enumeration is not a
-    query this boundary serves at any version, and no query carries a SQL fragment, an offset
-    or a table name. Workspace-scoped through the request envelope's selected workspace, so
-    this payload never carries a second, independent workspace identifier.
+    """Input for `chat.query`: one of exactly seven Chat Contract v1 reads the hosted UI needs,
+    and nothing else. `query_name` is a closed enumeration -- `BranchListQuery`,
+    `DescendantsQuery`, `ConversationListQuery`, `AttachmentListQuery`, `MessagePageQuery`,
+    `ReferenceResolveQuery` or `ReferenceReadQuery` -- and `query` is that query's own
+    document, carried verbatim and opaque to this envelope, for the same reason
+    `chat.command` carries its command that way: the query shapes are already frozen in
+    `contracts/chat/v1`, and restating them here would create a second, drifting copy. The
+    runtime validates `query` against the exact Chat Contract definition `query_name` selects
+    and refuses a name that does not match its document. This is deliberately not a generic
+    query operation: a name outside the enumeration is not a query this boundary serves at
+    any version, and no query carries a SQL fragment, a row offset or a table name
+    (`ReferenceReadQuery`'s `offset` is a byte position within one file, not a position in a
+    list). Workspace-scoped through the request envelope's selected workspace, so this
+    payload never carries a second, independent workspace identifier.
     """
 
     query_name: str
@@ -5046,8 +5048,9 @@ class ChatQueryInput:
 @dataclass(frozen=True, slots=True)
 class ChatQueryResult:
     """Result of `chat.query`: the Chat Contract v1 result document the named query produced --
-    `BranchListResult`, `DescendantsResult`, `ConversationListResult`, `AttachmentListResult`
-    or `MessagePageResult` -- carried opaquely for the same reason the request is, and echoed
+    `BranchListResult`, `DescendantsResult`, `ConversationListResult`,
+    `AttachmentListResult`, `MessagePageResult`, `ReferenceResolveResult` or
+    `ReferenceReadResult` -- carried opaquely for the same reason the request is, and echoed
     with the query name it answers. Every page is bounded and cursor-paginated by the Chat
     Contract's own `PageSize` and `OpaqueCursor`: the cursor is server-issued, signed, and
     bound to the query name, the trusted workspace and actor, and the filter and sort the

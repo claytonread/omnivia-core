@@ -22,6 +22,9 @@ file is and how big it is, never what it was called.
 
 The executor projects that part to the provider contract's `file` part, carrying the
 reference and nothing else.
+
+:func:`resolve_reference` is the other decision here: whether one actor may read one
+document reference now (R151.D13, F1), for the `ReferenceResolveQuery` read.
 """
 
 from __future__ import annotations
@@ -34,19 +37,24 @@ from typing import Any, Final, Literal
 
 from omnivia_core_runtime.storage.chat_attachments import (
     AttachmentEvidence,
+    StagedAttachment,
     read_attachment_evidence,
     read_staged_attachment,
 )
+from omnivia_core_runtime.storage.retrieval import local_owner_label_grant
 from omnivia_core_runtime.workspace.blob_publication import blob_is_intact
 
 __all__ = [
     "ATTACHMENT_PART_TYPE",
+    "REFERENCE_TEXT_MEDIA_TYPES",
     "AttachmentRefusal",
     "AttachmentRefused",
     "PinnedAttachment",
+    "ReferenceUnavailable",
     "attachment_part_payload",
     "attachment_reference_of_part",
     "attachment_unavailable",
+    "resolve_reference",
     "revalidate_attachments",
 ]
 
@@ -230,3 +238,96 @@ def revalidate_attachments(
             )
         )
     return tuple(pinned)
+
+
+#: The media types the Document Reference viewer reads (R151.D13: text and Markdown
+#: first, whose bytes are the text; PDF waits on its own review).
+REFERENCE_TEXT_MEDIA_TYPES: Final = frozenset({"text/plain", "text/markdown"})
+
+#: Why a document reference cannot be read, as the contract's own `ReferenceFailureReason`:
+#: D13's deleted (`not_found`: never staged here, released, its source tombstoned or its
+#: bytes gone), expired (`retention_expired`), revoked (`permission_denied`: the actor's
+#: evidence-label grant no longer admits it), another revision
+#: (`source_revision_unavailable`) and unsupported (`target_incompatible`). Offline is
+#: the caller's own state: Core is not answering.
+ReferenceUnavailableReason = Literal[
+    "not_found",
+    "retention_expired",
+    "permission_denied",
+    "source_revision_unavailable",
+    "target_incompatible",
+]
+
+
+class ReferenceUnavailable(Exception):
+    """A document reference this caller may not read now, with the reason and no value."""
+
+    def __init__(self, reason: ReferenceUnavailableReason) -> None:
+        super().__init__(reason)
+        self.reason: ReferenceUnavailableReason = reason
+
+
+def resolve_reference(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    actor_id: str,
+    reference_id: str,
+    source_revision: str,
+    blobs_root: Path,
+    rehash: bool = True,
+) -> tuple[StagedAttachment, AttachmentEvidence]:
+    """Revalidate one document reference for `actor_id`, or raise :class:`ReferenceUnavailable`.
+
+    R151.D13's read authority, checked at every resolve and read and never inherited from
+    the conversation: the reference must be one `actor_id` staged in this workspace and
+    conversation (any other -- missing, another actor's, another conversation's -- is
+    `not_found`, so the answer says nothing about a file the caller may not see), its
+    stage must not be released, the actor's evidence-label grant must admit it (else
+    `permission_denied`, D13's revoked), its source must not be tombstoned (else
+    `not_found`, D13's deleted), `source_revision` must be the revision pinned at staging,
+    verified bytes must still be there, and it must be text or Markdown.
+
+    `rehash` re-reads the bytes against their address, so an object altered in place is
+    `not_found` rather than `valid` with its name; only a caller that verifies the whole
+    object itself as it reads it (`ReferenceReadQuery`) turns it off.
+
+    This is not :func:`revalidate_attachments` with ``require_staged=False``: that path
+    re-proves only the evidence, for a reference a sent Message already carries, and
+    checks no principal and no conversation.
+    """
+    row = read_staged_attachment(
+        connection,
+        workspace_id=workspace_id,
+        conversation_id=conversation_id,
+        actor_id=actor_id,
+        attachment_reference_id=reference_id,
+    )
+    if row is None or row.lifecycle == "removed":
+        raise ReferenceUnavailable("not_found")
+    if row.lifecycle == "expired":
+        raise ReferenceUnavailable("retention_expired")
+    evidence = read_attachment_evidence(
+        connection, workspace_id=workspace_id, evidence_id=reference_id
+    )
+    if evidence is None:
+        raise ReferenceUnavailable("not_found")
+    grant = local_owner_label_grant(
+        principal_id=actor_id, workspace_id=workspace_id, granted_workspace=workspace_id
+    )
+    if not grant.permits(evidence.permission_labels):
+        raise ReferenceUnavailable("permission_denied")
+    if evidence.tombstoned:
+        raise ReferenceUnavailable("not_found")
+    if (
+        source_revision != row.source_revision
+        or evidence.content_checksum != row.source_revision
+        or evidence.blob_content_digest != row.blob_content_digest
+    ):
+        raise ReferenceUnavailable("source_revision_unavailable")
+    if attachment_unavailable(evidence, blobs_root, rehash=rehash):
+        raise ReferenceUnavailable("not_found")
+    if evidence.media_type not in REFERENCE_TEXT_MEDIA_TYPES:
+        raise ReferenceUnavailable("target_incompatible")
+    return row, evidence

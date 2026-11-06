@@ -272,6 +272,88 @@
         "hasMore": { "type": "boolean" }
       }
     },
+    "ReferenceResolveQuery": {
+      "title": "ReferenceResolveQuery",
+      "description": "R151.D13 (F1): one attachment's current state for the Document Reference viewer, at the revision its Message pinned. Read authority is revalidated at every call and never inherited from the Conversation: the Workspace and actor are the request's own, the Conversation must be accessible, the actor must have staged this reference in this Conversation, its stage must not be released, the actor's evidence-label grant must admit the file and its source must not be tombstoned (deleted). A reference the actor did not stage here is `not_found`, the same answer as one that does not exist, so the result reveals nothing about a file the caller may not see. Text and Markdown only; a PDF waits on its own review.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "conversationId", "referenceId", "requestId", "sourceRevision", "workspaceId"],
+      "properties": {
+        "requestId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/RequestId" },
+        "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
+        "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+        "referenceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/AttachmentReferenceId" },
+        "sourceRevision": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "ReferenceResolveResult": {
+      "title": "ReferenceResolveResult",
+      "description": "`revalidation` is the contract's `ReferenceRevalidation` (kind `attachment`). Only a `valid` outcome carries `mediaType`, `sizeBytes` and, when the file was staged with one, its stored safe `displayName`; an `invalid` one carries its `failure` and nothing about the file, so a denied read never reveals a name. D13's unavailable states are the closed `ReferenceFailureReason`: deleted (never staged here, released, its source tombstoned, or its verified bytes gone) is `not_found`, expired is `retention_expired`, revoked (the actor's evidence-label grant no longer admits the file) is `permission_denied`, a revision other than the pinned one is `source_revision_unavailable`, and unsupported is `target_incompatible`. Offline is the caller's own state when Core does not answer; Core without its blob store refuses `dependency_unavailable`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revalidation"],
+      "properties": {
+        "revalidation": { "$ref": "https://contracts.omnivia.dev/chat/v1/references.schema.json#/$defs/ReferenceRevalidation" },
+        "mediaType": { "enum": ["text/plain", "text/markdown"] },
+        "sizeBytes": { "type": "integer", "minimum": 0 },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ud800-\\udfff\\ufeff\\ufff9-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc38\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc01\udb40\udc20-\udb40\udc7f]+$(?![\\s\\S])",
+          "description": "R151.D13's bounded safe name (migration 0088): a base name with no path separator and no character of General Category Cc, Cf, Cs, Zl or Zp (as of Unicode 14.0, the floor of Core's Python 3.11; the stage sanitiser removes every such character), at most 120 UTF-16 code units. Descriptive text only, never a path, identifier or capability."
+        }
+      },
+      "if": {
+        "properties": { "revalidation": { "properties": { "outcome": { "const": "valid" } }, "required": ["outcome"] } },
+        "required": ["revalidation"]
+      },
+      "then": { "required": ["mediaType", "sizeBytes"] },
+      "else": { "not": { "anyOf": [{ "required": ["mediaType"] }, { "required": ["sizeBytes"] }, { "required": ["displayName"] }] } }
+    },
+    "ReferenceReadQuery": {
+      "title": "ReferenceReadQuery",
+      "description": "R151.D13 (F1-3): a bounded byte range of one text or Markdown attachment, at the revision its Message pinned, for the Document Reference viewer and a provider request alike. The read authority is ReferenceResolveQuery's, revalidated at this call and not carried over from an earlier one, so a file deleted or revoked between two reads refuses the second. `offset` and `length` count bytes: a range past the end is cut at the end, and one starting at or past it is empty. The whole object is re-verified against its content address at every read. There is no path, URL or raw-store authority.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "conversationId", "length", "offset", "referenceId", "requestId", "sourceRevision", "workspaceId"],
+      "properties": {
+        "requestId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/RequestId" },
+        "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
+        "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+        "referenceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/AttachmentReferenceId" },
+        "sourceRevision": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "offset": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576,
+          "description": "At most 1 MiB per read, so its base64 fits one bounded reply; a larger file (StageAttachment admits text up to 25 MiB) is read in several ranges."
+        }
+      }
+    },
+    "ReferenceReadResult": {
+      "title": "ReferenceReadResult",
+      "description": "`revalidation` is the contract's `ReferenceRevalidation`, with ReferenceResolveResult's states. Only a `valid` outcome carries the file's `mediaType` and `sizeBytes`, the `offset` read from, and `contentBase64`, the range's exact bytes in standard base64; an `invalid` one carries its `failure` and nothing about the file.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revalidation"],
+      "properties": {
+        "revalidation": { "$ref": "https://contracts.omnivia.dev/chat/v1/references.schema.json#/$defs/ReferenceRevalidation" },
+        "mediaType": { "enum": ["text/plain", "text/markdown"] },
+        "sizeBytes": { "type": "integer", "minimum": 0 },
+        "offset": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "contentBase64": { "type": "string", "maxLength": 1398104, "pattern": "^[A-Za-z0-9+/]*={0,2}$(?![\\s\\S])" }
+      },
+      "if": {
+        "properties": { "revalidation": { "properties": { "outcome": { "const": "valid" } }, "required": ["outcome"] } },
+        "required": ["revalidation"]
+      },
+      "then": { "required": ["contentBase64", "mediaType", "offset", "sizeBytes"] },
+      "else": { "not": { "anyOf": [{ "required": ["mediaType"] }, { "required": ["sizeBytes"] }, { "required": ["offset"] }, { "required": ["contentBase64"] }] } }
+    },
     "ConversationSnapshotQuery": {
       "title": "ConversationSnapshotQuery",
       "description": "The actor's selected-path Conversation snapshot (Chat technical delivery specification §10): `Conversation` plus the actor's resolved active branch path in one bounded read.",

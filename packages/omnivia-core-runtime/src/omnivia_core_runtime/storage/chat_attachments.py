@@ -10,8 +10,8 @@ unguarded write regardless of who issues it.
 staged attachment's reference is an evidence identity (`omnivia_evidence_artifacts`), and
 what the service needs to know about it -- its immutable revision, media type, blob
 identity and length, whether its staged-source ancestry verified, whether the latest
-tombstone observation is a tombstone, whether the latest blob integrity event failed --
-is spread over five 0008 tables. It is read here so the service holds no SQL of its own.
+tombstone observation is a tombstone, whether the latest blob integrity event failed, its
+effective permission labels -- is spread over six 0008 tables. It is read here so the service holds no SQL of its own.
 It reads only; physical blob presence is the service's, through the blob primitive.
 """
 
@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.repository import _fold_labels
 
 __all__ = [
     "AttachmentEvidence",
@@ -58,7 +59,7 @@ _REFERENCE_KEYS: Final = frozenset({"kind", "referenceId", "sourceRevision"})
 _COLUMNS = (
     "workspace_id, conversation_id, actor_id, attachment_reference_id, draft_id, "
     "source_revision, blob_content_digest, state, version, staged_at_us, "
-    "updated_at_us, removed_at_us, bound_at_us, expired_at_us"
+    "updated_at_us, removed_at_us, bound_at_us, expired_at_us, display_name"
 )
 
 #: R151.D7 (0082): an `active` stage that is unbound and that no draft or waiting queue
@@ -94,6 +95,9 @@ class StagedAttachment:
     bound_at_us: int | None = None
     #: 0082: set when the expiry policy released this stage (unbound, unheld).
     expired_at_us: int | None = None
+    #: 0088: the bounded safe name the stage was given (R151.D13), set once; `None` when
+    #: none was, or for a row staged before 0088.
+    display_name: str | None = None
 
     @property
     def lifecycle(self) -> str:
@@ -116,6 +120,9 @@ class AttachmentEvidence:
     ancestry_verified: bool
     tombstoned: bool
     integrity_failed: bool
+    #: The artifact's effective evidence labels (0008's label stream, folded in sequence
+    #: order), the policy input an evidence-label grant is checked against.
+    permission_labels: tuple[str, ...] = ()
 
 
 def read_staged_attachment(
@@ -333,11 +340,12 @@ def insert_staged_attachment(
     source_revision: str,
     blob_content_digest: str,
     staged_at_us: int,
+    display_name: str | None = None,
 ) -> None:
     """First staging of one reference by one actor in one conversation: active, version 1."""
     connection.execute(
         "INSERT INTO omnivia_chat_staged_attachments "
-        f"({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, NULL, NULL, NULL)",
+        f"({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, NULL, NULL, NULL, ?)",
         (
             workspace_id,
             conversation_id,
@@ -348,6 +356,7 @@ def insert_staged_attachment(
             blob_content_digest,
             staged_at_us,
             staged_at_us,
+            display_name,
         ),
     )
 
@@ -432,6 +441,14 @@ def read_attachment_evidence(
         "ORDER BY integrity_sequence DESC LIMIT 1",
         (workspace_id, digest),
     ).fetchone()
+    labels = _fold_labels(
+        connection.execute(
+            "SELECT evidence_id, label_sequence, label_action, permission_label "
+            "FROM omnivia_evidence_permission_labels "
+            "WHERE workspace_id = ? AND evidence_id = ? ORDER BY label_sequence",
+            (workspace_id, evidence_id),
+        ).fetchall()
+    )
     return AttachmentEvidence(
         content_checksum=checksum,
         media_type=media_type,
@@ -440,6 +457,7 @@ def read_attachment_evidence(
         ancestry_verified=ancestry_verified,
         tombstoned=observation is not None and bool(observation[0]),
         integrity_failed=integrity is not None and integrity[0] in _INTEGRITY_FAILURES,
+        permission_labels=labels.get(evidence_id, ()),
     )
 
 

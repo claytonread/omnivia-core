@@ -555,6 +555,31 @@
 #     `displayState` is `unavailable` where no summary exists, never a guess.
 #     Counts do not move (the three RunProjection fixtures are updated, not
 #     added): 288 cases, tree 289.
+#   queries.schema.json#/$defs/ReferenceResolveQuery and ReferenceResolveResult --
+#     R151.D13 (F1-1, owner acceptance A7, 6 November 2026): one attachment's
+#     current state for the Document Reference viewer, joining chat.query's
+#     closed list. The result is the existing `ReferenceRevalidation` plus the
+#     file's `mediaType` and `sizeBytes`, present only on a `valid` outcome, and
+#     D13's deleted (a tombstoned source among them), expired, revoked (a label
+#     the actor's grant lacks), another-revision and unsupported states
+#     are the existing closed `ReferenceFailureReason`. New $defs only, so every
+#     document that validated before still validates; no fixture moves.
+#   commands.schema.json#/$defs/StageAttachmentRequest.displayName and
+#     queries.schema.json#/$defs/ReferenceResolveResult.displayName -- R151.D13
+#     (F1-2, migration 0088): the stage request may name the file (1..1024
+#     characters, which the service sanitises to a base name of at most 120
+#     UTF-16 code units, set once), and a `valid` resolve returns that bounded
+#     safe name; an `invalid` one never does. Its pattern excludes, as the
+#     sanitiser does, every character of General Category Cc, Cf, Cs, Zl or Zp
+#     (Unicode 14.0, Python 3.11's). Both optional, so every document that
+#     validated before still validates; no fixture moves.
+#   queries.schema.json#/$defs/ReferenceReadQuery and ReferenceReadResult --
+#     R151.D13 (F1-3): a bounded byte range (at most 1 MiB per read; a larger
+#     file is read in several ranges) of one text or Markdown attachment at
+#     its pinned revision, joining chat.query's closed list, revalidated at
+#     every read with ReferenceResolveQuery's authority; a `valid` result
+#     carries the range as base64, an `invalid` one nothing about the file.
+#     New $defs only; no fixture moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -659,7 +684,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "1a77d3e8144afa7c34b373890ef0f8f409b6f364b3721be3b6f2afd09182324d"
+    "5a1be17f4f105e5962f16b56523c0d711921acd49dcf5141c3abb5f25f730e31"
 )
 
 
@@ -918,6 +943,10 @@ VALIDATION_ROOTS: dict[str, str] = {
     "DescendantsResult": "queries.schema.json#/$defs/DescendantsResult",
     "MessagePageQuery": "queries.schema.json#/$defs/MessagePageQuery",
     "MessagePageResult": "queries.schema.json#/$defs/MessagePageResult",
+    "ReferenceReadQuery": "queries.schema.json#/$defs/ReferenceReadQuery",
+    "ReferenceReadResult": "queries.schema.json#/$defs/ReferenceReadResult",
+    "ReferenceResolveQuery": "queries.schema.json#/$defs/ReferenceResolveQuery",
+    "ReferenceResolveResult": "queries.schema.json#/$defs/ReferenceResolveResult",
     "Direction": "generation.schema.json#/$defs/Direction",
     "ProviderInvocationRecord": "provider.schema.json#/$defs/ProviderInvocationRecord",
     "ProviderInvocationRequest": "provider.schema.json#/$defs/ProviderInvocationRequest",
