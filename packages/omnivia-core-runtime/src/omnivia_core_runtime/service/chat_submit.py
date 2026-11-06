@@ -85,6 +85,7 @@ and the two it left out are exactly the halves that would then go unchecked.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import unicodedata
@@ -584,6 +585,22 @@ def _invalid(field: str, rule: str) -> OperationError:
         ERROR_CODE_INVALID_REQUEST,
         f"the chat command field {field!r} {rule}",
     )
+
+
+def _refuse_unencodable_text(command: object) -> None:
+    """Every string a command carries, in any field or key, is text UTF-8 can encode.
+
+    A lone surrogate cannot be encoded. Left to the command, it raised out of a part's size
+    check, the idempotency digest or a SQLite bind instead of refusing the request, so every
+    command is refused it here, before any of them.
+    """
+    try:
+        json.dumps(_plain_json(command), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise OperationError(
+            ERROR_CODE_INVALID_REQUEST,
+            "the chat command holds text UTF-8 cannot encode (a lone surrogate)",
+        ) from error
 
 
 _RESERVED_KEY_RULE: Final = (
@@ -5577,6 +5594,7 @@ def resolve_chat_command(
     occurrence. Every caller-reachable command is refused a command id, new message id or
     idempotency key with that prefix.
     """
+    _refuse_unencodable_text(request.command)
     if author_type != "service":
         _refuse_reserved_keys(request.command, context)
     if request.command_name == REVIEW_DECISION_COMMAND:
