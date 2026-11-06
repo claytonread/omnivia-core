@@ -11,6 +11,7 @@
 -- `/`, `\` or NUL. A row staged before 0088 has no name and is not backfilled, because Core never
 -- held one. A name is set once, by the INSERT that first stages the row, and the trigger refuses
 -- any later change, so a re-stage cannot rename a file a viewer already showed.
+-- The trigger is a plain BEFORE UPDATE guard with a WHEN condition, the form the guard-coverage scan reads.
 -- Comments stay outside the trigger body because the migration runner splits SQL statements and
 -- the schema fingerprint covers the stored trigger text.
 
@@ -18,7 +19,7 @@ ALTER TABLE omnivia_chat_staged_attachments ADD COLUMN display_name TEXT
 CHECK (display_name IS NULL OR (typeof(display_name) = 'text' AND length(display_name) BETWEEN 1 AND 120 AND instr(display_name, '/') = 0 AND instr(display_name, char(92)) = 0 AND instr(display_name, char(0)) = 0));
 
 CREATE TRIGGER IF NOT EXISTS omnivia_guard_chat_staged_attachments_display_name
-BEFORE UPDATE OF display_name ON omnivia_chat_staged_attachments
+BEFORE UPDATE ON omnivia_chat_staged_attachments
 WHEN NEW.display_name IS NOT OLD.display_name
 BEGIN
     SELECT RAISE(ABORT, 'omnivia: a staged attachment display name is set once, when it is first staged');
