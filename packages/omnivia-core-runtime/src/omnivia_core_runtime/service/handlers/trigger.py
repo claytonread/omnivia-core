@@ -23,6 +23,7 @@ Workflow, or that the store could not represent, is refused before anything is w
 from __future__ import annotations
 
 import re
+import secrets
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
@@ -543,6 +544,9 @@ class TriggerHandlers:
                         declaration_sequence=declaration.declaration_sequence,
                         principal_id=context.principal,
                         schedule_json=to_canonical_json(schedule.to_wire()),
+                        # The secret every occurrence key is a digest over (0091): drawn
+                        # here, per declaration, and never projected by any read.
+                        occurrence_nonce=secrets.token_hex(32),
                         recorded_at_us=declaration.declared_at_us,
                         audit_ref=settlement.audit_ref,
                     )

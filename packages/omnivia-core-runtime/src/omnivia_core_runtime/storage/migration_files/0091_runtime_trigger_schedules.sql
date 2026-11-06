@@ -25,6 +25,10 @@
 -- text fills the one text part chat stores in 0029's 262144-byte `editable_parts_json`
 -- (262081 bytes of JSON-escaped text), and every other field is at its schema bound (574
 -- bytes of keys, punctuation and fields).
+-- `occurrence_nonce` is 256 random bits Core draws for each schedule row and never
+-- projects. Every occurrence key is a digest over it, so nobody who knows only the
+-- schedule can compute an occurrence's ids before its post, and a new declaration
+-- gets a new nonce.
 --
 -- A dispatch record
 -- -----------------
@@ -53,6 +57,7 @@ CREATE TABLE IF NOT EXISTS omnivia_runtime_trigger_schedules (
     declaration_sequence  INTEGER NOT NULL,
     principal_id          TEXT    NOT NULL,
     schedule_json         TEXT    NOT NULL,
+    occurrence_nonce      TEXT    NOT NULL,
     recorded_at_us        INTEGER NOT NULL,
     audit_ref             TEXT    NOT NULL,
 
@@ -73,6 +78,8 @@ CREATE TABLE IF NOT EXISTS omnivia_runtime_trigger_schedules (
            AND instr(principal_id, char(0)) = 0),
     CHECK (typeof(schedule_json) = 'text' AND length(CAST(schedule_json AS BLOB)) BETWEEN 2 AND 262655
            AND json_valid(schedule_json) AND json_type(schedule_json) = 'object'),
+    CHECK (typeof(occurrence_nonce) = 'text' AND length(occurrence_nonce) = 64
+           AND occurrence_nonce NOT GLOB '*[^0-9a-f]*'),
     CHECK (typeof(recorded_at_us) = 'integer' AND recorded_at_us > 0),
     CHECK (typeof(audit_ref) = 'text' AND length(audit_ref) BETWEEN 1 AND 128
            AND audit_ref GLOB '[A-Za-z0-9]*'

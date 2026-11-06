@@ -120,8 +120,12 @@ Owner decisions A10 and A11 (PM `2026-11-06-RESOLUTION-owner-accepts-16.md`) reo
   with the principal's current session). Its callback re-reads the subscription and declaration,
   posts the message (`authorType` `service`, text provenance `human`), admits the chat turn's Run, and
   records the accepted observation linked to the job and Run, in one fenced transaction. There is no
-  crash window between the post and its record. One key per (trigger, due instant) is the command
-  id, the idempotency key and the event key.
+  crash window between the post and its record. One key per (declaration, due instant) is the
+  command id, the idempotency key and the event key. It is a digest over 256 random bits Core draws
+  for each schedule row (0091's `occurrence_nonce`) and no read projects, so nobody who knows only
+  the schedule can compute an occurrence's ids, branch, idempotency claim or Run logical key
+  before the post. A new declaration gets a new nonce. The `sched-` reservations stay, as a second
+  line.
 - **Refused dispatch.** A `refused` record (0091) with `authority_not_current`,
   `conversation_unavailable` or `release_not_current`. **Overlap**: an unresolved previous run
   (`pending`, `in_progress`, `uncertain`, `unknown`) dead-letters the occurrence as

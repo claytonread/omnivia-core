@@ -16,6 +16,7 @@ import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ import pytest
 import test_application_audit_idempotency_migration as m1
 import test_chat_submit_message_resolver as chat_harness
 import test_chat_text_transport_migration as t34
+import test_t0693_workflow_application as t0693
 import test_v06_5_s0_mutation_foundation as s0
 from omnivia_core_runtime.ownership.fencing import (
     StaleGeneration,
@@ -484,8 +486,19 @@ def _takeover(holder: m1.Owned, instance: str) -> m1.Owned:
     )
 
 
-def _key(due: datetime) -> str:
-    return occurrence_key(WS, TRIGGER_ID, us(due))
+def _key(workspace: Workspace, due: datetime) -> str:
+    """The real occurrence key, from the schedule row's nonce, which only a test reads."""
+    (nonce,) = workspace.rows(
+        f"SELECT occurrence_nonce FROM {SCHEDULES} WHERE trigger_id = ? "
+        "ORDER BY declaration_sequence DESC LIMIT 1",
+        TRIGGER_ID,
+    )[0]
+    return occurrence_key(WS, TRIGGER_ID, nonce, us(due))
+
+
+def _squatted_key(due: datetime) -> str:
+    """What a caller who knows the schedule can compute: the key as it was before the nonce."""
+    return "sched-" + sha256(f"{WS}\0{TRIGGER_ID}\0{us(due)}".encode()).hexdigest()[:40]
 
 
 # --- slice 6: the schedule store and trigger.declare ------------------------------------
@@ -596,7 +609,7 @@ def test_a_due_occurrence_posts_one_service_authored_turn_linked_to_its_run(decl
 
     assert declared.posted() == [("service", PRINCIPAL, spec()["message_text"], "human")]
     assert declared.observations() == [(us(D1), "accepted", None, 1, 1)]
-    key = _key(D1)
+    key = _key(declared, D1)
     # One key per occurrence: the command, the chat claim and the observation all carry it.
     assert declared.rows(
         "SELECT COUNT(*) FROM omnivia_idempotency_claims WHERE operation = 'chat.command' "
@@ -654,12 +667,12 @@ def test_a_second_dispatch_of_one_occurrence_starts_nothing(declared: Workspace)
     ((declaration, _record),) = list_current_schedules(declared.connection, workspace_id=WS)
     schedule = parse_schedule(TriggerSchedule.from_wire(spec()))
     session = chat_family_session(principal_id=PRINCIPAL, installation_id=INSTALLATION_ID, workspace_id=WS)
-    door = declared.chat(_scheduled_resolver(declaration, us(D1), _key(D1)))
-    replay = door.dispatch_for_session(dispatcher._request(_key(D1), PRINCIPAL, schedule, first_head), session)
+    door = declared.chat(_scheduled_resolver(declaration, us(D1), _key(declared, D1)))
+    replay = door.dispatch_for_session(dispatcher._request(_key(declared, D1), PRINCIPAL, schedule, first_head), session)
     assert isinstance(replay, SuccessResponseEnvelope), replay  # the seam's own replay
     later_head = dispatcher._head(CONVERSATION_ID)
     assert later_head is not None and later_head != first_head
-    altered = door.dispatch_for_session(dispatcher._request(_key(D1), PRINCIPAL, schedule, later_head), session)
+    altered = door.dispatch_for_session(dispatcher._request(_key(declared, D1), PRINCIPAL, schedule, later_head), session)
     assert isinstance(altered, ErrorResponseEnvelope) and altered.error.code == "idempotency_conflict"
 
     assert (declared.runs(), declared.rows("SELECT COUNT(*) FROM omnivia_idempotency_claims")) == counted
@@ -847,7 +860,7 @@ def test_a_scheduled_trigger_admits_no_ingested_stimulus(declared: Workspace) ->
     declared.at(D1 - timedelta(hours=1))
     assert _refused(_ingest(declared, "external-stimulus-1"))
     assert _refused(_ingest(declared, "sched-poison", occurred_at="2099-01-01T00:00:00Z"))
-    assert _refused(_ingest(declared, _key(D1)))
+    assert _refused(_ingest(declared, _key(declared, D1)))
     assert declared.observations() == []
 
     declared.at(D1 + timedelta(seconds=5))
@@ -865,7 +878,7 @@ def test_a_key_admitted_before_a_schedule_is_declared_cannot_silence_it(ws: Work
     unscheduled = ws.declare(carried=False, configuration_digest="sha256:" + "a" * 64)
     assert isinstance(unscheduled, SuccessResponseEnvelope), unscheduled
     assert _refused(_ingest(ws, "sched-poison", occurred_at="2099-01-01T00:00:00Z"))
-    assert _refused(_ingest(ws, _key(D1)))
+    assert _refused(_ingest(ws, _squatted_key(D1)))
     assert isinstance(ws.declare(), SuccessResponseEnvelope)
 
     ws.at(D1 + timedelta(seconds=5))
@@ -891,10 +904,11 @@ def test_a_stimulus_ingested_between_declarations_does_not_release_the_hold(decl
 
 
 def test_no_chat_caller_can_take_an_occurrences_key(declared: Workspace) -> None:
-    # The occurrence key is computable by anyone who knows the schedule. Taken as a command id
-    # (here or in another Conversation), a new message id or an idempotency key, it would make
-    # the post fail on a unique id or answer idempotency_conflict, and the occurrence go missed.
-    key = _key(D1)
+    # Were an occurrence key ever known ahead of its post (it is a digest over a secret nonce),
+    # taken as a command id (here or in another Conversation), a new message id or an
+    # idempotency key it would make the post fail on a unique id or answer
+    # idempotency_conflict, and the occurrence go missed. The door reserves the prefix too.
+    key = _key(declared, D1)
     declared.at(D1 - timedelta(hours=1))
     probe = declared.dispatcher()
     schedule = parse_schedule(TriggerSchedule.from_wire(spec(message_text="human text")))
@@ -960,6 +974,127 @@ def test_no_chat_caller_can_take_an_occurrences_key(declared: Workspace) -> None
     assert declared.observations() == [(us(D1), "accepted", None, 1, 1)]
 
 
+def test_a_caller_who_knows_the_schedule_cannot_compute_an_occurrences_key(ws: Workspace) -> None:
+    # The two squats a nonce-less key allowed: the branch a first post opens, and the Run
+    # logical key, which 0018 holds unique across the workspace.
+    squat = _squatted_key(D1)
+    door = ws.chat()
+    created = door.dispatch(
+        chat_harness._request(
+            chat_harness._create_conversation_command(
+                command_id="cmd-unopened", actor_id=PRINCIPAL, requestedAt="2026-11-06T12:00:00Z"
+            ),
+            command_name="CreateConversation",
+            idempotency_key="cmd-unopened",
+            request_id="req-unopened",
+            expected_conversation=None,
+        )
+    )
+    assert isinstance(created, SuccessResponseEnvelope), created
+    # Its post is the Conversation's first send, so it opens the branch `<key>.br`.
+    assert isinstance(ws.declare(spec(conversation_id="cmd-unopened.conv")), SuccessResponseEnvelope)
+    conversation = read_conversation(ws.connection, workspace_id=WS, conversation_id=CONVERSATION_ID)
+    assert conversation is not None
+    amended = door.dispatch(
+        chat_harness._request(
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "commandId": "cmd-squat-branch",
+                "workspaceId": WS,
+                "conversationId": CONVERSATION_ID,
+                "actorId": PRINCIPAL,
+                "sourceMessageId": "cmd-sched-first.msg",
+                "newMessageId": "msg-squat-branch",
+                "newBranchId": f"{squat}.br",
+                "editableParts": [{"type": "text", "payload": {"text": "squatting"}}],
+                "attachmentReferences": [],
+                "contextReferences": [],
+                "requestedAt": "2026-11-06T13:00:00Z",
+            },
+            command_name="CommitMessageAmendment",
+            idempotency_key="cmd-squat-branch",
+            request_id="req-squat-branch",
+            expected_conversation={
+                "conversation_id": CONVERSATION_ID,
+                "graph_revision": conversation.graph_revision,
+                "latest_conversation_sequence": 1,
+            },
+        )
+    )
+    assert isinstance(amended, SuccessResponseEnvelope), amended
+    workflows = t0693.dispatcher(ws.holder, releases=(t0693.release(),), workspace_id=WS)
+    started = t0693.start(workflows, idempotency_key=squat, workspace_id=WS)
+    assert isinstance(started, SuccessResponseEnvelope), started
+
+    ws.at(D1 + timedelta(seconds=5))
+    assert ws.dispatcher().run_pass() == ()
+    assert len(ws.posted()) == 1 and ws.observations() == [(us(D1), "accepted", None, 1, 1)]
+    assert _key(ws, D1) != squat
+
+
+def test_each_declaration_draws_its_own_secret_nonce(ws: Workspace, tmp_path: Path) -> None:
+    # A twin workspace: the same workspace id, trigger, schedule and due instant. Only the
+    # nonce can tell the two occurrence keys apart.
+    path = tmp_path / "twin.sqlite"
+    materialise_phase0_baseline(path)
+    m1.bootstrap_and_migrate(path, workspace_id=WS)
+    twin = Workspace(m1.take_ownership(path, workspace_id=WS))
+    try:
+        _open_conversation(twin)
+        keys = []
+        for workspace in (ws, twin):
+            assert isinstance(workspace.declare(), SuccessResponseEnvelope)
+            workspace.at(D1 + timedelta(seconds=5))
+            assert workspace.dispatcher().run_pass() == ()
+            keys += [key for (key,) in workspace.rows(f"SELECT idempotency_key FROM {OBSERVATIONS}")]
+    finally:
+        twin.connection.close()
+    assert len(keys) == 2 and keys[0] != keys[1]
+    # A declaration that changes the schedule draws a new one.
+    assert isinstance(ws.declare(spec(message_text="A different message.")), SuccessResponseEnvelope)
+    nonces = [nonce for (nonce,) in ws.rows(f"SELECT occurrence_nonce FROM {SCHEDULES}")]
+    assert len(nonces) == 2 and nonces[0] != nonces[1]
+
+
+def test_no_read_projects_the_nonce(declared: Workspace) -> None:
+    """Every trigger read and result, and every other stored value, lacks every nonce.
+
+    The trigger CLI and MCP tools render these same results (the trigger parity suites), and
+    every other read is built from rows this scans, so none of them can carry it either.
+    """
+    declared.at(D1 + timedelta(seconds=5))
+    declared.dispatcher().run_pass()  # an accepted post
+    declared.at(D1 + DAY + timedelta(seconds=5))
+    declared.dispatcher().run_pass()  # a dead letter, since D1's run is pending
+    binding = {"project_id": PROJECT_ID, "workflow_id": "chat.turn"}
+    answers = [
+        declared.declare(spec(message_text="A different message.")),
+        declared.trigger_call(
+            "trigger.lifecycle",
+            {**binding, "trigger_id": TRIGGER_ID, "subscription_state": "paused", "reason": "subscription.paused"},
+        ),
+        declared.trigger_call("trigger.health", {**binding, "trigger_id": TRIGGER_ID, "observation_limit": 50}),
+        declared.trigger_call("trigger.health", {**binding, "observation_limit": 50}),
+        _ingest(declared, "external-stimulus-1"),
+    ]
+    nonces = [nonce for (nonce,) in declared.rows(f"SELECT occurrence_nonce FROM {SCHEDULES}")]
+    assert len(nonces) == 2
+    for answer in answers:
+        shown = json.dumps(answer.result if isinstance(answer, SuccessResponseEnvelope) else answer.error.to_wire())
+        assert not any(nonce in shown for nonce in nonces), shown
+    for (table,) in declared.rows("SELECT name FROM sqlite_master WHERE type = 'table'"):
+        columns = [
+            column
+            for _cid, column, *_rest in declared.rows(f'PRAGMA table_info("{table}")')
+            if (table, column) != (SCHEDULES, "occurrence_nonce")
+        ]
+        selected = ", ".join(f'"{column}"' for column in columns)
+        for row in declared.rows(f'SELECT {selected} FROM "{table}"'):
+            assert not any(nonce in repr(row) for nonce in nonces), table
+    ((_declaration, record),) = list_current_schedules(declared.connection, workspace_id=WS)
+    assert record.occurrence_nonce == nonces[-1] and nonces[-1] not in repr(record)
+
+
 def _mcp_authoring_session(principal: str) -> AuthenticatedSession:
     """An installed MCP authoring principal's grant, as `InstalledMcpAuthority.authenticate` builds it."""
     held = {kind: frozenset(g.value for g in AUTHORING_POLICY if g.kind is kind) for kind in McpGrantKind}
@@ -1004,7 +1139,7 @@ def test_a_schedule_an_mcp_principal_declares_is_refused_and_recorded_at_every_d
 
 def _claim(workspace: Workspace, holder: m1.Owned, due: datetime) -> None:
     """The generation worker takes the scheduled turn: its Run is `running`."""
-    key = _key(due)
+    key = _key(workspace, due)
     claim_queued_generation(
         workspace.connection, holder.identity, workspace_id=WS, fencing_generation=holder.generation,
         queued_submission_id=f"{key}.sub", generation_job_id=f"{key}.gen",
@@ -1032,7 +1167,7 @@ def test_an_unresolved_earlier_run_holds_the_next_occurrence(declared: Workspace
         fencing_generation=declared.holder.generation,
     ):
         assert record_run_terminal(
-            declared.connection, workspace_id=WS, run_id=run, attempt_id=f"{_key(D1)}.att1",
+            declared.connection, workspace_id=WS, run_id=run, attempt_id=f"{_key(declared, D1)}.att1",
             terminal_state="succeeded", now_us=us(declared.clock.wall_time()),
         )
     declared.at(D1 + 2 * DAY + timedelta(seconds=5))
@@ -1053,7 +1188,7 @@ def test_a_restart_leaves_an_in_flight_turn_running_never_reruns_it_and_it_holds
     recovery = recover_runtime_startup(
         RuntimeScheduler(declared.connection, restarted.identity, WS, restarted.generation, declared.clock)
     )
-    job = f"{_key(D1)}.gen"
+    job = f"{_key(declared, D1)}.gen"
     assert [(item.job_id, item.classification) for item in recovery.jobs if item.job_id == job] == [
         (job, CLASSIFICATION_NO_OPEN_ATTEMPT)
     ]

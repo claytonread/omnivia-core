@@ -45,8 +45,10 @@ One pass, per schedule whose subscription is `active`:
    `in_progress`, `uncertain` or `unknown`), the occurrence is dead-lettered as
    `automation_concurrency`: an earlier run whose exposure has not ended holds the next.
 6. **The enqueue seam (slice 3).** One `chat.command` `SubmitMessage` for the principal,
-   keyed by one deterministic key per (trigger, due instant), used as the command id, the
-   request's idempotency key and the observation's event key. Its callback re-reads the
+   keyed by one key per (declaration, due instant), used as the command id, the request's
+   idempotency key and the observation's event key. The key is a digest over the schedule
+   row's secret nonce (0091), which no read projects, so nobody can compute it before the
+   post and take its ids, branch, idempotency claim or Run logical key. Its callback re-reads the
    subscription inside the command's own fenced transaction (a committed pause wins),
    posts the message as a `service` author, admits the chat turn's Run, and records the
    accepted observation linked to that generation job and Run -- all one commit, so no
@@ -337,9 +339,14 @@ def occurrences(schedule: Schedule, *, after_us: int, until_us: int) -> list[int
     return sorted(found)
 
 
-def occurrence_key(workspace_id: str, trigger_id: str, due_us: int) -> str:
-    """The one key of one occurrence: its command id, idempotency key and event key."""
-    digest = sha256(f"{workspace_id}\0{trigger_id}\0{due_us}".encode()).hexdigest()
+def occurrence_key(workspace_id: str, trigger_id: str, nonce: str, due_us: int) -> str:
+    """The one key of one occurrence: its command id, idempotency key and event key.
+
+    A digest over the schedule row's secret `nonce` (0091), so nobody who knows only the
+    schedule can compute it before the post, and no other caller can take the post's ids,
+    branch, idempotency claim or Run logical key.
+    """
+    digest = sha256(f"{workspace_id}\0{trigger_id}\0{nonce}\0{due_us}".encode()).hexdigest()
     return f"{SCHEDULE_OCCURRENCE_KEY_PREFIX}{digest[:40]}"
 
 
@@ -484,6 +491,7 @@ class ScheduleDispatcher:
         if not due:
             return
         latest = due[-1]
+        key = occurrence_key(self.workspace_id, declaration.trigger_id, record.occurrence_nonce, latest)
         post = now - latest <= max(self.on_time_us, schedule.catch_up_us)
         missed = due[:-1] if post else due
         refusal: str | None = None
@@ -505,13 +513,13 @@ class ScheduleDispatcher:
                 now=now,
                 missed=missed,
                 latest=latest,
+                key=key,
                 refusal=refusal,
                 concurrent=concurrent,
             )
         if not post or refusal is not None or concurrent:
             return
         assert session is not None and head is not None  # refused above otherwise
-        key = occurrence_key(self.workspace_id, declaration.trigger_id, latest)
         response = self.chat(_scheduled_resolver(declaration, latest, key)).dispatch_for_session(
             self._request(key, record.principal_id, schedule, head), session
         )
@@ -521,6 +529,7 @@ class ScheduleDispatcher:
                 now=now,
                 missed=[],
                 latest=latest,
+                key=key,
                 refusal="authority_not_current",
                 concurrent=False,
             )
@@ -614,10 +623,11 @@ class ScheduleDispatcher:
         now: int,
         missed: list[int],
         latest: int,
+        key: str,
         refusal: str | None,
         concurrent: bool,
     ) -> None:
-        """The missed gap, and the refusal or dead letter of `latest`, in one fenced write."""
+        """The missed gap, and the refusal or dead letter of `latest` (keyed `key`), in one write."""
         connection = self.service.connection
         audit_ref = f"aud-sched-{uuid.uuid4().hex}"
         with fenced_transaction(
@@ -669,7 +679,6 @@ class ScheduleDispatcher:
                     audit_ref=audit_ref,
                 )
             if concurrent:
-                key = occurrence_key(self.workspace_id, declaration.trigger_id, latest)
                 writer.record_observation(
                     trigger_observation_id=f"tobs-{uuid.uuid4().hex}",
                     trigger_id=declaration.trigger_id,

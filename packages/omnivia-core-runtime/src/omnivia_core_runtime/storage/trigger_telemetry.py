@@ -45,7 +45,7 @@ import re
 import sqlite3
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Final
 
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
@@ -191,6 +191,8 @@ _WORKFLOW_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 _VERSION = re.compile(r"[0-9][0-9A-Za-z.+-]{0,127}")
 _CODE = re.compile(r"[a-z][a-z0-9_.]{0,127}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+#: 0091's `occurrence_nonce`: 256 bits as lowercase hex.
+_NONCE = re.compile(r"[0-9a-f]{64}")
 #: 0091's bound on a schedule's canonical JSON, in bytes: the largest schedule Core admits.
 #: Its message text fills the one text part chat stores in 0029's 262144-byte parts array
 #: (262081 bytes of JSON-escaped text), and every other field is at its schema bound (574
@@ -297,7 +299,11 @@ class WaitSignalObservation:
 
 @dataclass(frozen=True, slots=True)
 class TriggerScheduleRecord:
-    """The schedule one `schedule` declaration carries, and the principal who declared it."""
+    """The schedule one `schedule` declaration carries, and the principal who declared it.
+
+    `occurrence_nonce` is the row's secret (0091): every occurrence key is a digest over it,
+    so it is read by the dispatcher alone and is left out of the repr.
+    """
 
     trigger_id: str
     declaration_sequence: int
@@ -305,6 +311,7 @@ class TriggerScheduleRecord:
     schedule_json: str
     recorded_at_us: int
     audit_ref: str
+    occurrence_nonce: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -787,6 +794,7 @@ class TriggerTelemetryWriter:
         declaration_sequence: int,
         principal_id: str,
         schedule_json: str,
+        occurrence_nonce: str,
         recorded_at_us: int,
         audit_ref: str,
     ) -> TriggerScheduleRecord:
@@ -794,6 +802,7 @@ class TriggerTelemetryWriter:
 
         0091 refuses one whose declaration is not a `schedule` declared under the same audit
         event at the same instant. A replay on the same terms returns the stored row.
+        `occurrence_nonce` is the caller's fresh secret: 64 lowercase hex digits.
         """
         requested = TriggerScheduleRecord(
             trigger_id=_text(trigger_id, _ID, "trigger_id"),
@@ -802,6 +811,7 @@ class TriggerTelemetryWriter:
             schedule_json=schedule_json,
             recorded_at_us=_time(recorded_at_us, "recorded_at_us"),
             audit_ref=_text(audit_ref, _ID, "audit_ref"),
+            occurrence_nonce=_text(occurrence_nonce, _NONCE, "occurrence_nonce"),
         )
         if (
             not isinstance(schedule_json, str)
@@ -1043,7 +1053,7 @@ def read_trigger_schedule(
     """The schedule one declaration carries, or `None` when it carries none."""
     row = connection.execute(
         f"SELECT trigger_id, declaration_sequence, principal_id, schedule_json, "
-        f"recorded_at_us, audit_ref FROM {_SCHEDULES} "
+        f"recorded_at_us, audit_ref, occurrence_nonce FROM {_SCHEDULES} "
         "WHERE workspace_id = ? AND trigger_id = ? AND declaration_sequence = ?",
         (workspace_id, trigger_id, declaration_sequence),
     ).fetchone()
