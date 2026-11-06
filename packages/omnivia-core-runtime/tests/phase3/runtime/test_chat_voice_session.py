@@ -78,26 +78,6 @@ PLAYBACK_FACTS: dict[str, tuple[set[str], str, set[str]]] = {
     "playback_stopped": ({"speaking", "paused"}, "idle", set(STATES)),
     "playback_failed": ({"speaking", "paused"}, "failed", set(STATES)),
 }
-#: The shortest acknowledged path from (`connecting`, `idle`) to each starting point.
-PATHS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("connecting", "idle"): (),
-    ("ready", "idle"): ("readiness_confirmed",),
-    ("listening", "idle"): ("readiness_confirmed", "capture_started"),
-    ("review", "idle"): ("readiness_confirmed", "capture_started", "capture_stopped"),
-    ("thinking", "idle"): ("readiness_confirmed", "turn_submitted"),
-    ("interrupted", "idle"): ("readiness_confirmed", "capture_started", "capture_interrupted"),
-    ("failed", "idle"): ("readiness_failed",),
-    ("ended", "idle"): ("ended",),
-    ("ready", "speaking"): ("readiness_confirmed", "playback_started"),
-    ("ready", "paused"): ("readiness_confirmed", "playback_started", "playback_paused"),
-    ("ready", "failed"): ("readiness_confirmed", "playback_started", "playback_failed"),
-    ("review", "speaking"): ("readiness_confirmed", "capture_started", "capture_stopped", "playback_started"),
-    ("thinking", "speaking"): ("readiness_confirmed", "turn_submitted", "playback_started"),
-    ("thinking", "paused"): ("readiness_confirmed", "turn_submitted", "playback_started", "playback_paused"),
-    ("listening", "failed"): ("readiness_confirmed", "playback_started", "playback_failed", "capture_started"),
-    ("failed", "speaking"): ("readiness_confirmed", "playback_started", "readiness_failed"),
-}
-
 _counter = iter(range(1, 1_000_000))
 
 
@@ -110,6 +90,24 @@ def _expected(state: str, playback: str, fact: str) -> tuple[str, str] | None:
     if state not in sources_ or (fact == "capture_started" and playback in ("speaking", "paused")):
         return None
     return target_state, "idle" if fact == "ended" else playback
+
+
+def _reachable() -> dict[tuple[str, str], tuple[str, ...]]:
+    """Every (state, playback) the tables above reach from (`connecting`, `idle`), each with
+    its shortest acknowledged path -- searched, not listed, so none can be left out."""
+    paths: dict[tuple[str, str], tuple[str, ...]] = {("connecting", "idle"): ()}
+    frontier = [("connecting", "idle")]
+    while frontier:
+        point = frontier.pop(0)
+        for fact in (*STATE_FACTS, *PLAYBACK_FACTS):
+            reached = _expected(*point, fact)
+            if reached is not None and reached not in paths:
+                paths[reached] = (*paths[point], fact)
+                frontier.append(reached)
+    return paths
+
+
+PATHS = _reachable()
 
 
 def _command_id(prefix: str) -> str:
@@ -366,6 +364,7 @@ def _raw_session(
 def test_every_fact_moves_exactly_what_the_contract_names_from_every_reachable_point(seeded: m1.Owned) -> None:
     assert set(STATE_FACTS) | set(PLAYBACK_FACTS) == set(_fact_vocabulary())
     assert {state for state, _ in PATHS} == set(STATES)
+    assert len(PATHS) == 25  # every reachable (state, playback) pair, not a chosen subset
     for (state, playback) in PATHS:
         for fact in (*STATE_FACTS, *PLAYBACK_FACTS):
             session_id, version = _drive(seeded, state, playback)
