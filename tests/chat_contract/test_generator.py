@@ -200,6 +200,8 @@ def test_the_validation_metadata_covers_every_bounded_record() -> None:
         "MessagePageResult",
         "ProviderInvocationRecord",
         "ProviderInvocationRequest",
+        "ReferenceResolveQuery",
+        "ReferenceResolveResult",
         "ResnapshotResponse",
         "SubmitSteeringInputRequest",
     }

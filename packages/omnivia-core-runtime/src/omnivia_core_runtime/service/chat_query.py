@@ -1,8 +1,8 @@
-"""The production `chat.query` resolver: four closed Chat Contract v1 list reads.
+"""The production `chat.query` resolver: the closed Chat Contract v1 reads.
 
 `chat.query` serves exactly `BranchListQuery`, `DescendantsQuery`,
-`ConversationListQuery`, `AttachmentListQuery` (R151.D7) and `MessagePageQuery`
-(R151.L8), the lists the hosted UI needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
+`ConversationListQuery`, `AttachmentListQuery` (R151.D7), `MessagePageQuery`
+(R151.L8) and `ReferenceResolveQuery` (R151.D13), the reads the hosted UI needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
 a closed enumeration and carries its Chat Contract document opaquely, so everything
 that decides a request lives here and is checked in this order, before any storage
 read: the document against the *exact* Chat Contract definition the name selects
@@ -56,7 +56,9 @@ from omnivia_core.contracts.v1 import (
 from omnivia_core.contracts.v1.canonical_json import canonical_bytes
 from omnivia_core.contracts.v1.generated import ChatQueryInput, ChatQueryResult
 from omnivia_core_runtime.service.chat_attachment_authority import (
+    ReferenceUnavailable,
     attachment_unavailable,
+    resolve_reference,
 )
 from omnivia_core_runtime.service.chat_snapshot import (
     REPLY_BUDGET_BYTES,
@@ -96,6 +98,7 @@ DESCENDANTS_QUERY: Final = "DescendantsQuery"
 CONVERSATION_LIST_QUERY: Final = "ConversationListQuery"
 ATTACHMENT_LIST_QUERY: Final = "AttachmentListQuery"
 MESSAGE_PAGE_QUERY: Final = "MessagePageQuery"
+REFERENCE_RESOLVE_QUERY: Final = "ReferenceResolveQuery"
 
 _TOKEN_VERSION: Final = 1
 _TOKEN_KEYS: Final = frozenset({"a", "c", "v"})
@@ -421,11 +424,7 @@ def _attachment_list(
     *,
     blobs_root: Path | None,
 ) -> dict[str, Any]:
-    # Without the service's blob root no availability can be stated truthfully.
-    if blobs_root is None:
-        raise OperationError(
-            ERROR_CODE_DEPENDENCY_UNAVAILABLE, "the attachment store is not available"
-        )
+    root = _blob_store(blobs_root)
     conversation_id = query["conversationId"]
     lifecycle = query.get("lifecycle")
     limit = query["pageSize"]
@@ -449,7 +448,7 @@ def _attachment_list(
     )
     page = rows[:limit]
     result: dict[str, Any] = {
-        "attachments": [_attachment_summary(connection, row, blobs_root) for row in page],
+        "attachments": [_attachment_summary(connection, row, root) for row in page],
         "hasMore": len(rows) > limit,
     }
     if result["hasMore"]:
@@ -457,6 +456,68 @@ def _attachment_list(
             tokens, binding, [page[-1].attachment_reference_id]
         )
     return result
+
+
+#: One constant, display-safe sentence per reason; never parsed, never branched on.
+_REFERENCE_FAILURE_MESSAGES: Final[Mapping[str, str]] = {
+    "not_found": "this file is no longer available",
+    "retention_expired": "this file was released after it went unused",
+    "permission_denied": "this file can no longer be opened",
+    "source_revision_unavailable": "this file is not the revision this message pinned",
+    "target_incompatible": "this file is not a type that can be opened here",
+}
+
+
+def _blob_store(blobs_root: Path | None) -> Path:
+    # Without the service's blob root no availability can be stated truthfully.
+    if blobs_root is None:
+        raise OperationError(
+            ERROR_CODE_DEPENDENCY_UNAVAILABLE, "the attachment store is not available"
+        )
+    return blobs_root
+
+
+def _reference_resolve(
+    connection: sqlite3.Connection,
+    query: Mapping[str, Any],
+    context: OperationContext,
+    tokens: ContinuationTokenCodec,
+    *,
+    blobs_root: Path | None,
+) -> dict[str, Any]:
+    """One document reference's current state for its viewer (R151.D13, F1).
+
+    `revalidation` is the contract's `ReferenceRevalidation`. Only a `valid` answer
+    carries the file's media type and size; a refusal carries the reason alone.
+    """
+    root = _blob_store(blobs_root)
+    _require_conversation(connection, context, query["conversationId"])
+    revalidation: dict[str, Any] = {"kind": "attachment", "referenceId": query["referenceId"]}
+    try:
+        row, evidence = resolve_reference(
+            connection,
+            workspace_id=context.workspace_id,
+            conversation_id=query["conversationId"],
+            actor_id=context.principal,
+            reference_id=query["referenceId"],
+            source_revision=query["sourceRevision"],
+            blobs_root=root,
+        )
+    except ReferenceUnavailable as refused:
+        revalidation["outcome"] = "invalid"
+        revalidation["failure"] = {
+            "referenceId": query["referenceId"],
+            "reason": refused.reason,
+            "safeMessage": _REFERENCE_FAILURE_MESSAGES[refused.reason],
+        }
+        return {"revalidation": revalidation}
+    revalidation["outcome"] = "valid"
+    revalidation["sourceRevision"] = row.source_revision
+    return {
+        "revalidation": revalidation,
+        "mediaType": evidence.media_type,
+        "sizeBytes": evidence.content_length_bytes,
+    }
 
 
 def _message_page(
@@ -560,7 +621,10 @@ _READS: Final[Mapping[str, Callable[..., dict[str, Any]]]] = {
     CONVERSATION_LIST_QUERY: _conversation_list,
     ATTACHMENT_LIST_QUERY: _attachment_list,
     MESSAGE_PAGE_QUERY: _message_page,
+    REFERENCE_RESOLVE_QUERY: _reference_resolve,
 }
+#: The reads that check files against the service's blob store.
+_BLOB_READS: Final = frozenset({_attachment_list, _reference_resolve})
 
 
 def resolve_chat_query(
@@ -577,15 +641,15 @@ def resolve_chat_query(
     disagrees with the envelope, or a cursor that is not this query's; `not_found`
     for anything inaccessible; and `internal_non_recoverable` where durable state
     cannot be projected as the Chat Contract's own result document. `blobs_root` is
-    the service's blob store, which `AttachmentListQuery` checks each file against;
-    without it that query refuses as `dependency_unavailable`.
+    the service's blob store, which `AttachmentListQuery` and `ReferenceResolveQuery`
+    check each file against; without it they refuse as `dependency_unavailable`.
     """
     name = request.query_name
     read = _READS.get(name)
     if read is None:  # the envelope's enumeration is closed; this is belt and braces
         raise _invalid("query_name", "is not a Chat Contract v1 list query")
-    if read is _attachment_list:
-        read = partial(_attachment_list, blobs_root=blobs_root)
+    if read in _BLOB_READS:
+        read = partial(read, blobs_root=blobs_root)
     query = _decode(name, request.query, context)
     owns_transaction = not connection.in_transaction
     if owns_transaction:

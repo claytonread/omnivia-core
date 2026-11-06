@@ -177,8 +177,8 @@ def test_an_application_success_puts_one_document_on_stdout(
     )
 
 
-#: The three `chat.query` reads, each with the result document the service answers it
-#: with. The CLI carries the query as opaque input and prints the answer unchanged.
+#: `chat.query` reads, each with the result document the service answers it with. The
+#: CLI carries the query as opaque input and prints the answer unchanged.
 CHAT_QUERIES = {
     "BranchListQuery": (
         {"conversationId": "conv-1", "pageSize": 2},
@@ -206,6 +206,20 @@ CHAT_QUERIES = {
                 {"conversationId": "conv-1", "graphRevision": 2, "state": "active"}
             ],
             "hasMore": False,
+        },
+    ),
+    # R151.D13 (F1-1): `omnivia chat query` is the CLI command for the reference read.
+    "ReferenceResolveQuery": (
+        {"conversationId": "conv-1", "referenceId": "ev-1", "sourceRevision": "sha256:ab"},
+        {
+            "revalidation": {
+                "kind": "attachment",
+                "referenceId": "ev-1",
+                "outcome": "valid",
+                "sourceRevision": "sha256:ab",
+            },
+            "mediaType": "text/markdown",
+            "sizeBytes": 12,
         },
     ),
 }

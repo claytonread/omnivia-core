@@ -10,8 +10,8 @@ unguarded write regardless of who issues it.
 staged attachment's reference is an evidence identity (`omnivia_evidence_artifacts`), and
 what the service needs to know about it -- its immutable revision, media type, blob
 identity and length, whether its staged-source ancestry verified, whether the latest
-tombstone observation is a tombstone, whether the latest blob integrity event failed --
-is spread over five 0008 tables. It is read here so the service holds no SQL of its own.
+tombstone observation is a tombstone, whether the latest blob integrity event failed, its
+effective permission labels -- is spread over six 0008 tables. It is read here so the service holds no SQL of its own.
 It reads only; physical blob presence is the service's, through the blob primitive.
 """
 
@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.repository import _fold_labels
 
 __all__ = [
     "AttachmentEvidence",
@@ -116,6 +117,9 @@ class AttachmentEvidence:
     ancestry_verified: bool
     tombstoned: bool
     integrity_failed: bool
+    #: The artifact's effective evidence labels (0008's label stream, folded in sequence
+    #: order), the policy input an evidence-label grant is checked against.
+    permission_labels: tuple[str, ...] = ()
 
 
 def read_staged_attachment(
@@ -432,6 +436,14 @@ def read_attachment_evidence(
         "ORDER BY integrity_sequence DESC LIMIT 1",
         (workspace_id, digest),
     ).fetchone()
+    labels = _fold_labels(
+        connection.execute(
+            "SELECT evidence_id, label_sequence, label_action, permission_label "
+            "FROM omnivia_evidence_permission_labels "
+            "WHERE workspace_id = ? AND evidence_id = ? ORDER BY label_sequence",
+            (workspace_id, evidence_id),
+        ).fetchall()
+    )
     return AttachmentEvidence(
         content_checksum=checksum,
         media_type=media_type,
@@ -440,6 +452,7 @@ def read_attachment_evidence(
         ancestry_verified=ancestry_verified,
         tombstoned=observation is not None and bool(observation[0]),
         integrity_failed=integrity is not None and integrity[0] in _INTEGRITY_FAILURES,
+        permission_labels=labels.get(evidence_id, ()),
     )
 
 

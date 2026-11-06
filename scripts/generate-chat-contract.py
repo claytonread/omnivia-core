@@ -555,6 +555,14 @@
 #     `displayState` is `unavailable` where no summary exists, never a guess.
 #     Counts do not move (the three RunProjection fixtures are updated, not
 #     added): 288 cases, tree 289.
+#   queries.schema.json#/$defs/ReferenceResolveQuery and ReferenceResolveResult --
+#     R151.D13 (F1-1, owner acceptance A7, 6 November 2026): one attachment's
+#     current state for the Document Reference viewer, joining chat.query's
+#     closed list. The result is the existing `ReferenceRevalidation` plus the
+#     file's `mediaType` and `sizeBytes`, present only on a `valid` outcome, and
+#     D13's deleted, expired, revoked, another-revision and unsupported states
+#     are the existing closed `ReferenceFailureReason`. New $defs only, so every
+#     document that validated before still validates; no fixture moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -659,7 +667,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "1a77d3e8144afa7c34b373890ef0f8f409b6f364b3721be3b6f2afd09182324d"
+    "14f012ff0e7c6b6e2750a7e8e20adea09a4f35f3109d8eeed7df79145369398f"
 )
 
 
@@ -918,6 +926,8 @@ VALIDATION_ROOTS: dict[str, str] = {
     "DescendantsResult": "queries.schema.json#/$defs/DescendantsResult",
     "MessagePageQuery": "queries.schema.json#/$defs/MessagePageQuery",
     "MessagePageResult": "queries.schema.json#/$defs/MessagePageResult",
+    "ReferenceResolveQuery": "queries.schema.json#/$defs/ReferenceResolveQuery",
+    "ReferenceResolveResult": "queries.schema.json#/$defs/ReferenceResolveResult",
     "Direction": "generation.schema.json#/$defs/Direction",
     "ProviderInvocationRecord": "provider.schema.json#/$defs/ProviderInvocationRecord",
     "ProviderInvocationRequest": "provider.schema.json#/$defs/ProviderInvocationRequest",
