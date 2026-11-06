@@ -674,6 +674,24 @@ def test_a_declaration_committed_before_the_post_wins_over_the_old_schedule(decl
     assert [text for _type, _author, text, _provenance in declared.posted()] == ["A different message."]
 
 
+def test_one_schedule_failing_mid_pass_is_returned_and_skips_no_other(declared: Workspace) -> None:
+    assert isinstance(declared.declare(trigger_id="night-brief"), SuccessResponseEnvelope)
+    declared.at(D1 + DAY + timedelta(seconds=5))  # for both: D1 missed, D1 + 1 day on time
+    first = [True]  # morning-brief sorts first
+
+    def redeclare_first(principal: str) -> Any:
+        if first:
+            first.clear()  # mid-pass: morning-brief's missed record now has no schedule to name
+            unscheduled = declared.declare(carried=False, configuration_digest="sha256:" + "a" * 64)
+            assert isinstance(unscheduled, SuccessResponseEnvelope), unscheduled
+        return chat_family_session(principal_id=principal, installation_id=INSTALLATION_ID, workspace_id=WS)
+
+    failed = declared.dispatcher(session=redeclare_first).run_pass()
+    assert [(trigger, type(error)) for trigger, error in failed] == [(TRIGGER_ID, sqlite3.IntegrityError)]
+    assert declared.rows(f"SELECT trigger_id, record_kind FROM {RECORDS}") == [("night-brief", "missed")]
+    assert len(declared.posted()) == 1 and declared.observations() == []
+
+
 def test_a_disabled_schedule_dispatches_nothing_again(declared: Workspace) -> None:
     declared.move("disabled")
     declared.at(D1 + timedelta(seconds=5))

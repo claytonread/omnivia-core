@@ -40,6 +40,11 @@ One pass, per schedule whose subscription is `active`:
    crash can leave a posted occurrence unrecorded. A second dispatch of the same
    occurrence is the seam's replay, or an idempotency refusal, and starts nothing.
 
+**Isolation.** One schedule's failure (a declaration committed mid-pass, say, that leaves its
+next record no schedule to name) ends only its own dispatch: :meth:`ScheduleDispatcher.run_pass`
+returns it with its error and goes on, and the next pass decides it again. Only a fencing
+failure ends the pass.
+
 **Restart.** Nothing is held in memory: the next pass reads how far it got from its own
 durable records, so a re-run is a no-op for every handled occurrence. A scheduled chat turn
 committed but not yet claimed is picked up once by the next generation worker (its claim is
@@ -82,7 +87,7 @@ from omnivia_core.contracts.v1 import (
     get_operation_metadata,
     to_canonical_json,
 )
-from omnivia_core_runtime.ownership.fencing import fenced_transaction
+from omnivia_core_runtime.ownership.fencing import FencingError, fenced_transaction
 from omnivia_core_runtime.ownership.identity import Clock
 from omnivia_core_runtime.service.authorization import AuthenticatedSession
 from omnivia_core_runtime.service.chat_command import ChatCommand
@@ -388,11 +393,25 @@ class ScheduleDispatcher:
     current_session: Callable[[str], AuthenticatedSession | None]
     on_time_us: int
 
-    def run_pass(self) -> None:
+    def run_pass(self) -> tuple[tuple[str, Exception], ...]:
+        """Dispatch every current schedule once, and return each that failed, with its error.
+
+        One schedule's failure never skips the others: it is returned rather than raised, its
+        writes roll back with their transaction, and the next pass decides it again from its
+        durable records. A fencing failure ends the pass: this instance no longer owns the
+        workspace, so no schedule of it may be dispatched here.
+        """
+        failed: list[tuple[str, Exception]] = []
         for declaration, record in list_current_schedules(
             self.service.connection, workspace_id=self.workspace_id
         ):
-            self._dispatch(declaration, record)
+            try:
+                self._dispatch(declaration, record)
+            except FencingError:
+                raise
+            except Exception as error:  # noqa: BLE001 - one schedule's fault is its own
+                failed.append((declaration.trigger_id, error))
+        return tuple(failed)
 
     def _dispatch(self, declaration: TriggerDeclaration, record: TriggerScheduleRecord) -> None:
         connection = self.service.connection
