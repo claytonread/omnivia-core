@@ -17,7 +17,7 @@ Attempt, and :func:`action_dispatch_coordinator` is the coordinator for that Att
 while it is open, with the C05 stop gate always wired. Tests are the only callers:
 nothing in production dispatches.
 
-Two named limits, each with the rule a later slice must keep:
+Three named limits, each with the rule a later slice must keep:
 
 * R3, one unlinked settlement freezes a branch. 0024 needs a resulting settlement to
   exist before its link, so a trigger cannot tell a result about to be linked from one
@@ -32,6 +32,12 @@ Two named limits, each with the rule a later slice must keep:
   action yet. Rule: the provider slice that first writes `NOT_APPLIED` from its
   verified status route decides, before it does, what a contradicting receipt means
   (packet §1 step 7, M2), and treats such an effect as an obligation until it has.
+* P2, no coordinator reconciles after its Attempt closes. A coordinator is built only
+  for an open Attempt and acts only on that Attempt's intents, so once the Attempt
+  closes -- after a restart, say -- an uncertain effect it issued has no coordinator
+  to reconcile it. Rule for slice 5: reconciliation after the Attempt closes goes
+  through the writer (``link_effect_applied``, from the retained receipt), not the
+  coordinator.
 """
 
 from __future__ import annotations
@@ -149,8 +155,10 @@ class ActionEffectStore:
 
     The effect ledger is 0023/0024 read through :func:`read_action_effect_state`,
     and the latch is 0090's `omnivia_runtime_attempt_latches`. It moves only intents
-    its own Attempt declared. Every write is its own fenced transaction at the
-    coordinator's fence; a stale one raises :class:`StaleFencingWrite`.
+    its own Attempt declared, and reads and writes only its own Attempt's latch, so a
+    coordinator built for any other Attempt is refused at its first decision. Every
+    write is its own fenced transaction at the coordinator's fence; a stale one
+    raises :class:`StaleFencingWrite`.
     """
 
     def __init__(
@@ -247,6 +255,7 @@ class ActionEffectStore:
         return True
 
     def read_latch(self, attempt_id: str) -> AttemptLatch | None:
+        self._own_attempt(attempt_id)
         row = self.connection.execute(
             "SELECT stop_reason, reconciliation_required, effect_intent_id "
             "FROM omnivia_runtime_attempt_latches "
@@ -261,6 +270,7 @@ class ActionEffectStore:
 
     def write_latch(self, latch: AttemptLatch, *, fence: int) -> None:
         """Make an Attempt's stop durable. The first latch stands; 0090 clears none."""
+        self._own_attempt(latch.attempt_id)
         try:
             with fenced_transaction(
                 self.connection,
@@ -284,6 +294,13 @@ class ActionEffectStore:
                 )
         except StaleGeneration as error:
             raise StaleFencingWrite(str(error)) from error
+
+    def _own_attempt(self, attempt_id: str) -> None:
+        if attempt_id != self.attempt_id:
+            raise StorageError(
+                f"this store is attempt {self.attempt_id!r}'s; attempt {attempt_id!r} "
+                "neither reads nor writes its latch"
+            )
 
 
 def action_dispatch_coordinator(

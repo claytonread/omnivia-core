@@ -694,4 +694,35 @@ def test_the_first_latch_of_an_attempt_stands(owned: m1.Owned) -> None:
         fence=owned.generation,
     )
     assert ledger.read_latch(ATTEMPT) == first
-    assert ledger.read_latch(OTHER_ATTEMPT) is None
+
+
+def test_a_coordinator_for_another_attempt_is_refused_by_the_store(
+    owned: m1.Owned,
+) -> None:
+    """The refuter's case: a coordinator built by hand for the closed attempt-0001
+    over attempt-0002's store. The store refuses its first latch read, so it neither
+    dispatches 0002's intent nor latches 0001, and refuses a latch written for 0001."""
+    l2a.seed(owned)
+    add_successor_attempt(owned)
+    l2a.declare(owned, 2, attempt_id=OTHER_ATTEMPT, declared_at=l2a.r203.at(5))
+    theirs = store(owned, OTHER_ATTEMPT, from_ms=6)
+    world = FakeWorld()
+    mismatched = MaterialDispatchCoordinator(
+        ATTEMPT,
+        theirs,
+        LedgerJournal(owned),
+        world,
+        fence=owned.generation,
+        commit_retry_limit=2,
+    )
+
+    with pytest.raises(StorageError, match="neither reads nor writes"):
+        mismatched.dispatch_material(iid(2))
+    with pytest.raises(StorageError, match="neither reads nor writes"):
+        theirs.write_latch(
+            AttemptLatch(ATTEMPT, STOP_DISPATCH_UNCERTAIN, True, iid(2)),
+            fence=owned.generation,
+        )
+    assert world.issued == []
+    assert l2a.settlements(owned.connection, 2) == []
+    assert latch_rows(owned) == []
