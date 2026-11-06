@@ -18,7 +18,7 @@ import _mcp_v06_3_fixture as fixture
 import pytest
 from mcp import types
 from omnivia_core_client import Deadline, NegotiatedEndpoint, ServiceClient
-from omnivia_core_mcp import server
+from omnivia_core_mcp import manifest, server
 from omnivia_core_mcp.configuration import parse_configuration
 
 from omnivia_core.contracts.v1 import (
@@ -373,3 +373,11 @@ def test_one_error_envelope_is_reported_with_the_same_code_on_both_surfaces(
     assert out == ""
     assert mcp_code == cli_code == code
     assert status == fixture.cli_exit_code(code)
+
+
+def test_the_trigger_tools_describe_what_a_schedule_changes() -> None:
+    described = {entry.tool_name: entry.description for entry in manifest.exposure_manifest("authoring")}
+    assert "may carry a `schedule`" in described["trigger_declare"]
+    assert "refused and recorded" in described["trigger_declare"]
+    assert "carries a schedule admits no stimulus" in described["trigger_ingest"]
+    assert "beginning `sched-` is reserved" in described["trigger_ingest"]

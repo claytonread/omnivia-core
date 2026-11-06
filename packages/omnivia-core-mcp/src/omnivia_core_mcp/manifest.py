@@ -471,8 +471,10 @@ _AUTHORING_ADDITIONS: Final[tuple[ExposedOperation, ...]] = (
             "Admit one stimulus to a declared trigger, synchronously and once. Core "
             "records one observation of it with its delivery decision and a digest of "
             "its envelope; the envelope and its payload are never stored. Admission "
-            "starts no job or run. Writes. Takes an outer object with the operation "
-            "input under `input` and a caller-chosen `idempotency_key`."
+            "starts no job or run. A trigger that carries a schedule admits no stimulus, "
+            "and an event idempotency key beginning `sched-` is reserved for Core's "
+            "schedule dispatcher: both are refused. Writes. Takes an outer object with the "
+            "operation input under `input` and a caller-chosen `idempotency_key`."
         ),
     ),
     ExposedOperation(
