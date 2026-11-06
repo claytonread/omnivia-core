@@ -488,7 +488,8 @@ def _reference_resolve(
     """One document reference's current state for its viewer (R151.D13, F1).
 
     `revalidation` is the contract's `ReferenceRevalidation`. Only a `valid` answer
-    carries the file's media type and size; a refusal carries the reason alone.
+    carries the file's media type, size and stored safe name; a refusal carries the
+    reason alone, so a denied read never reveals a name (D13).
     """
     root = _blob_store(blobs_root)
     _require_conversation(connection, context, query["conversationId"])
@@ -513,11 +514,13 @@ def _reference_resolve(
         return {"revalidation": revalidation}
     revalidation["outcome"] = "valid"
     revalidation["sourceRevision"] = row.source_revision
-    return {
+    result: dict[str, Any] = {
         "revalidation": revalidation,
         "mediaType": evidence.media_type,
         "sizeBytes": evidence.content_length_bytes,
     }
+    _optional(result, "displayName", row.display_name)
+    return result
 
 
 def _message_page(

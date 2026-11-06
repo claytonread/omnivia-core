@@ -563,6 +563,13 @@
 #     D13's deleted, expired, revoked, another-revision and unsupported states
 #     are the existing closed `ReferenceFailureReason`. New $defs only, so every
 #     document that validated before still validates; no fixture moves.
+#   commands.schema.json#/$defs/StageAttachmentRequest.displayName and
+#     queries.schema.json#/$defs/ReferenceResolveResult.displayName -- R151.D13
+#     (F1-2, migration 0088): the stage request may name the file (1..1024
+#     characters, which the service sanitises to a base name of at most 120
+#     UTF-16 code units, set once), and a `valid` resolve returns that bounded
+#     safe name; an `invalid` one never does. Both optional, so every document
+#     that validated before still validates; no fixture moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -667,7 +674,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "14f012ff0e7c6b6e2750a7e8e20adea09a4f35f3109d8eeed7df79145369398f"
+    "e7f916f47d9213c26c1b8669f64dc67806423d4fad120eeb74e23ccd9eb8746e"
 )
 
 

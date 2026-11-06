@@ -11,12 +11,16 @@ and a refusal that says nothing about the file. Reuses the C7A/D7 harness: the
 from __future__ import annotations
 
 import json
+import sqlite3
+from pathlib import Path
 from typing import Any
 
 import pytest
 import test_application_audit_idempotency_migration as m1
 import test_chat_attachment_submission as sub
 import test_chat_attachments as att
+import test_chat_offline_queue as gb05
+import test_chat_text_transport_migration as t34
 import test_v06_5_s0_mutation_foundation as s0
 from omnivia_core_runtime.service.application import CHAT_FAMILY_PURPOSES
 from omnivia_core_runtime.service.chat_attachment_authority import (
@@ -24,8 +28,10 @@ from omnivia_core_runtime.service.chat_attachment_authority import (
     resolve_reference,
 )
 from omnivia_core_runtime.service.chat_query import resolve_chat_query
+from omnivia_core_runtime.service.chat_submit import _safe_display_name
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.storage import chat, chat_attachments
+from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from omnivia_core_runtime.workspace.blob_publication import blob_path
 from test_chat_attachments import _ref, _refused, _seed_file
 from test_chat_offline_queue import owned, seeded  # noqa: F401  (pytest fixtures)
@@ -285,3 +291,122 @@ def test_the_result_schema_refuses_file_facts_beside_a_refusal() -> None:
             {"revalidation": {"kind": "attachment", "referenceId": "file-x", "outcome": "valid"}},
         )
 
+
+
+# --- F1-2: the bounded safe name (0088) ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("given", "stored"),
+    [
+        ("plan.md", "plan.md"),
+        ("/Users/someone/Private/plan.md", "plan.md"),
+        ("C:\\Users\\someone\\plan.md", "plan.md"),
+        ("  notes\u202egpj.md\u0007\n", "notesgpj.md"),
+        ("\u2028\u200b", None),
+        ("folder/", None),
+        ("a" * 200, "a" * 117 + "..."),
+        ("\U0001f600" * 70, "\U0001f600" * 58 + "..."),
+    ],
+)
+def test_the_sanitiser_keeps_a_bounded_base_name_and_nothing_else(given: str, stored: str | None) -> None:
+    assert _safe_display_name(given) == stored
+    if stored is not None:
+        assert len(stored.encode("utf-16-le")) // 2 <= 120
+
+
+def _stage_named(service: Any, name: str, content: bytes, display_name: Any, **fields: Any) -> Any:
+    _seed_file(service, name, content, **fields)
+    return att._stage(service, name, command_id=f"cmd-stage-{name}", displayName=display_name)
+
+
+def test_a_staged_name_is_returned_only_while_the_read_authority_passes(svc: Any) -> None:
+    assert isinstance(_stage_named(svc, "file-named", b"named", "/home/me/Q3 plan.md"), SuccessResponseEnvelope)
+    revision = att._digest(b"named")
+    assert att._row(svc, "file-named").display_name == "Q3 plan.md"  # type: ignore[union-attr]
+    assert _resolved(svc, "file-named", revision)["displayName"] == "Q3 plan.md"
+
+    # The committed part never carries it, so nothing outside the read can show it.
+    assert isinstance(sub._submit(svc, [_ref("file-named", revision)]), SuccessResponseEnvelope)
+    payloads = [
+        json.loads(row[0])
+        for row in svc.connection.execute(
+            "SELECT payload_json FROM omnivia_chat_message_parts WHERE part_type = 'attachment'"
+        )
+    ]
+    assert payloads and all(set(payload) == {"attachmentReference", "mediaType", "sizeBytes"} for payload in payloads)
+
+    # Denied: a revoked file's answer is the reason alone.
+    att._tombstone(svc, "file-named")
+    assert _refusal(_resolved(svc, "file-named", revision)) == "permission_denied"
+    assert _refusal(_resolved(svc, "file-named", att._digest(b"other"))) == "permission_denied"
+
+
+def test_a_name_is_set_once_and_a_stage_without_one_has_none(svc: Any) -> None:
+    revision = _staged(svc, "file-unnamed", b"unnamed")
+    assert "displayName" not in _resolved(svc, "file-unnamed", revision)
+    assert isinstance(_stage_named(svc, "file-once", b"once", "first.txt"), SuccessResponseEnvelope)
+    assert isinstance(sub._remove(svc, "file-once", command_id="cmd-remove-once"), SuccessResponseEnvelope)
+    assert isinstance(
+        att._stage(svc, "file-once", command_id="cmd-restage-once", displayName="second.txt"), SuccessResponseEnvelope
+    )
+    assert att._row(svc, "file-once").display_name == "first.txt"  # type: ignore[union-attr]
+
+
+def test_the_stage_request_bounds_its_name_and_only_a_stage_may_state_one(svc: Any) -> None:
+    _refused(_stage_named(svc, "file-long", b"long", "a" * 1025), "invalid_request")
+    _refused(_stage_named(svc, "file-number", b"number", 7), "invalid_request")
+    _refused(_stage_named(svc, "file-empty", b"empty", ""), "invalid_request")
+    _staged(svc, "file-r", b"r")
+    _refused(att._remove(svc, "file-r", command_id="cmd-remove-r", displayName="r.txt"), "invalid_request")
+
+
+def test_0088_holds_the_name_bound_and_refuses_a_rename(svc: Any) -> None:
+    revision = _seed_file(svc, "file-raw", b"raw")
+    digest = att._digest(b"raw")
+    for unsafe in ("a/b.txt", "a\\b.txt", "x" * 121, "", "nul\x00.txt"):
+        with att._fenced(svc), pytest.raises(sqlite3.IntegrityError):
+            att._raw_stage(svc, "file-raw", revision=revision, digest=digest, display_name=unsafe)
+    with att._fenced(svc):
+        att._raw_stage(svc, "file-raw", revision=revision, digest=digest, display_name="raw.txt")
+    with att._fenced(svc), pytest.raises(sqlite3.IntegrityError, match="set once"):
+        svc.connection.execute(
+            "UPDATE omnivia_chat_staged_attachments SET display_name = 'renamed.txt' "
+            "WHERE attachment_reference_id = 'file-raw'"
+        )
+
+
+def test_0088_upgrades_an_existing_stage_with_no_name_and_it_still_resolves(tmp_path: Path) -> None:
+    path = tmp_path / "workspace-through-0087.sqlite"
+    materialise_phase0_baseline(path)
+    with m1.migration_catalogue_through(87):
+        m1.bootstrap_and_migrate(path, workspace_id=m1.WORKSPACE_ID)
+        holder = m1.take_ownership(path)
+        try:
+            service = att._service(holder)
+            gb05._seed_restart_workspace(holder)
+            revision = _seed_file(service, "file-before", b"staged at 0087")
+            with att._fenced(service):
+                att._raw_stage(service, "file-before", revision=revision, digest=att._digest(b"staged at 0087"))
+        finally:
+            holder.connection.close()
+
+    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [88]
+    upgraded = m1.take_ownership(path)
+    try:
+        service = att._service(upgraded)
+        assert att._row(service, "file-before").display_name is None  # type: ignore[union-attr]
+        assert _resolved(service, "file-before", revision) == {
+            "revalidation": {
+                "kind": "attachment",
+                "referenceId": "file-before",
+                "outcome": "valid",
+                "sourceRevision": revision,
+            },
+            "mediaType": "text/plain",
+            "sizeBytes": len(b"staged at 0087"),
+        }
+        assert isinstance(_stage_named(service, "file-after", b"after", "after.md"), SuccessResponseEnvelope)
+        assert _resolved(service, "file-after", att._digest(b"after"))["displayName"] == "after.md"
+    finally:
+        upgraded.connection.close()

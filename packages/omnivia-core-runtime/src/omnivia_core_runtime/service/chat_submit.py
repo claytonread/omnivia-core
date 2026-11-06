@@ -87,6 +87,7 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -4838,6 +4839,44 @@ _ATTACHMENT_DRAFT: Final = (
 )
 
 
+#: R151.D13 (0088): the longest stored display name, in UTF-16 code units -- Platform's
+#: own `CHAT_ATTACHMENT_NAME_MAX` -- and the longest one a request may state before it is
+#: cut to that (`StageAttachmentRequest.displayName.maxLength`).
+_DISPLAY_NAME_MAX_UTF16: Final = 120
+_DISPLAY_NAME_INPUT_MAX: Final = 1024
+#: Unicode categories a display name never keeps: controls, format characters (the
+#: bidirectional overrides among them), surrogates, and line and paragraph separators.
+_DISPLAY_NAME_DROPPED: Final = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _utf16_units(text: str) -> int:
+    return sum(2 if ord(character) > 0xFFFF else 1 for character in text)
+
+
+def _safe_display_name(value: str) -> str | None:
+    """The bounded safe name D13 stores, or `None` when nothing displayable is left.
+
+    The base name only (everything up to the last `/` or `\\` is dropped, so no path is
+    ever stored), without any control, format or separator character, trimmed, and cut on
+    a code-point boundary to at most 120 UTF-16 code units, ending `...` where it was cut:
+    Platform's own rule for the name it shows.
+    """
+    name = "".join(
+        character
+        for character in re.split(r"[/\\]", value)[-1]
+        if unicodedata.category(character) not in _DISPLAY_NAME_DROPPED
+    ).strip()
+    if _utf16_units(name) <= _DISPLAY_NAME_MAX_UTF16:
+        return name or None
+    kept, units = "", 0
+    for character in name:
+        units += _utf16_units(character)
+        if units > _DISPLAY_NAME_MAX_UTF16 - 3:
+            break
+        kept += character
+    return f"{kept}..."
+
+
 @dataclass(frozen=True, slots=True)
 class _AttachmentCommand:
     command_id: str
@@ -4846,17 +4885,29 @@ class _AttachmentCommand:
     actor_id: str
     attachment_reference_id: str
     draft_id: str | None
+    #: StageAttachment's sanitised `displayName`; `None` when none was stated or none is left.
+    display_name: str | None = None
 
 
-def _decode_attachment_command(command: Mapping[str, Any]) -> _AttachmentCommand:
+def _decode_attachment_command(
+    command: Mapping[str, Any], *, stage: bool
+) -> _AttachmentCommand:
     """Decode one `StageAttachmentRequest` or `RemoveStagedAttachmentRequest`.
 
-    The two share one closed field set, so one decode. Raw bytes, a path or a URL have
-    no field to arrive in: an unknown member is refused by name before any grant.
+    The two share one closed field set, so one decode; only a stage may also name the
+    file (`displayName`). Raw bytes, a path or a URL have no field to arrive in: an
+    unknown member is refused by name before any grant.
     """
-    unknown = sorted(set(command) - _ATTACHMENT_FIELDS)
+    fields = _ATTACHMENT_FIELDS | {"displayName"} if stage else _ATTACHMENT_FIELDS
+    unknown = sorted(set(command) - fields)
     if unknown:
         raise _invalid(unknown[0], "is not a field of this command")
+    display_name = command.get("displayName")
+    if display_name is not None and (
+        not isinstance(display_name, str)
+        or not 1 <= len(display_name) <= _DISPLAY_NAME_INPUT_MAX
+    ):
+        raise _invalid("displayName", "is not a name of 1 to 1024 characters")
     protocol_version = command.get("protocolVersion")
     if not isinstance(protocol_version, str):
         raise _invalid("protocolVersion", "is not this contract's wire version")
@@ -4873,6 +4924,7 @@ def _decode_attachment_command(command: Mapping[str, Any]) -> _AttachmentCommand
         actor_id=_identifier(command, "actorId"),
         attachment_reference_id=_identifier(command, "attachmentReferenceId"),
         draft_id=None if "draftId" not in command else _identifier(command, "draftId"),
+        display_name=None if display_name is None else _safe_display_name(display_name),
     )
 
 
@@ -4970,6 +5022,7 @@ def _stage_attachment(request: _AttachmentCommand, blobs_root: Path) -> ChatComm
                 source_revision=revision,
                 blob_content_digest=evidence.blob_content_digest,
                 staged_at_us=settlement.settled_at_us,
+                display_name=request.display_name,
             )
         else:
             if (
@@ -5738,7 +5791,9 @@ def resolve_chat_command(
         STAGE_ATTACHMENT_COMMAND,
         REMOVE_STAGED_ATTACHMENT_COMMAND,
     ):
-        attachment = _decode_attachment_command(request.command)
+        attachment = _decode_attachment_command(
+            request.command, stage=request.command_name == STAGE_ATTACHMENT_COMMAND
+        )
         if attachment.workspace_id != context.workspace_id:
             raise _invalid(
                 "workspaceId", "is not the workspace this request was authorized for"

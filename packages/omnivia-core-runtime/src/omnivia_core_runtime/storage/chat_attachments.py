@@ -59,7 +59,7 @@ _REFERENCE_KEYS: Final = frozenset({"kind", "referenceId", "sourceRevision"})
 _COLUMNS = (
     "workspace_id, conversation_id, actor_id, attachment_reference_id, draft_id, "
     "source_revision, blob_content_digest, state, version, staged_at_us, "
-    "updated_at_us, removed_at_us, bound_at_us, expired_at_us"
+    "updated_at_us, removed_at_us, bound_at_us, expired_at_us, display_name"
 )
 
 #: R151.D7 (0082): an `active` stage that is unbound and that no draft or waiting queue
@@ -95,6 +95,9 @@ class StagedAttachment:
     bound_at_us: int | None = None
     #: 0082: set when the expiry policy released this stage (unbound, unheld).
     expired_at_us: int | None = None
+    #: 0088: the bounded safe name the stage was given (R151.D13), set once; `None` when
+    #: none was, or for a row staged before 0088.
+    display_name: str | None = None
 
     @property
     def lifecycle(self) -> str:
@@ -337,11 +340,12 @@ def insert_staged_attachment(
     source_revision: str,
     blob_content_digest: str,
     staged_at_us: int,
+    display_name: str | None = None,
 ) -> None:
     """First staging of one reference by one actor in one conversation: active, version 1."""
     connection.execute(
         "INSERT INTO omnivia_chat_staged_attachments "
-        f"({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, NULL, NULL, NULL)",
+        f"({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, NULL, NULL, NULL, ?)",
         (
             workspace_id,
             conversation_id,
@@ -352,6 +356,7 @@ def insert_staged_attachment(
             blob_content_digest,
             staged_at_us,
             staged_at_us,
+            display_name,
         ),
     )
 

@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '14f012ff0e7c6b6e2750a7e8e20adea09a4f35f3109d8eeed7df79145369398f'
+RESOURCE_INVENTORY_DIGEST: Final[str] = 'e7f916f47d9213c26c1b8669f64dc67806423d4fad120eeb74e23ccd9eb8746e'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -4688,6 +4688,11 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                                 'sizeBytes',
                             ],
                         },
+                        {
+                            'required': [
+                                'displayName',
+                            ],
+                        },
                     ],
                 },
             },
@@ -4709,6 +4714,12 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 ],
             },
             'properties': {
+                'displayName': {
+                    'maxLength': 120,
+                    'minLength': 1,
+                    'pattern': '^[^/\\\\\\u0000-\\u001f\\u007f\\u2028\\u2029]+$(?![\\s\\S])',
+                    'type': 'string',
+                },
                 'mediaType': {
                     'enum': [
                         'text/plain',
