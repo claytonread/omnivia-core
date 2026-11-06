@@ -757,7 +757,7 @@ def test_0089_upgrades_a_0088_workspace_and_a_session_then_starts(tmp_path: Path
         finally:
             holder.connection.close()
 
-    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [89]
+    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [89, 90]
     upgraded = m1.take_ownership(path)
     try:
         assert _read(upgraded) == {"found": False}

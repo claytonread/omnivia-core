@@ -49,7 +49,7 @@ from omnivia_core_runtime.storage.runtime_effect_head import (
 MIGRATION_VERSION = 90
 MIGRATION_NAME = "0090_runtime_effect_guards_and_attempt_latches.sql"
 #: The last migration before the guards existed.
-PRE_GUARD_VERSION = 88
+PRE_GUARD_VERSION = 89
 WORKSPACE_ID = m18.WORKSPACE_ID
 BASE_US = m18.BASE_US
 MS = l2a.MS
