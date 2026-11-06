@@ -595,6 +595,11 @@
 #     the turn (spec §1 item 2, §5.2). New $defs and two new registry members
 #     only, so every document that validated before still validates; no fixture
 #     moves.
+#   queries.schema.json#/$defs/AttachmentAvailability -- R151.D13's split
+#     carried into the list (description only): `revoked` is now a file the
+#     actor's evidence-label grant no longer admits (send admission refuses it
+#     too), and a tombstoned source is `not_found`, D13's deleted. The
+#     vocabulary is unchanged, so every document still validates.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -699,7 +704,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "75685f8d7082e02ce9e5095b525932704d828c9b0a6787a0911c02c7d763a615"
+    "a79c41b20b7fa9ce58dbebf763338cab300f211eaa66bcc7489a0eff1615a198"
 )
 
 

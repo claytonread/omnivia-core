@@ -214,7 +214,7 @@
     },
     "AttachmentAvailability": {
       "title": "AttachmentAvailability",
-      "description": "R151.D7: whether a staged file can still be sent, from a current check at read time. `available`; `removed` or `expired`, its lifecycle; `revoked`, its source was tombstoned; `not_found`, Core no longer holds verified bytes at the staged revision (the evidence is gone or moved revision, its ancestry or integrity fails, or the bytes are absent). The list is scoped to the authenticated actor's own stages, so a file the caller may not see is never listed and there is no access-denied answer.",
+      "description": "R151.D7: whether a staged file can still be sent, from a current check at read time. `available`; `removed` or `expired`, its lifecycle; `revoked` (R151.D13), the actor's evidence-label grant no longer admits it, which is also why SubmitMessage and EnqueueMessage refuse it (`conflict`) and ReferenceResolveQuery answers `permission_denied`; `not_found`, Core no longer holds verified bytes at the staged revision (the evidence is gone or moved revision, its source was tombstoned -- D13's deleted --, its ancestry or integrity fails, or the bytes are absent). The list is scoped to the authenticated actor's own stages, so a file the caller did not stage is never listed.",
       "enum": ["available", "removed", "expired", "revoked", "not_found"]
     },
     "AttachmentListQuery": {
