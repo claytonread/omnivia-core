@@ -3913,8 +3913,9 @@ export interface ChatDraftResult {
  * second, drifting copy. The runtime validates `query` against the exact Chat Contract
  * definition `query_name` selects and refuses a name that does not match its document. This is
  * deliberately not a generic query operation: a name outside the enumeration is not a query this
- * boundary serves at any version, and no query carries a SQL fragment, an offset or a table
- * name. Workspace-scoped through the request envelope's selected workspace, so this payload
+ * boundary serves at any version, and no query carries a SQL fragment, a row offset or a table
+ * name (`ReferenceReadQuery`'s `offset` is a byte position within one file, not a position in a
+ * list). Workspace-scoped through the request envelope's selected workspace, so this payload
  * never carries a second, independent workspace identifier.
  */
 export interface ChatQueryInput {

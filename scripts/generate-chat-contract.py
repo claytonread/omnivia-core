@@ -572,12 +572,12 @@
 #     safe name; an `invalid` one never does. Both optional, so every document
 #     that validated before still validates; no fixture moves.
 #   queries.schema.json#/$defs/ReferenceReadQuery and ReferenceReadResult --
-#     R151.D13 (F1-3): a bounded byte range (at most 1 MiB, Core's own capture
-#     limit) of one text or Markdown attachment at its pinned revision, joining
-#     chat.query's closed list, revalidated at every read with
-#     ReferenceResolveQuery's authority; a `valid` result carries the range as
-#     base64, an `invalid` one nothing about the file. New $defs only; no
-#     fixture moves.
+#     R151.D13 (F1-3): a bounded byte range (at most 1 MiB per read; a larger
+#     file is read in several ranges) of one text or Markdown attachment at
+#     its pinned revision, joining chat.query's closed list, revalidated at
+#     every read with ReferenceResolveQuery's authority; a `valid` result
+#     carries the range as base64, an `invalid` one nothing about the file.
+#     New $defs only; no fixture moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -682,7 +682,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "953459c973ea842b604abc5909b8e414a1379d48541e25ae387238ba8dc21432"
+    "e80fdb32e1c284f6ae2e03a1b548f91dd9d87d922a76c9fadb88a7df14b629f3"
 )
 
 

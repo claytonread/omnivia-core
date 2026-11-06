@@ -520,3 +520,17 @@ def test_an_object_altered_in_place_never_resolves_valid_with_its_name(svc: Any)
 def test_a_read_refuses_a_type_the_viewer_does_not_read(svc: Any) -> None:
     revision = _staged(svc, "file-image", b"\x89PNG....", media_type="image/png")
     assert _refusal(_read(svc, "file-image", revision, 0, 5)) == "target_incompatible"
+
+
+_CONTRACTS = Path(__file__).resolve().parents[5] / "contracts"
+
+
+def test_the_contract_texts_state_the_read_bounds_truthfully() -> None:
+    """ReferenceReadQuery carries a byte `offset`, and 1 MiB bounds one read, not a file."""
+    envelope = json.loads((_CONTRACTS / "application/v1/schemas/chat.schema.json").read_text(encoding="utf-8"))
+    description = envelope["$defs"]["ChatQueryInput"]["description"]
+    assert "an offset" not in description and "`offset` is a byte position" in description
+    queries = json.loads((_CONTRACTS / "chat/v1/schemas/queries.schema.json").read_text(encoding="utf-8"))
+    length = queries["$defs"]["ReferenceReadQuery"]["properties"]["length"]
+    assert length["maximum"] == 1024 * 1024
+    assert "capture limit" not in length["description"] and "several ranges" in length["description"]

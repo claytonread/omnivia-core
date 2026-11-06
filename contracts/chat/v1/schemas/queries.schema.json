@@ -330,7 +330,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 1048576,
-          "description": "At most 1 MiB, Core's own capture limit, so one read can cover any text file Core captured; its base64 fits one bounded reply."
+          "description": "At most 1 MiB per read, so its base64 fits one bounded reply; a larger file (StageAttachment admits text up to 25 MiB) is read in several ranges."
         }
       }
     },
