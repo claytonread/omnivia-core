@@ -2,7 +2,8 @@
 
 `chat.query` serves exactly `BranchListQuery`, `DescendantsQuery`,
 `ConversationListQuery`, `AttachmentListQuery` (R151.D7), `MessagePageQuery`
-(R151.L8), and `ReferenceResolveQuery` and `ReferenceReadQuery` (R151.D13), the reads the hosted UI needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
+(R151.L8), `ReferenceResolveQuery` and `ReferenceReadQuery` (R151.D13), and
+`VoiceSessionQuery` (R151.D14, V1-3c), the reads the hosted UI needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
 a closed enumeration and carries its Chat Contract document opaquely, so everything
 that decides a request lives here and is checked in this order, before any storage
 read: the document against the *exact* Chat Contract definition the name selects
@@ -66,6 +67,7 @@ from omnivia_core_runtime.service.chat_snapshot import (
     message_document,
     timestamp,
 )
+from omnivia_core_runtime.service.chat_voice_session import live_voice_session
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.service.pagination import (
     PROCESS_CONTINUATION_TOKENS,
@@ -102,6 +104,7 @@ ATTACHMENT_LIST_QUERY: Final = "AttachmentListQuery"
 MESSAGE_PAGE_QUERY: Final = "MessagePageQuery"
 REFERENCE_RESOLVE_QUERY: Final = "ReferenceResolveQuery"
 REFERENCE_READ_QUERY: Final = "ReferenceReadQuery"
+VOICE_SESSION_QUERY: Final = "VoiceSessionQuery"
 
 _TOKEN_VERSION: Final = 1
 _TOKEN_KEYS: Final = frozenset({"a", "c", "v"})
@@ -665,6 +668,23 @@ def _message_page(
     return result
 
 
+def _voice_session(
+    connection: sqlite3.Connection,
+    query: Mapping[str, Any],
+    context: OperationContext,
+    tokens: ContinuationTokenCodec,
+) -> dict[str, Any]:
+    """The actor's live voice session in an accessible Conversation (R151.D14, V1-3c)."""
+    _require_conversation(connection, context, query["conversationId"])
+    session = live_voice_session(
+        connection,
+        workspace_id=context.workspace_id,
+        actor_id=context.principal,
+        conversation_id=query["conversationId"],
+    )
+    return {"found": False} if session is None else {"found": True, "session": session}
+
+
 _READS: Final[Mapping[str, Callable[..., dict[str, Any]]]] = {
     BRANCH_LIST_QUERY: _branch_list,
     DESCENDANTS_QUERY: _descendants,
@@ -673,6 +693,7 @@ _READS: Final[Mapping[str, Callable[..., dict[str, Any]]]] = {
     MESSAGE_PAGE_QUERY: _message_page,
     REFERENCE_RESOLVE_QUERY: _reference_resolve,
     REFERENCE_READ_QUERY: _reference_read,
+    VOICE_SESSION_QUERY: _voice_session,
 }
 #: The reads that check files against the service's blob store.
 _BLOB_READS: Final = frozenset({_attachment_list, _reference_resolve, _reference_read})

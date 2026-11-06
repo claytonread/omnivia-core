@@ -577,6 +577,18 @@
 #     ReferenceResolveQuery's authority; a `valid` result carries the range as
 #     base64, an `invalid` one nothing about the file. New $defs only; no
 #     fixture moves.
+#   commands.schema.json StartVoiceSessionRequest, VoiceSessionFact and
+#     ReportVoiceSessionFactRequest, queries.schema.json VoiceSessionState,
+#     VoiceSession, VoiceSessionQuery and VoiceSessionResult, and common.schema.json
+#     VoiceSessionId, VoiceSessionInterruption and VoiceSessionFailure -- R151.D14
+#     (V1-3c, owner answer A6, 6 November 2026: Core owns voice session semantics,
+#     Platform owns capture and presentation; migration 0089). `StartVoiceSession`
+#     and `ReportVoiceSessionFact` join the closed `ChatCommandName`, and
+#     `VoiceSessionQuery` joins chat.query's closed list. A session is pinned to one
+#     Conversation and branch, and only Platform's acknowledged facts move it through
+#     the closed transition table `VoiceSessionFact` states. New $defs and two new
+#     registry members only, so every document that validated before still
+#     validates; no fixture moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -681,7 +693,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "3f97879764ae07cf1cc0a7c3ad6d305238bf7af77dcafc86d2b464fe886f4e73"
+    "3e3c92d7b7ae9cd4cf8fab57b0dd3602b33da20612c3b5031500fed5b27889bf"
 )
 
 
@@ -949,6 +961,10 @@ VALIDATION_ROOTS: dict[str, str] = {
     "ProviderInvocationRequest": "provider.schema.json#/$defs/ProviderInvocationRequest",
     "ResnapshotResponse": "events.schema.json#/$defs/ResnapshotResponse",
     "SubmitSteeringInputRequest": "commands.schema.json#/$defs/SubmitSteeringInputRequest",
+    "StartVoiceSessionRequest": "commands.schema.json#/$defs/StartVoiceSessionRequest",
+    "ReportVoiceSessionFactRequest": "commands.schema.json#/$defs/ReportVoiceSessionFactRequest",
+    "VoiceSessionQuery": "queries.schema.json#/$defs/VoiceSessionQuery",
+    "VoiceSessionResult": "queries.schema.json#/$defs/VoiceSessionResult",
 }
 
 #: Keywords that assert nothing about an instance. They are dropped, so the

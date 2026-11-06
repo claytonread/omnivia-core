@@ -113,6 +113,7 @@ __all__ = [
     "validate_direction_content",
     "validate_direction_content_hash",
     "validate_submit_steering_input_request",
+    "validate_voice_session_command",
 ]
 
 class ChatContractDecodeError(ValueError):
@@ -296,7 +297,7 @@ def validate_direction(document: Mapping[str, Any]) -> None:
         )
 
 
-#: The seven Chat Contract v1 reads the Application `chat.query` operation
+#: The eight Chat Contract v1 reads the Application `chat.query` operation
 #: serves, each mapped to its query and result validation roots. Closed on
 #: purpose: a name outside it is not a read this codec will validate.
 _CHAT_QUERY_ROOTS: Final[Mapping[str, tuple[str, str]]] = {
@@ -307,6 +308,7 @@ _CHAT_QUERY_ROOTS: Final[Mapping[str, tuple[str, str]]] = {
     "MessagePageQuery": ("MessagePageQuery", "MessagePageResult"),
     "ReferenceResolveQuery": ("ReferenceResolveQuery", "ReferenceResolveResult"),
     "ReferenceReadQuery": ("ReferenceReadQuery", "ReferenceReadResult"),
+    "VoiceSessionQuery": ("VoiceSessionQuery", "VoiceSessionResult"),
 }
 CHAT_QUERY_NAMES: Final[frozenset[str]] = frozenset(_CHAT_QUERY_ROOTS)
 
@@ -327,6 +329,21 @@ def validate_chat_query(name: str, document: Mapping[str, Any]) -> None:
 def validate_chat_query_result(name: str, document: Mapping[str, Any]) -> None:
     """Refuse a result document that is not exactly the result of the query ``name``."""
     root = _chat_query_root(name, 1)
+    _require_governed_emission(document, RECORD_VALIDATION_REFS[root], root)
+
+
+#: The two voice-session commands (R151.D14, V1-3c), each mapped to its request root.
+_VOICE_SESSION_COMMAND_ROOTS: Final[Mapping[str, str]] = {
+    "StartVoiceSession": "StartVoiceSessionRequest",
+    "ReportVoiceSessionFact": "ReportVoiceSessionFactRequest",
+}
+
+
+def validate_voice_session_command(name: str, document: Mapping[str, Any]) -> None:
+    """Refuse a document that is not exactly the Chat Contract v1 voice-session command ``name``."""
+    root = _VOICE_SESSION_COMMAND_ROOTS.get(name)
+    if root is None:
+        raise ChatContractDecodeError("command_name", "is not a voice-session command")
     _require_governed_emission(document, RECORD_VALIDATION_REFS[root], root)
 
 

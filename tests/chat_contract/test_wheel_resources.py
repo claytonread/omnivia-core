@@ -206,7 +206,8 @@ def test_the_installed_package_reports_the_governed_contract_identity(
     assert installed_report["approval_id"] == "GOV-CHAT-RUNTIME-CONTRACT-V1-APPROVAL-001"
     # 30 -> 32: C8's ReviewDecision and SubmitHumanInput; 33: SetMessageFeedback.
     # Proved out of the INSTALLED artifact rather than the source tree.
-    assert installed_report["command_count"] == 35  # + ResumeQueue (R151.D3) + RevokeToolReview (D6)
+    # + ResumeQueue (R151.D3) + RevokeToolReview (D6) + the two voice-session commands (V1-3c)
+    assert installed_report["command_count"] == 37
 
 
 def test_the_packaged_schemas_import_from_the_installed_artifact(

@@ -72,10 +72,10 @@ def test_a_0078_workspace_with_lineage_reaches_0079_and_then_refuses_an_unfenced
     # that was head when this was written silently stops proving the upgrade path, so it is
     # advanced with each new migration (0084 continued settlement, 0085 provider usage,
     # 0086 the attempt/turn Run link, 0087 review provenance and revocation, 0088 the
-    # staged attachment's display name).
+    # staged attachment's display name, 0089 the voice session).
     assert [
         migration.version for migration in t34.apply_remaining_migrations(path)
-    ] == [79, 80, 81, 82, 83, 84, 85, 86, 87, 88]
+    ] == [79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89]
     # Before ownership is taken: an owned connection holds the file's lock.
     with pytest.raises(sqlite3.Error, match="no such function|unguarded INSERT"):
         _external_insert(path, "job-after-external")
