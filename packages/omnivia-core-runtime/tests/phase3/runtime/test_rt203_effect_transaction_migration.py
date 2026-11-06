@@ -87,11 +87,17 @@ MIGRATION_STATEMENTS = tuple(split_sql_statements(MIGRATION.sql))
 
 
 @pytest.fixture
-def migrated(tmp_path: Path) -> Path:
+def migrated(tmp_path: Path) -> Iterator[Path]:
+    """A workspace at 0023: these are 0023's own rules, on 0023's own schema.
+
+    0090 adds guards that refuse some of the raw rows seeded here (a receipt with no
+    issue record, a second answer). Its own tests prove those guards at head.
+    """
     path = tmp_path / "workspace.sqlite"
     materialise_phase0_baseline(path)
-    m1.bootstrap_and_migrate(path)
-    return path
+    with m1.migration_catalogue_through(MIGRATION_VERSION):
+        m1.bootstrap_and_migrate(path)
+        yield path
 
 
 @pytest.fixture

@@ -97,6 +97,22 @@ def owned(tmp_path: Path) -> Iterator[m1.Owned]:
     holder.connection.close()
 
 
+@pytest.fixture
+def pre_guard(tmp_path: Path) -> Iterator[m1.Owned]:
+    """A workspace from before 0090, which still admits the raw rows its guards refuse.
+
+    The writer's own guards must hold there too, so the tests that reach them through
+    such a row run here; 0090's tests prove the schema now refuses the row itself.
+    """
+    path = tmp_path / "workspace.sqlite"
+    materialise_phase0_baseline(path)
+    with m1.migration_catalogue_through(88):
+        m1.bootstrap_and_migrate(path)
+        holder = m1.take_ownership(path)
+        yield holder
+        holder.connection.close()
+
+
 # --- seeding -------------------------------------------------------------------------
 
 
@@ -489,9 +505,8 @@ def test_a_receipt_needs_an_issued_intent_and_is_retained_once(owned: m1.Owned) 
     assert count(owned.connection, m23.RECEIPTS) == 1
 
 
-def test_not_committed_is_written_only_for_an_intent_never_issued(
-    owned: m1.Owned,
-) -> None:
+def test_not_committed_is_written_only_for_an_intent_never_issued(pre_guard: m1.Owned) -> None:
+    owned = pre_guard
     seed(owned)
     for n in (1, 2, 3):
         declare(owned, n)
@@ -672,7 +687,8 @@ def test_every_not_committed_head_is_terminal_and_never_dispatchable(
     assert action_state(owned.connection, 99) is None
 
 
-def test_a_receipt_with_no_settlement_is_never_dispatchable(owned: m1.Owned) -> None:
+def test_a_receipt_with_no_settlement_is_never_dispatchable(pre_guard: m1.Owned) -> None:
+    owned = pre_guard
     seed(owned)
     declare(owned)
     # 0023 admits a receipt with no issue record; this writer never writes one.

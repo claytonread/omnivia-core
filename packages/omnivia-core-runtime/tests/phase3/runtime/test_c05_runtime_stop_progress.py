@@ -91,6 +91,22 @@ def owned(tmp_path: Path) -> Iterator[m1.Owned]:
     holder.connection.close()
 
 
+@pytest.fixture
+def pre_guard(tmp_path: Path) -> Iterator[m1.Owned]:
+    """A workspace from before 0090, which still admits the raw rows its guards refuse.
+
+    0090 refuses a second link out of one settlement, but the reader must still refuse
+    to choose between the arms of one written before it.
+    """
+    path = tmp_path / "workspace.sqlite"
+    materialise_phase0_baseline(path)
+    with m1.migration_catalogue_through(88):
+        m1.bootstrap_and_migrate(path)
+        holder = m1.take_ownership(path)
+        yield holder
+        holder.connection.close()
+
+
 # --- seeding -------------------------------------------------------------------------
 
 
@@ -329,15 +345,19 @@ def test_a_chain_of_two_links_reaches_the_last_answer(owned: m1.Owned) -> None:
     assert head.effect_settlement_id == "effect-settlement-0003"
 
 
-def test_two_contradictory_links_from_one_settlement_branch(owned: m1.Owned) -> None:
+def test_two_contradictory_links_from_one_settlement_branch(
+    pre_guard: m1.Owned,
+) -> None:
     """Two reconcilers disagree, and neither answer is published as the head.
 
     0024 puts uniqueness on the resulting side alone, so one `unknown` settlement may
-    be superseded twice. `NOT_APPLIED` at `BASE_US + 6` and `APPLIED` at
+    be superseded twice -- 0090 now refuses that, so this is a pre-0090 workspace,
+    whose history the reader must still read. `NOT_APPLIED` at `BASE_US + 6` and `APPLIED` at
     `BASE_US + 8` are two claims about whether a real external effect happened, and
     the later instant is not evidence about which is true -- so the assertions below
     insist not merely on a refusal, but that the later arm was not chosen.
     """
+    owned = pre_guard
     m24.seed_not_applied_result(owned)
     reconcile(owned)
     with guarded(owned):

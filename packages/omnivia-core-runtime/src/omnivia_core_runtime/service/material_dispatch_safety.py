@@ -82,22 +82,28 @@ COMMIT_OUTCOMES: Final = frozenset({COMMIT_COMMITTED, COMMIT_FAILED, COMMIT_UNCE
 #: `issued_unknown`     the effect may have reached the world; reconciliation is owed
 #: `settled_applied`    the effect is verified applied and settled
 #: `proved_not_applied` the effect is proved never to have reached the world
+#: `settled_not_applied` settled `not_committed` for good: terminal, never dispatched
+#:                      again. Governed actions read every `not_committed` head this
+#:                      way -- declined, expired or proven absent -- because an action
+#:                      is never re-issued under the same intent; a retry is a new one.
 EFFECT_PREDECLARED: Final = "predeclared"
 EFFECT_ISSUED_UNKNOWN: Final = "issued_unknown"
 EFFECT_SETTLED_APPLIED: Final = "settled_applied"
 EFFECT_PROVED_NOT_APPLIED: Final = "proved_not_applied"
+EFFECT_SETTLED_NOT_APPLIED: Final = "settled_not_applied"
 EFFECT_STATES: Final = frozenset(
     {
         EFFECT_PREDECLARED,
         EFFECT_ISSUED_UNKNOWN,
         EFFECT_SETTLED_APPLIED,
         EFFECT_PROVED_NOT_APPLIED,
+        EFFECT_SETTLED_NOT_APPLIED,
     }
 )
 
 #: The only states a *new* material dispatch may start from. `issued_unknown` is
-#: absent by design -- that is the poison case -- and so is `settled_applied`,
-#: which is an answer already given.
+#: absent by design -- that is the poison case -- and so are `settled_applied` and
+#: `settled_not_applied`, which are answers already given.
 DISPATCHABLE_EFFECT_STATES: Final = frozenset(
     {EFFECT_PREDECLARED, EFFECT_PROVED_NOT_APPLIED}
 )
@@ -589,6 +595,7 @@ __all__ = [
     "EFFECT_PREDECLARED",
     "EFFECT_PROVED_NOT_APPLIED",
     "EFFECT_SETTLED_APPLIED",
+    "EFFECT_SETTLED_NOT_APPLIED",
     "EFFECT_STATES",
     "JOURNAL_PHASE_INTENT",
     "JOURNAL_PHASE_RECEIPT",
