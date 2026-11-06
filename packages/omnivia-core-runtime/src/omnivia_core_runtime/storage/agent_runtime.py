@@ -3,7 +3,9 @@
 Storage primitives for `Run`, `RunStep`, `Attempt`, `Wait`, `RuntimeEvent` (migration
 0018), `Artifact`, `EvidenceItem` and `CleanupReceipt` (migration 0019),
 `PolicySnapshot` and `BudgetSnapshot` (migration 0021), `Approval` and
-`CapabilityGrant` (migration 0022), and nothing above them. There is
+`CapabilityGrant` (migration 0022), the effect ledger's writes (migrations 0023 and
+0024: declare, issue as `unknown`, retain a receipt, settle as never issued, link
+`APPLIED`), and nothing above them. There is
 no command envelope, no `ResolveWait` handling, no admission decision and no status
 machine here: RT-104 owns the command/event-append transaction, and this module gives it
 the writes and reads to build one out of.
@@ -94,6 +96,9 @@ from typing import Any, Final
 
 from omnivia_core.contracts.v1 import (
     ATTEMPT_STATUS_RUNNING,
+    EFFECT_OUTCOME_COMMITTED,
+    EFFECT_OUTCOME_NOT_COMMITTED,
+    EFFECT_OUTCOME_UNKNOWN,
     RUN_TERMINAL_STATUSES,
     WAIT_STATUS_PENDING,
     ApiError,
@@ -105,6 +110,8 @@ from omnivia_core.contracts.v1 import (
     CleanupReceipt,
     ContractDecodeError,
     ContractSemanticError,
+    EffectIntent,
+    EffectReceipt,
     EvidenceItem,
     ExternalReference,
     PolicySnapshot,
@@ -117,14 +124,25 @@ from omnivia_core.contracts.v1 import (
     validate_budget_snapshot,
     validate_budget_snapshot_progression,
     validate_capability_grant,
+    validate_effect_intent,
+    validate_effect_receipt,
     validate_policy_snapshot,
     validate_policy_snapshot_progression,
 )
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.runtime_effect_head import (
+    EFFECT_HEAD_UNRESOLVED,
+    read_effect_head,
+)
 
 _STEP_STATUS_WAITING: Final = "waiting"
+
+#: The reasons this module's own effect settlements are recorded under: issued (the
+#: `unknown` written before dispatch) and committed from a retained receipt.
+_REASON_EFFECT_ISSUED: Final = "effect.issued"
+_REASON_RECEIPT_OBSERVED: Final = "effect.receipt_observed"
 _ATTEMPT_STATUS_FAILED: Final = "failed"
 
 #: The correlation kind a canonical run's durable job is recorded under. Correlation
@@ -1047,6 +1065,297 @@ class RuntimeWriter:
             ),
         )
 
+    def declare_effect_intent(self, intent: EffectIntent) -> None:
+        """Declare one effect before anything acts on it: the predeclaration.
+
+        0023 refuses an intent unless its run is running, its attempt is open and
+        its grant was issued to the same run. Whether that grant grants this
+        capability is the contract validator's, checked here against the stored
+        grant before the statement is issued.
+        """
+        grant = read_capability_grant(
+            self.connection,
+            workspace_id=self.workspace_id,
+            capability_grant_id=intent.capability_grant_id,
+        )
+        validate_effect_intent(
+            intent,
+            run_id=intent.run_id,
+            workspace_id=self.workspace_id,
+            grants=() if grant is None else (grant.grant,),
+        )
+        self.connection.execute(
+            "INSERT INTO omnivia_runtime_effect_intents "
+            "(workspace_id, effect_intent_id, run_id, run_step_id, attempt_id, "
+            "capability_id, capability_grant_id, effect_kind, idempotency_key, "
+            "request_digest, declared_at_us) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.workspace_id,
+                intent.effect_intent_id,
+                intent.run_id,
+                intent.run_step_id,
+                intent.attempt_id,
+                intent.capability_id,
+                intent.capability_grant_id,
+                intent.effect_kind,
+                intent.idempotency_key,
+                intent.request_digest,
+                _instant_us(intent.declared_at),
+            ),
+        )
+
+    def issue_effect(
+        self,
+        *,
+        effect_intent_id: str,
+        effect_settlement_id: str,
+        issued_at_us: int,
+        audit_ref: str,
+    ) -> None:
+        """Mark one predeclared intent issued, by appending its `unknown` settlement.
+
+        The compare-and-set from predeclared to issued: one statement that appends
+        only while the intent carries no settlement and no receipt, so an intent is
+        issued at most once and never after it was settled as not issued.
+
+        Nothing may be dispatched until the transaction this lands in has
+        committed. The standalone :func:`issue_effect` is the dispatch path: it
+        refuses a caller's transaction and commits before it returns.
+        """
+        self._append_first_settlement(
+            effect_intent_id=effect_intent_id,
+            effect_settlement_id=effect_settlement_id,
+            outcome=EFFECT_OUTCOME_UNKNOWN,
+            settled_at_us=issued_at_us,
+            reason=_REASON_EFFECT_ISSUED,
+            audit_ref=audit_ref,
+        )
+
+    def settle_effect_not_issued(
+        self,
+        *,
+        effect_intent_id: str,
+        effect_settlement_id: str,
+        settled_at_us: int,
+        reason: str,
+        audit_ref: str,
+    ) -> None:
+        """Settle one intent that was never issued as `not_committed` (declined or expired).
+
+        The same compare-and-set as :meth:`issue_effect`, so it is refused once the
+        intent was issued (that would be a second, unlinked settlement) and refused
+        over a retained receipt.
+        """
+        self._append_first_settlement(
+            effect_intent_id=effect_intent_id,
+            effect_settlement_id=effect_settlement_id,
+            outcome=EFFECT_OUTCOME_NOT_COMMITTED,
+            settled_at_us=settled_at_us,
+            reason=reason,
+            audit_ref=audit_ref,
+        )
+
+    def retain_effect_receipt(self, receipt: EffectReceipt) -> None:
+        """Retain the one observation of an issued effect.
+
+        Refused unless the intent was issued (it carries an `unknown` settlement),
+        and refused when the intent already has a receipt: one receipt per intent.
+        """
+        intent = read_effect_intent(
+            self.connection,
+            workspace_id=self.workspace_id,
+            effect_intent_id=receipt.effect_intent_id,
+        )
+        validate_effect_receipt(
+            receipt,
+            run_id=receipt.run_id,
+            workspace_id=self.workspace_id,
+            intents=() if intent is None else (intent,),
+        )
+        facts = (self.workspace_id, receipt.effect_intent_id)
+        if not self._exists(
+            "SELECT 1 FROM omnivia_runtime_effect_settlements WHERE workspace_id = ? "
+            "AND effect_intent_id = ? AND outcome = 'unknown'",
+            facts,
+        ):
+            raise StorageError(
+                f"effect intent {receipt.effect_intent_id!r} was never issued; a "
+                "receipt is retained only for an issued effect"
+            )
+        if self._exists(
+            "SELECT 1 FROM omnivia_runtime_effect_receipts "
+            "WHERE workspace_id = ? AND effect_intent_id = ?",
+            facts,
+        ):
+            raise StorageError(
+                f"effect intent {receipt.effect_intent_id!r} already has a receipt; "
+                "an intent retains one receipt"
+            )
+        reference: tuple[str | None, str | None, int | None] = (None, None, None)
+        if receipt.external_reference is not None:
+            reference = _stored_document(receipt.external_reference.to_wire())
+        self.connection.execute(
+            "INSERT INTO omnivia_runtime_effect_receipts "
+            "(workspace_id, effect_receipt_id, run_id, effect_intent_id, "
+            "observed_at_us, response_digest, external_reference_json, "
+            "external_reference_digest, external_reference_byte_length) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.workspace_id,
+                receipt.effect_receipt_id,
+                receipt.run_id,
+                receipt.effect_intent_id,
+                _instant_us(receipt.observed_at),
+                receipt.response_digest,
+                *reference,
+            ),
+        )
+
+    def link_effect_applied(
+        self,
+        *,
+        effect_intent_id: str,
+        effect_settlement_id: str,
+        effect_reconciliation_id: str,
+        reconciled_at_us: int,
+        reconciled_by: str,
+        audit_ref: str,
+    ) -> None:
+        """Settle one issued effect `committed` from its retained receipt, via 0024.
+
+        The receipt is read, never supplied, and so is the source: the intent's
+        current head, which must be its one unresolved `unknown` settlement. A
+        branched, settled or never-issued intent is refused, and so is an issued
+        one with no receipt -- it stays `unknown`.
+        """
+        intent = read_effect_intent(
+            self.connection,
+            workspace_id=self.workspace_id,
+            effect_intent_id=effect_intent_id,
+        )
+        if intent is None:
+            raise StorageError(
+                f"effect intent {effect_intent_id!r} is not declared in this workspace"
+            )
+        head = read_effect_head(
+            self.connection,
+            workspace_id=self.workspace_id,
+            effect_intent_id=effect_intent_id,
+        )
+        if (
+            head.resolution != EFFECT_HEAD_UNRESOLVED
+            or head.outcome != EFFECT_OUTCOME_UNKNOWN
+            or head.effect_settlement_id is None
+        ):
+            raise StorageError(
+                f"effect intent {effect_intent_id!r} reads {head.resolution} "
+                f"({head.outcome}); only an issued, unresolved effect is linked APPLIED"
+            )
+        receipts = self.connection.execute(
+            "SELECT effect_receipt_id FROM omnivia_runtime_effect_receipts "
+            "WHERE workspace_id = ? AND effect_intent_id = ?",
+            (self.workspace_id, effect_intent_id),
+        ).fetchall()
+        if len(receipts) != 1:
+            raise StorageError(
+                f"effect intent {effect_intent_id!r} retains {len(receipts)} receipts; "
+                "committed is reached only from exactly one, and without one it "
+                "stays unknown"
+            )
+        receipt_id = str(receipts[0][0])
+        self.connection.execute(
+            "INSERT INTO omnivia_runtime_effect_settlements "
+            "(workspace_id, effect_settlement_id, run_id, effect_intent_id, outcome, "
+            "effect_receipt_id, settled_at_us, reason, audit_ref) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.workspace_id,
+                effect_settlement_id,
+                intent.run_id,
+                effect_intent_id,
+                EFFECT_OUTCOME_COMMITTED,
+                receipt_id,
+                reconciled_at_us,
+                _REASON_RECEIPT_OBSERVED,
+                audit_ref,
+            ),
+        )
+        self.connection.execute(
+            "INSERT INTO omnivia_runtime_effect_reconciliations "
+            "(workspace_id, effect_reconciliation_id, run_id, effect_intent_id, "
+            "source_effect_settlement_id, outcome, effect_receipt_id, "
+            "resulting_effect_settlement_id, reconciled_at_us, reconciled_by, "
+            "audit_ref) VALUES (?, ?, ?, ?, ?, 'APPLIED', ?, ?, ?, ?, ?)",
+            (
+                self.workspace_id,
+                effect_reconciliation_id,
+                intent.run_id,
+                effect_intent_id,
+                head.effect_settlement_id,
+                receipt_id,
+                effect_settlement_id,
+                reconciled_at_us,
+                reconciled_by,
+                audit_ref,
+            ),
+        )
+
+    def _append_first_settlement(
+        self,
+        *,
+        effect_intent_id: str,
+        effect_settlement_id: str,
+        outcome: str,
+        settled_at_us: int,
+        reason: str,
+        audit_ref: str,
+    ) -> None:
+        """Append an intent's first settlement, only while it has none and no receipt."""
+        cursor = self.connection.execute(
+            "INSERT INTO omnivia_runtime_effect_settlements "
+            "(workspace_id, effect_settlement_id, run_id, effect_intent_id, outcome, "
+            "effect_receipt_id, settled_at_us, reason, audit_ref) "
+            "SELECT i.workspace_id, ?, i.run_id, i.effect_intent_id, ?, NULL, ?, ?, ? "
+            "FROM omnivia_runtime_effect_intents i "
+            "WHERE i.workspace_id = ? AND i.effect_intent_id = ? "
+            "AND NOT EXISTS (SELECT 1 FROM omnivia_runtime_effect_settlements s "
+            "WHERE s.workspace_id = i.workspace_id "
+            "AND s.effect_intent_id = i.effect_intent_id) "
+            "AND NOT EXISTS (SELECT 1 FROM omnivia_runtime_effect_receipts r "
+            "WHERE r.workspace_id = i.workspace_id "
+            "AND r.effect_intent_id = i.effect_intent_id)",
+            (
+                effect_settlement_id,
+                outcome,
+                settled_at_us,
+                reason,
+                audit_ref,
+                self.workspace_id,
+                effect_intent_id,
+            ),
+        )
+        if cursor.rowcount == 1:
+            return
+        if (
+            read_effect_intent(
+                self.connection,
+                workspace_id=self.workspace_id,
+                effect_intent_id=effect_intent_id,
+            )
+            is None
+        ):
+            raise StorageError(
+                f"effect intent {effect_intent_id!r} is not declared in this workspace"
+            )
+        raise StorageError(
+            f"effect intent {effect_intent_id!r} already carries a settlement or a "
+            f"receipt; it cannot be settled {outcome!r} as its first answer -- an "
+            "intent is issued, or settled as never issued, at most once"
+        )
+
+    def _exists(self, query: str, parameters: tuple[object, ...]) -> bool:
+        return self.connection.execute(query, parameters).fetchone() is not None
+
     def _append_approval_comment(self, approval: Approval) -> None:
         """The one comment fact an approval carries, when it carries one.
 
@@ -1529,6 +1838,87 @@ def issue_capability_grant(
         fencing_generation=fencing_generation,
     ) as writer:
         writer.issue_capability_grant(grant)
+
+
+def issue_effect(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    effect_intent_id: str,
+    effect_settlement_id: str,
+    issued_at_us: int,
+    audit_ref: str,
+) -> None:
+    """Issue one intent in its own fenced transaction, committed before this returns.
+
+    The dispatch path. A caller still inside a transaction is refused rather than
+    joined: an `unknown` that could still roll back is not a record that anything
+    was issued, and an effect dispatched on it would be one nobody can reconcile.
+    """
+    if connection.in_transaction:
+        raise StorageError(
+            "an effect is issued only in its own transaction; commit the caller's "
+            "transaction first, then issue, then dispatch"
+        )
+    with runtime_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        writer.issue_effect(
+            effect_intent_id=effect_intent_id,
+            effect_settlement_id=effect_settlement_id,
+            issued_at_us=issued_at_us,
+            audit_ref=audit_ref,
+        )
+
+
+def record_local_effect(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    receipt: EffectReceipt,
+    issue_settlement_id: str,
+    effect_settlement_id: str,
+    effect_reconciliation_id: str,
+    applied_at_us: int,
+    reconciled_by: str,
+    audit_ref: str,
+) -> None:
+    """Issue, retain the receipt and link APPLIED for one local effect, in one transaction.
+
+    For an effect whose write lands in this same Core database: nothing is
+    dispatched, so the `unknown` it is issued as is never visible on its own --
+    every fact commits together or none does. The intent is the receipt's.
+    """
+    # ponytail: the local write itself (a task row) is not in this transaction yet;
+    # slice 5 adds it, with the approval, revocation and stop-request checks.
+    with runtime_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        writer.issue_effect(
+            effect_intent_id=receipt.effect_intent_id,
+            effect_settlement_id=issue_settlement_id,
+            issued_at_us=applied_at_us,
+            audit_ref=audit_ref,
+        )
+        writer.retain_effect_receipt(receipt)
+        writer.link_effect_applied(
+            effect_intent_id=receipt.effect_intent_id,
+            effect_settlement_id=effect_settlement_id,
+            effect_reconciliation_id=effect_reconciliation_id,
+            reconciled_at_us=applied_at_us,
+            reconciled_by=reconciled_by,
+            audit_ref=audit_ref,
+        )
 
 
 # --- reads --------------------------------------------------------------------
@@ -2117,6 +2507,34 @@ def read_run_capability_grants(
     )
 
 
+def read_effect_intent(
+    connection: sqlite3.Connection, *, workspace_id: str, effect_intent_id: str
+) -> EffectIntent | None:
+    """One declared effect intent, or `None` when this workspace declared no such one."""
+    row = connection.execute(
+        "SELECT effect_intent_id, run_id, run_step_id, attempt_id, capability_id, "
+        "capability_grant_id, effect_kind, idempotency_key, request_digest, "
+        "declared_at_us FROM omnivia_runtime_effect_intents "
+        "WHERE workspace_id = ? AND effect_intent_id = ?",
+        (workspace_id, effect_intent_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return EffectIntent(
+        workspace_id=workspace_id,
+        effect_intent_id=str(row[0]),
+        run_id=str(row[1]),
+        run_step_id=str(row[2]),
+        attempt_id=str(row[3]),
+        capability_id=str(row[4]),
+        capability_grant_id=str(row[5]),
+        effect_kind=str(row[6]),
+        idempotency_key=str(row[7]),
+        request_digest=str(row[8]),
+        declared_at=_timestamp(int(row[9])),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class BlobAvailability:
     """Whether `omnivia_blob_objects` currently holds the bytes an artifact addresses.
@@ -2357,6 +2775,7 @@ __all__ = [
     "close_wait",
     "finish_attempt",
     "issue_capability_grant",
+    "issue_effect",
     "open_wait",
     "read_approval",
     "read_artifact",
@@ -2364,6 +2783,7 @@ __all__ = [
     "read_budget_snapshot",
     "read_capability_grant",
     "read_cleanup_receipt",
+    "read_effect_intent",
     "read_evidence_item",
     "read_policy_snapshot",
     "read_run",
@@ -2382,6 +2802,7 @@ __all__ = [
     "read_run_waits",
     "read_workspace_run_ids",
     "record_approval_decision",
+    "record_local_effect",
     "record_step_status",
     "request_approval",
     "runtime_writer",
