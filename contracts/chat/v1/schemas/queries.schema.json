@@ -274,7 +274,7 @@
     },
     "ReferenceResolveQuery": {
       "title": "ReferenceResolveQuery",
-      "description": "R151.D13 (F1): one attachment's current state for the Document Reference viewer, at the revision its Message pinned. Read authority is revalidated at every call and never inherited from the Conversation: the Workspace and actor are the request's own, the Conversation must be accessible, the actor must have staged this reference in this Conversation, its stage must not be released, the actor's evidence-label grant must admit the file and its source must not be tombstoned. A reference the actor did not stage here is `not_found`, the same answer as one that does not exist, so the result reveals nothing about a file the caller may not see. Text and Markdown only; a PDF waits on its own review.",
+      "description": "R151.D13 (F1): one attachment's current state for the Document Reference viewer, at the revision its Message pinned. Read authority is revalidated at every call and never inherited from the Conversation: the Workspace and actor are the request's own, the Conversation must be accessible, the actor must have staged this reference in this Conversation, its stage must not be released, the actor's evidence-label grant must admit the file and its source must not be tombstoned (deleted). A reference the actor did not stage here is `not_found`, the same answer as one that does not exist, so the result reveals nothing about a file the caller may not see. Text and Markdown only; a PDF waits on its own review.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "conversationId", "referenceId", "requestId", "sourceRevision", "workspaceId"],
@@ -289,7 +289,7 @@
     },
     "ReferenceResolveResult": {
       "title": "ReferenceResolveResult",
-      "description": "`revalidation` is the contract's `ReferenceRevalidation` (kind `attachment`). Only a `valid` outcome carries `mediaType`, `sizeBytes` and, when the file was staged with one, its stored safe `displayName`; an `invalid` one carries its `failure` and nothing about the file, so a denied read never reveals a name. D13's unavailable states are the closed `ReferenceFailureReason`: deleted is `not_found`, expired is `retention_expired`, revoked (its source tombstoned, or the actor's label grant does not admit it) is `permission_denied`, a revision other than the pinned one is `source_revision_unavailable`, and unsupported is `target_incompatible`. Offline is the caller's own state when Core does not answer; Core without its blob store refuses `dependency_unavailable`.",
+      "description": "`revalidation` is the contract's `ReferenceRevalidation` (kind `attachment`). Only a `valid` outcome carries `mediaType`, `sizeBytes` and, when the file was staged with one, its stored safe `displayName`; an `invalid` one carries its `failure` and nothing about the file, so a denied read never reveals a name. D13's unavailable states are the closed `ReferenceFailureReason`: deleted (never staged here, released, its source tombstoned, or its verified bytes gone) is `not_found`, expired is `retention_expired`, revoked (the actor's evidence-label grant no longer admits the file) is `permission_denied`, a revision other than the pinned one is `source_revision_unavailable`, and unsupported is `target_incompatible`. Offline is the caller's own state when Core does not answer; Core without its blob store refuses `dependency_unavailable`.",
       "type": "object",
       "additionalProperties": false,
       "required": ["revalidation"],
@@ -314,7 +314,7 @@
     },
     "ReferenceReadQuery": {
       "title": "ReferenceReadQuery",
-      "description": "R151.D13 (F1-3): a bounded byte range of one text or Markdown attachment, at the revision its Message pinned, for the Document Reference viewer and a provider request alike. The read authority is ReferenceResolveQuery's, revalidated at this call and not carried over from an earlier one, so a file revoked between two reads refuses the second. `offset` and `length` count bytes: a range past the end is cut at the end, and one starting at or past it is empty. The whole object is re-verified against its content address at every read. There is no path, URL or raw-store authority.",
+      "description": "R151.D13 (F1-3): a bounded byte range of one text or Markdown attachment, at the revision its Message pinned, for the Document Reference viewer and a provider request alike. The read authority is ReferenceResolveQuery's, revalidated at this call and not carried over from an earlier one, so a file deleted or revoked between two reads refuses the second. `offset` and `length` count bytes: a range past the end is cut at the end, and one starting at or past it is empty. The whole object is re-verified against its content address at every read. There is no path, URL or raw-store authority.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "conversationId", "length", "offset", "referenceId", "requestId", "sourceRevision", "workspaceId"],

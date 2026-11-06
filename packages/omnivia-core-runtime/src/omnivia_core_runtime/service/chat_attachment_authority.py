@@ -245,10 +245,11 @@ def revalidate_attachments(
 REFERENCE_TEXT_MEDIA_TYPES: Final = frozenset({"text/plain", "text/markdown"})
 
 #: Why a document reference cannot be read, as the contract's own `ReferenceFailureReason`:
-#: D13's deleted (`not_found`), expired (`retention_expired`), revoked
-#: (`permission_denied`), another revision (`source_revision_unavailable`) and
-#: unsupported (`target_incompatible`). Offline is the caller's own state: Core is not
-#: answering.
+#: D13's deleted (`not_found`: never staged here, released, its source tombstoned or its
+#: bytes gone), expired (`retention_expired`), revoked (`permission_denied`: the actor's
+#: evidence-label grant no longer admits it), another revision
+#: (`source_revision_unavailable`) and unsupported (`target_incompatible`). Offline is
+#: the caller's own state: Core is not answering.
 ReferenceUnavailableReason = Literal[
     "not_found",
     "retention_expired",
@@ -282,9 +283,10 @@ def resolve_reference(
     the conversation: the reference must be one `actor_id` staged in this workspace and
     conversation (any other -- missing, another actor's, another conversation's -- is
     `not_found`, so the answer says nothing about a file the caller may not see), its
-    stage must not be released, the actor's evidence-label grant must admit it, its
-    source must not be tombstoned, `source_revision` must be the revision pinned at
-    staging, verified bytes must still be there, and it must be text or Markdown.
+    stage must not be released, the actor's evidence-label grant must admit it (else
+    `permission_denied`, D13's revoked), its source must not be tombstoned (else
+    `not_found`, D13's deleted), `source_revision` must be the revision pinned at staging,
+    verified bytes must still be there, and it must be text or Markdown.
 
     This is not :func:`revalidate_attachments` with ``require_staged=False``: that path
     re-proves only the evidence, for a reference a sent Message already carries, and
@@ -309,8 +311,10 @@ def resolve_reference(
     grant = local_owner_label_grant(
         principal_id=actor_id, workspace_id=workspace_id, granted_workspace=workspace_id
     )
-    if evidence.tombstoned or not grant.permits(evidence.permission_labels):
+    if not grant.permits(evidence.permission_labels):
         raise ReferenceUnavailable("permission_denied")
+    if evidence.tombstoned:
+        raise ReferenceUnavailable("not_found")
     if (
         source_revision != row.source_revision
         or evidence.content_checksum != row.source_revision

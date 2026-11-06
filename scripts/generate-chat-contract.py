@@ -560,7 +560,8 @@
 #     current state for the Document Reference viewer, joining chat.query's
 #     closed list. The result is the existing `ReferenceRevalidation` plus the
 #     file's `mediaType` and `sizeBytes`, present only on a `valid` outcome, and
-#     D13's deleted, expired, revoked, another-revision and unsupported states
+#     D13's deleted (a tombstoned source among them), expired, revoked (a label
+#     the actor's grant lacks), another-revision and unsupported states
 #     are the existing closed `ReferenceFailureReason`. New $defs only, so every
 #     document that validated before still validates; no fixture moves.
 #   commands.schema.json#/$defs/StageAttachmentRequest.displayName and
@@ -681,7 +682,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "3f97879764ae07cf1cc0a7c3ad6d305238bf7af77dcafc86d2b464fe886f4e73"
+    "953459c973ea842b604abc5909b8e414a1379d48541e25ae387238ba8dc21432"
 )
 
 

@@ -181,13 +181,16 @@ def test_expired_is_retention_expired(svc: Any) -> None:
     assert _refusal(_resolved(svc, "file-expired", revision)) == "retention_expired"
 
 
-def test_revoked_is_permission_denied_for_a_tombstoned_source_or_a_label_the_grant_lacks(svc: Any) -> None:
-    tombstoned = _staged(svc, "file-tombstoned", b"withdrawn")
-    att._tombstone(svc, "file-tombstoned")
+def test_a_source_deleted_by_a_tombstone_is_not_found(svc: Any) -> None:
+    """D13's deleted, not its revoked: the refuter's probe, inverted."""
+    revision = _staged(svc, "file-del", b"deleted at source")
+    att._tombstone(svc, "file-del")
+    assert _refusal(_resolved(svc, "file-del", revision)) == "not_found"
+
+
+def test_revoked_is_permission_denied_for_a_label_the_grant_lacks(svc: Any) -> None:
     labelled = _staged(svc, "file-labelled", b"restricted")
     _label(svc, "file-labelled")
-
-    assert _refusal(_resolved(svc, "file-tombstoned", tombstoned)) == "permission_denied"
     # The test principal is not the configured local owner, so its grant holds no label.
     assert _refusal(_resolved(svc, "file-labelled", labelled)) == "permission_denied"
 
@@ -328,6 +331,7 @@ def _stage_named(service: Any, name: str, content: bytes, display_name: Any, **f
 
 def test_a_staged_name_is_returned_only_while_the_read_authority_passes(svc: Any) -> None:
     assert isinstance(_stage_named(svc, "file-named", b"named", "/home/me/Q3 plan.md"), SuccessResponseEnvelope)
+    assert isinstance(_stage_named(svc, "file-named-gone", b"gone", "gone.md"), SuccessResponseEnvelope)
     revision = att._digest(b"named")
     assert att._row(svc, "file-named").display_name == "Q3 plan.md"  # type: ignore[union-attr]
     assert _resolved(svc, "file-named", revision)["displayName"] == "Q3 plan.md"
@@ -342,10 +346,12 @@ def test_a_staged_name_is_returned_only_while_the_read_authority_passes(svc: Any
     ]
     assert payloads and all(set(payload) == {"attachmentReference", "mediaType", "sizeBytes"} for payload in payloads)
 
-    # Denied: a revoked file's answer is the reason alone.
-    att._tombstone(svc, "file-named")
+    # Denied or gone: the answer is the reason alone, never the name.
+    _label(svc, "file-named")
     assert _refusal(_resolved(svc, "file-named", revision)) == "permission_denied"
     assert _refusal(_resolved(svc, "file-named", att._digest(b"other"))) == "permission_denied"
+    att._tombstone(svc, "file-named-gone")
+    assert _refusal(_resolved(svc, "file-named-gone", att._digest(b"gone"))) == "not_found"
 
 
 def test_a_name_is_set_once_and_a_stage_without_one_has_none(svc: Any) -> None:
@@ -464,14 +470,14 @@ def test_another_revision_is_refused_and_returns_no_bytes(svc: Any) -> None:
     assert _refusal(_read(svc, "file-rev", att._digest(b"another"), 0, 10)) == "source_revision_unavailable"
 
 
-def test_a_file_revoked_between_two_reads_refuses_the_second(svc: Any) -> None:
+def test_a_file_deleted_or_revoked_between_two_reads_refuses_the_second(svc: Any) -> None:
     revision = _staged(svc, "file-revoked", TEXT)
     labelled = _staged(svc, "file-relabelled", TEXT + b"!")
     assert _bytes(_read(svc, "file-revoked", revision, 0, 5)) == TEXT[:5]
     assert _bytes(_read(svc, "file-relabelled", labelled, 0, 5)) == TEXT[:5]
     att._tombstone(svc, "file-revoked")
     _label(svc, "file-relabelled")
-    assert _refusal(_read(svc, "file-revoked", revision, 5, 5)) == "permission_denied"
+    assert _refusal(_read(svc, "file-revoked", revision, 5, 5)) == "not_found"
     assert _refusal(_read(svc, "file-relabelled", labelled, 5, 5)) == "permission_denied"
 
 
