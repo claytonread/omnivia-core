@@ -40,6 +40,7 @@ from omnivia_core_runtime.service.chat_tool_review import (
     request_tool_review,
 )
 from omnivia_core_runtime.storage.chat import (
+    CONVERSATION_SNAPSHOT_TOOL_CALL_MAXIMUM,
     read_conversation_snapshot_inputs,
     read_generation_events,
 )
@@ -164,6 +165,46 @@ def test_the_authoritative_read_carries_the_conversations_tool_calls(owned: Any)
     assert inputs is not None
     assert [call.tool_call_id for call in inputs.tool_calls] == [CALL_ID]
     assert inputs.tool_calls_truncated is False
+
+
+def test_a_conversation_past_the_bound_keeps_its_newest_calls(owned: Any) -> None:
+    # The newest call is the one a turn may be blocked on; the bound must cut
+    # the oldest, and still publish the survivors oldest first.
+    maximum = CONVERSATION_SNAPSHOT_TOOL_CALL_MAXIMUM
+    open_chat_turn(
+        owned.connection,
+        owned.identity,
+        generation_job_id=manifest.JOB_ID,
+        generation_attempt_id=manifest.ATTEMPT_ID,
+        turn_id=TURN_ID,
+        now_us=T + 40,
+        **_kw(owned),
+    )
+    ids = [f"toolcall-{n:03d}" for n in range(maximum + 2)]
+    for n, call_id in enumerate(ids):
+        record_tool_proposal(
+            owned.connection,
+            owned.identity,
+            turn_id=TURN_ID,
+            step_id=f"step-{n:03d}",
+            step_ordinal=n,
+            tool_call_id=call_id,
+            tool_name="notes.append",
+            tool_version="1",
+            registry_ref="registry-c8-v1",
+            proposed_arguments={"n": n},
+            now_us=T + 100 + n,
+            **_kw(owned),
+        )
+    inputs = read_conversation_snapshot_inputs(
+        owned.connection,
+        workspace_id=WS,
+        conversation_id=manifest.CONVERSATION_ID,
+        actor_id=REVIEWER,
+    )
+    assert inputs is not None
+    assert [call.tool_call_id for call in inputs.tool_calls] == ids[-maximum:]
+    assert inputs.tool_calls_truncated is True
 
 
 def test_identity_and_state_reach_a_reader_who_may_not_review(owned: Any) -> None:
