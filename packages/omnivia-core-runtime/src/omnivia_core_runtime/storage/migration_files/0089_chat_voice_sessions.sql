@@ -2,18 +2,23 @@
 --
 -- Core owns voice session semantics -- identity, lifecycle and valid transitions -- and
 -- Platform owns capture and presentation (owner answer A6). One row is one actor's session,
--- pinned when it starts to one Conversation and one branch of it; the actor's `normal`
--- draft there receives its transcripts through the ordinary SaveDraft. The service holds the
--- transition table and moves a row only on a fact Platform acknowledged, or ends it when its
--- Conversation is archived or deleted.
+-- pinned when it starts to one Conversation and one branch of it -- or, in a new chat that has
+-- no branch yet, to the Conversation and no branch (`branch_id` NULL); the actor's `normal`
+-- draft there receives its transcripts through the ordinary SaveDraft, which names no branch
+-- (D2). The service holds the transition table and moves a row only on a fact Platform
+-- acknowledged, or ends it when its Conversation is archived or deleted, and ends a
+-- branch-less session in the transaction of the first send that gives the Conversation its
+-- first branch: a session is never retargeted, so the next press starts a new session pinned
+-- to that branch.
 --
 -- Playback is its own column, separate from the session's capture and turn state (spec §1
 -- item 2, §5.2): a turn settles while read-aloud plays, and stopping read-aloud stops only
 -- read-aloud. The session id is server-issued, never the caller's command id.
 --
 -- The database's half: the destination, actor and identity never change (a session never
--- moves to another Conversation or branch), the branch belongs to the Conversation (the
--- foreign key), every change advances the version by one, a session starts `connecting` with
+-- moves to another Conversation or branch, and a branch-less one never gains a branch), the
+-- branch belongs to the Conversation (the foreign keys), a branch-less session starts only in
+-- a Conversation that has no branch, every change advances the version by one, a session starts `connecting` with
 -- playback idle, `ended` is terminal with playback idle, a reason is stated exactly in the
 -- state it explains, the microphone never captures while read-aloud plays, an actor has at
 -- most one live session per Conversation, and at most one capturing (`listening`) session in
@@ -40,7 +45,7 @@ CREATE TABLE IF NOT EXISTS omnivia_chat_voice_sessions (
     workspace_id       TEXT    NOT NULL,
     voice_session_id   TEXT    NOT NULL,
     conversation_id    TEXT    NOT NULL,
-    branch_id          TEXT    NOT NULL,
+    branch_id          TEXT,
     actor_id           TEXT    NOT NULL,
     state              TEXT    NOT NULL,
     playback           TEXT    NOT NULL,
@@ -64,10 +69,10 @@ CREATE TABLE IF NOT EXISTS omnivia_chat_voice_sessions (
            AND conversation_id GLOB '[A-Za-z0-9]*'
            AND conversation_id NOT GLOB '*[^A-Za-z0-9._:-]*'
            AND instr(conversation_id, char(0)) = 0),
-    CHECK (typeof(branch_id) = 'text' AND length(branch_id) BETWEEN 1 AND 128
+    CHECK (branch_id IS NULL OR (typeof(branch_id) = 'text' AND length(branch_id) BETWEEN 1 AND 128
            AND branch_id GLOB '[A-Za-z0-9]*'
            AND branch_id NOT GLOB '*[^A-Za-z0-9._:-]*'
-           AND instr(branch_id, char(0)) = 0),
+           AND instr(branch_id, char(0)) = 0)),
     CHECK (typeof(actor_id) = 'text' AND length(actor_id) BETWEEN 1 AND 128
            AND actor_id GLOB '[A-Za-z0-9]*'
            AND actor_id NOT GLOB '*[^A-Za-z0-9._:-]*'
@@ -86,6 +91,8 @@ CREATE TABLE IF NOT EXISTS omnivia_chat_voice_sessions (
     CHECK (typeof(created_at_us) = 'integer' AND created_at_us > 0),
     CHECK (typeof(updated_at_us) = 'integer' AND updated_at_us >= created_at_us),
 
+    FOREIGN KEY (workspace_id, conversation_id)
+        REFERENCES omnivia_chat_conversations (workspace_id, conversation_id),
     FOREIGN KEY (workspace_id, conversation_id, branch_id)
         REFERENCES omnivia_chat_message_branches (workspace_id, conversation_id, branch_id)
 ) WITHOUT ROWID;
@@ -118,6 +125,10 @@ BEGIN
     SELECT RAISE(ABORT, 'omnivia: a voice session starts connecting at version 1')
     WHERE NEW.state IS NOT 'connecting' OR NEW.playback IS NOT 'idle' OR NEW.version IS NOT 1
        OR NEW.updated_at_us IS NOT NEW.created_at_us;
+    SELECT RAISE(ABORT, 'omnivia: a branch-less voice session starts only in a conversation with no branch')
+    WHERE NEW.branch_id IS NULL AND EXISTS (
+        SELECT 1 FROM omnivia_chat_message_branches b
+        WHERE b.workspace_id = NEW.workspace_id AND b.conversation_id = NEW.conversation_id);
 END;
 
 CREATE TRIGGER IF NOT EXISTS omnivia_guard_chat_voice_sessions_update

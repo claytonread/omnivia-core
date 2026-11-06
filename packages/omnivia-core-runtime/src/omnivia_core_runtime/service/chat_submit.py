@@ -2569,6 +2569,15 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
                 created_conversation_sequence=sequence,
                 schema_version=1,
             )
+            # R151.D14 (V1-3c): a voice session started before this branch existed is
+            # pinned to "no branch"; it ends here rather than being retargeted to it.
+            end_conversation_voice_sessions(
+                writer.connection,
+                workspace_id=writer.workspace_id,
+                conversation_id=request.conversation_id,
+                at_us=now,
+                branchless=True,
+            )
         writer.append_branch_head_event(
             event_id=f"{request.command_id}.head",
             conversation_id=request.conversation_id,
