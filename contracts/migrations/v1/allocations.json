@@ -788,6 +788,17 @@
       "sha256": "7b0db1674c96f0414718f98790fcbcd51c79c721d6deafd1df2cf530e3f343b8",
       "introduced_commit": "fb0f5719533372ddf1e379e995121600eb999871",
       "accepted_commit": null
+    },
+    {
+      "number": 89,
+      "filename": "0089_chat_voice_sessions.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 88,
+      "sha256": "79b59aa80a4cd5fa45c946069b04d47764082567d882e9542c59ea913f38b71f",
+      "introduced_commit": "63610d1d9545b56e1c957affbcb5217862f33f0c",
+      "accepted_commit": null
     }
   ]
 }

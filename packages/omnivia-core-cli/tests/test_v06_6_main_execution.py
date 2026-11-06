@@ -244,6 +244,24 @@ CHAT_QUERIES = {
             "contentBase64": "IyBub3Q=",
         },
     ),
+    # R151.D14 (V1-3c): and for the actor's live voice session.
+    "VoiceSessionQuery": (
+        {"conversationId": "conv-1"},
+        {
+            "found": True,
+            "session": {
+                "voiceSessionId": "voice-out-1",
+                "conversationId": "conv-1",
+                "branchId": "branch-1",
+                "actorId": "actor-1",
+                "state": "listening",
+                "playback": "idle",
+                "version": 3,
+                "createdAt": "2026-11-06T00:00:00Z",
+                "updatedAt": "2026-11-06T00:00:01Z",
+            },
+        },
+    ),
 }
 
 

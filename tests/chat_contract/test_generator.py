@@ -138,7 +138,9 @@ def test_extract_vocabularies_returns_the_governed_counts() -> None:
     vocab = generator.extract_vocabularies()
     # 30 -> 32: C8's ReviewDecision and SubmitHumanInput; 33 adds private
     # actor-scoped message feedback.
-    assert len(vocab["CHAT_COMMAND_NAMES"]) == 35  # + ResumeQueue (R151.D3) + RevokeToolReview (D6)
+    # + ResumeQueue (R151.D3) + RevokeToolReview (D6); 37: StartVoiceSession and
+    # ReportVoiceSessionFact (R151.D14, V1-3c).
+    assert len(vocab["CHAT_COMMAND_NAMES"]) == 37
     assert len(vocab["ERROR_CODES"]) == 24
     # 18 -> 19: C8's chat.tool_call.state_changed.
     assert len(vocab["CHAT_EVENT_TYPES"]) == 19
@@ -204,8 +206,12 @@ def test_the_validation_metadata_covers_every_bounded_record() -> None:
         "ReferenceReadResult",
         "ReferenceResolveQuery",
         "ReferenceResolveResult",
+        "ReportVoiceSessionFactRequest",
         "ResnapshotResponse",
+        "StartVoiceSessionRequest",
         "SubmitSteeringInputRequest",
+        "VoiceSessionQuery",
+        "VoiceSessionResult",
     }
     for root in generator.VALIDATION_ROOTS.values():
         assert root in schemas

@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '5a1be17f4f105e5962f16b56523c0d711921acd49dcf5141c3abb5f25f730e31'
+RESOURCE_INVENTORY_DIGEST: Final[str] = 'fa19c09d35f4ee0771bbac884be72f50316989cb1c60cad2389bab71a9d480bd'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -181,7 +181,7 @@ BRIDGE_SNAPSHOT_ITEM_KINDS: Final[tuple[str, ...]] = (
     'tool_call',
 )
 
-#: The closed v1 initial Chat command registry (commands.schema.json ChatCommandName), 35 members.
+#: The closed v1 initial Chat command registry (commands.schema.json ChatCommandName), 37 members.
 CHAT_COMMAND_NAMES: Final[tuple[str, ...]] = (
     'CreateConversation',
     'CreateScopedConversation',
@@ -218,6 +218,8 @@ CHAT_COMMAND_NAMES: Final[tuple[str, ...]] = (
     'CreateConversationShare',
     'ExportConversation',
     'SetMessageFeedback',
+    'StartVoiceSession',
+    'ReportVoiceSessionFact',
 )
 
 #: The closed v1 durable Chat transport event-type vocabulary (common.schema.json ChatEventType). Additive-decode point, 19 members.
@@ -978,8 +980,12 @@ RECORD_VALIDATION_REFS: Final[Mapping[str, str]] = MappingProxyType(
         'ReferenceReadResult': 'queries.schema.json#/$defs/ReferenceReadResult',
         'ReferenceResolveQuery': 'queries.schema.json#/$defs/ReferenceResolveQuery',
         'ReferenceResolveResult': 'queries.schema.json#/$defs/ReferenceResolveResult',
+        'ReportVoiceSessionFactRequest': 'commands.schema.json#/$defs/ReportVoiceSessionFactRequest',
         'ResnapshotResponse': 'events.schema.json#/$defs/ResnapshotResponse',
+        'StartVoiceSessionRequest': 'commands.schema.json#/$defs/StartVoiceSessionRequest',
         'SubmitSteeringInputRequest': 'commands.schema.json#/$defs/SubmitSteeringInputRequest',
+        'VoiceSessionQuery': 'queries.schema.json#/$defs/VoiceSessionQuery',
+        'VoiceSessionResult': 'queries.schema.json#/$defs/VoiceSessionResult',
     }
 )
 
@@ -1160,6 +1166,109 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             ],
             'type': 'object',
         },
+        'commands.schema.json#/$defs/ReportVoiceSessionFactRequest': {
+            'additionalProperties': False,
+            'else': {
+                'not': {
+                    'required': [
+                        'interruption',
+                    ],
+                },
+            },
+            'if': {
+                'properties': {
+                    'fact': {
+                        'const': 'capture_interrupted',
+                    },
+                },
+                'required': [
+                    'fact',
+                ],
+            },
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'branchId': {
+                    '$ref': 'common.schema.json#/$defs/BranchId',
+                },
+                'commandId': {
+                    '$ref': 'common.schema.json#/$defs/CommandId',
+                },
+                'conversationId': {
+                    '$ref': 'common.schema.json#/$defs/ConversationId',
+                },
+                'expectedVersion': {
+                    'maximum': 9007199254740991,
+                    'minimum': 1,
+                    'type': 'integer',
+                },
+                'fact': {
+                    '$ref': 'commands.schema.json#/$defs/VoiceSessionFact',
+                },
+                'interruption': {
+                    '$ref': 'common.schema.json#/$defs/VoiceSessionInterruption',
+                },
+                'protocolVersion': {
+                    '$ref': 'common.schema.json#/$defs/ProtocolVersion',
+                },
+                'voiceSessionId': {
+                    '$ref': 'common.schema.json#/$defs/VoiceSessionId',
+                },
+                'workspaceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceId',
+                },
+            },
+            'required': [
+                'actorId',
+                'branchId',
+                'commandId',
+                'conversationId',
+                'expectedVersion',
+                'fact',
+                'protocolVersion',
+                'voiceSessionId',
+                'workspaceId',
+            ],
+            'then': {
+                'required': [
+                    'interruption',
+                ],
+            },
+            'type': 'object',
+        },
+        'commands.schema.json#/$defs/StartVoiceSessionRequest': {
+            'additionalProperties': False,
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'branchId': {
+                    '$ref': 'common.schema.json#/$defs/BranchId',
+                },
+                'commandId': {
+                    '$ref': 'common.schema.json#/$defs/CommandId',
+                },
+                'conversationId': {
+                    '$ref': 'common.schema.json#/$defs/ConversationId',
+                },
+                'protocolVersion': {
+                    '$ref': 'common.schema.json#/$defs/ProtocolVersion',
+                },
+                'workspaceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceId',
+                },
+            },
+            'required': [
+                'actorId',
+                'branchId',
+                'commandId',
+                'conversationId',
+                'protocolVersion',
+                'workspaceId',
+            ],
+            'type': 'object',
+        },
         'commands.schema.json#/$defs/SubmitSteeringInputRequest': {
             'additionalProperties': False,
             'properties': {
@@ -1234,6 +1343,27 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'workspaceId',
             ],
             'type': 'object',
+        },
+        'commands.schema.json#/$defs/VoiceSessionFact': {
+            'enum': [
+                'readiness_confirmed',
+                'capture_started',
+                'capture_stopped',
+                'transcript_discarded',
+                'turn_submitted',
+                'turn_settled',
+                'capture_interrupted',
+                'recovered',
+                'readiness_failed',
+                'transcriber_failed',
+                'reconnecting',
+                'ended',
+                'playback_started',
+                'playback_paused',
+                'playback_resumed',
+                'playback_stopped',
+                'playback_failed',
+            ],
         },
         'common.schema.json#/$defs/ActorId': {
             '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
@@ -1668,6 +1798,24 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             'maximum': 9007199254740991,
             'minimum': 1,
             'type': 'integer',
+        },
+        'common.schema.json#/$defs/VoiceSessionFailure': {
+            'enum': [
+                'readiness',
+                'transcriber',
+            ],
+        },
+        'common.schema.json#/$defs/VoiceSessionId': {
+            '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+        },
+        'common.schema.json#/$defs/VoiceSessionInterruption': {
+            'enum': [
+                'owner',
+                'device',
+                'permission',
+                'lock',
+                'sleep',
+            ],
         },
         'common.schema.json#/$defs/WorkspaceId': {
             '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
@@ -4920,6 +5068,189 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'queuedSubmissionIds',
             ],
             'type': 'object',
+        },
+        'queries.schema.json#/$defs/VoiceSession': {
+            'additionalProperties': False,
+            'allOf': [
+                {
+                    'else': {
+                        'not': {
+                            'required': [
+                                'interruption',
+                            ],
+                        },
+                    },
+                    'if': {
+                        'properties': {
+                            'state': {
+                                'const': 'interrupted',
+                            },
+                        },
+                        'required': [
+                            'state',
+                        ],
+                    },
+                    'then': {
+                        'required': [
+                            'interruption',
+                        ],
+                    },
+                },
+                {
+                    'else': {
+                        'not': {
+                            'required': [
+                                'failure',
+                            ],
+                        },
+                    },
+                    'if': {
+                        'properties': {
+                            'state': {
+                                'const': 'failed',
+                            },
+                        },
+                        'required': [
+                            'state',
+                        ],
+                    },
+                    'then': {
+                        'required': [
+                            'failure',
+                        ],
+                    },
+                },
+            ],
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'branchId': {
+                    '$ref': 'common.schema.json#/$defs/BranchId',
+                },
+                'conversationId': {
+                    '$ref': 'common.schema.json#/$defs/ConversationId',
+                },
+                'createdAt': {
+                    '$ref': 'common.schema.json#/$defs/Timestamp',
+                },
+                'failure': {
+                    '$ref': 'common.schema.json#/$defs/VoiceSessionFailure',
+                },
+                'interruption': {
+                    '$ref': 'common.schema.json#/$defs/VoiceSessionInterruption',
+                },
+                'playback': {
+                    '$ref': 'queries.schema.json#/$defs/VoiceSessionPlayback',
+                },
+                'state': {
+                    '$ref': 'queries.schema.json#/$defs/VoiceSessionState',
+                },
+                'updatedAt': {
+                    '$ref': 'common.schema.json#/$defs/Timestamp',
+                },
+                'version': {
+                    'maximum': 9007199254740991,
+                    'minimum': 1,
+                    'type': 'integer',
+                },
+                'voiceSessionId': {
+                    '$ref': 'common.schema.json#/$defs/VoiceSessionId',
+                },
+            },
+            'required': [
+                'actorId',
+                'branchId',
+                'conversationId',
+                'createdAt',
+                'playback',
+                'state',
+                'updatedAt',
+                'version',
+                'voiceSessionId',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/VoiceSessionPlayback': {
+            'enum': [
+                'idle',
+                'speaking',
+                'paused',
+                'failed',
+            ],
+        },
+        'queries.schema.json#/$defs/VoiceSessionQuery': {
+            'additionalProperties': False,
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'conversationId': {
+                    '$ref': 'common.schema.json#/$defs/ConversationId',
+                },
+                'requestId': {
+                    '$ref': 'common.schema.json#/$defs/RequestId',
+                },
+                'workspaceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceId',
+                },
+            },
+            'required': [
+                'actorId',
+                'conversationId',
+                'requestId',
+                'workspaceId',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/VoiceSessionResult': {
+            'additionalProperties': False,
+            'else': {
+                'not': {
+                    'required': [
+                        'session',
+                    ],
+                },
+            },
+            'if': {
+                'properties': {
+                    'found': {
+                        'const': True,
+                    },
+                },
+                'required': [
+                    'found',
+                ],
+            },
+            'properties': {
+                'found': {
+                    'type': 'boolean',
+                },
+                'session': {
+                    '$ref': 'queries.schema.json#/$defs/VoiceSession',
+                },
+            },
+            'required': [
+                'found',
+            ],
+            'then': {
+                'required': [
+                    'session',
+                ],
+            },
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/VoiceSessionState': {
+            'enum': [
+                'connecting',
+                'ready',
+                'listening',
+                'review',
+                'thinking',
+                'interrupted',
+                'failed',
+                'ended',
+            ],
         },
         'references.schema.json#/$defs/ReferenceKind': {
             'enum': [

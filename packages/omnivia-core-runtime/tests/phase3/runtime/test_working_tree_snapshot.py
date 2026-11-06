@@ -2414,10 +2414,11 @@ def test_0059_upgrade_seeds_a_preexisting_0058_capture(
         # staged file its bound/expired lifecycle (R151.D7); 83 lets a generation
         # attempt record its own end (A4); 84 settles a predecessor as `continued`;
         # 85 records provider usage; 86 links an attempt to its Run; 87 records a
-        # review's provenance and revocation; 88 gives a staged file its display name.
+        # review's provenance and revocation; 88 gives a staged file its display name;
+        # 89 adds the voice session.
         assert [item.version for item in applied] == [
             59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
-            80, 81, 82, 83, 84, 85, 86, 87, 88,
+            80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
         ]
         assert old.holder.connection.execute(
             "SELECT COUNT(*) FROM omnivia_engineering_source_producer_queue"

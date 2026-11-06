@@ -354,6 +354,75 @@
       "then": { "required": ["contentBase64", "mediaType", "offset", "sizeBytes"] },
       "else": { "not": { "anyOf": [{ "required": ["mediaType"] }, { "required": ["sizeBytes"] }, { "required": ["offset"] }, { "required": ["contentBase64"] }] } }
     },
+    "VoiceSessionState": {
+      "title": "VoiceSessionState",
+      "description": "R151.D14 (V1-3c): a voice session's capture and turn state, which only Platform's acknowledged facts move (`commands.schema.json#/$defs/VoiceSessionFact`). `connecting` until readiness is confirmed; `ready` between turns; `listening` while capture is acknowledged; `review` once capture has stopped and the transcript is in the pinned draft, waiting for an explicit Send or a discard; `thinking` while the submitted turn runs; `interrupted` after an owner, device, permission, lock or sleep loss during capture (spec §5.1; push-to-talk has no paused capture); `failed` after a readiness or transcriber failure; `ended`, terminal, which `ArchiveConversation` and `DeleteConversation` also write for the Conversation's live sessions, so a session never outlives its destination or keeps counting as its actor's capture owner. Read-aloud is the separate `VoiceSessionPlayback` (spec §1 item 2, §5.2).",
+      "enum": ["connecting", "ready", "listening", "review", "thinking", "interrupted", "failed", "ended"]
+    },
+    "VoiceSessionPlayback": {
+      "title": "VoiceSessionPlayback",
+      "description": "R151.D14 (V1-3c): read-aloud, separate from the session's capture and turn state, so a turn settles while read-aloud plays and stopping read-aloud stops nothing else. `idle`, `speaking`, `paused`, or `failed` (the last read-aloud failed). Never `speaking` or `paused` while `listening`: the microphone does not record OmniVia's own speech; `idle` once `ended`.",
+      "enum": ["idle", "speaking", "paused", "failed"]
+    },
+    "VoiceSession": {
+      "title": "VoiceSession",
+      "description": "R151.D14 (V1-3c): Core's voice session record. Identity (server-issued), the pinned destination (the Conversation and branch it started on, and the actor whose `normal` draft there receives its transcripts), state, playback, version and times; never audio, transcript text or device detail. `interruption` is stated exactly when the state is `interrupted`, and `failure` exactly when it is `failed`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "branchId", "conversationId", "createdAt", "playback", "state", "updatedAt", "version", "voiceSessionId"],
+      "properties": {
+        "voiceSessionId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/VoiceSessionId" },
+        "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
+        "branchId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/BranchId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+        "state": { "$ref": "#/$defs/VoiceSessionState" },
+        "playback": { "$ref": "#/$defs/VoiceSessionPlayback" },
+        "interruption": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/VoiceSessionInterruption" },
+        "failure": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/VoiceSessionFailure" },
+        "version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "createdAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+        "updatedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "state": { "const": "interrupted" } }, "required": ["state"] },
+          "then": { "required": ["interruption"] },
+          "else": { "not": { "required": ["interruption"] } }
+        },
+        {
+          "if": { "properties": { "state": { "const": "failed" } }, "required": ["state"] },
+          "then": { "required": ["failure"] },
+          "else": { "not": { "required": ["failure"] } }
+        }
+      ]
+    },
+    "VoiceSessionQuery": {
+      "title": "VoiceSessionQuery",
+      "description": "R151.D14 (V1-3c): the authenticated actor's live (not `ended`) voice session in one Conversation, the read Platform takes to present it and to reconnect to it after a restart without restarting capture. The Workspace and actor are the request's own, and the Conversation must be accessible; another actor's session is never returned.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "conversationId", "requestId", "workspaceId"],
+      "properties": {
+        "requestId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/RequestId" },
+        "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
+        "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" }
+      }
+    },
+    "VoiceSessionResult": {
+      "title": "VoiceSessionResult",
+      "description": "`found: false` with no `session` is the authoritative answer that this actor has no live voice session in the Conversation; `found: true` carries it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["found"],
+      "properties": {
+        "found": { "type": "boolean" },
+        "session": { "$ref": "#/$defs/VoiceSession" }
+      },
+      "if": { "properties": { "found": { "const": true } }, "required": ["found"] },
+      "then": { "required": ["session"] },
+      "else": { "not": { "required": ["session"] } }
+    },
     "ConversationSnapshotQuery": {
       "title": "ConversationSnapshotQuery",
       "description": "The actor's selected-path Conversation snapshot (Chat technical delivery specification §10): `Conversation` plus the actor's resolved active branch path in one bounded read.",

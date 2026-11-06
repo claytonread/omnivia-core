@@ -45,6 +45,7 @@
     "GenerationJobId": { "title": "GenerationJobId", "$ref": "#/$defs/WorkspaceScopedId" },
     "GenerationAttemptId": { "title": "GenerationAttemptId", "$ref": "#/$defs/WorkspaceScopedId" },
     "DraftId": { "title": "DraftId", "$ref": "#/$defs/WorkspaceScopedId" },
+    "VoiceSessionId": { "title": "VoiceSessionId", "$ref": "#/$defs/WorkspaceScopedId" },
     "AttachmentReferenceId": { "title": "AttachmentReferenceId", "$ref": "#/$defs/WorkspaceScopedId" },
     "ContextReferenceId": { "title": "ContextReferenceId", "$ref": "#/$defs/WorkspaceScopedId" },
     "EvidenceReferenceId": { "title": "EvidenceReferenceId", "$ref": "#/$defs/WorkspaceScopedId" },
@@ -429,6 +430,16 @@
       "title": "ComposerDraftMode",
       "description": "The closed v1 ComposerDraft.mode vocabulary (REF-042 §7.8).",
       "enum": ["normal", "edit_message", "reuse_message"]
+    },
+    "VoiceSessionInterruption": {
+      "title": "VoiceSessionInterruption",
+      "description": "R151.D14 (V1-3c): why a voice session's capture was interrupted, as the voice technical specification §5.1 defines it: \"recording/paused -> interrupted (owner/device/permission/lock/sleep loss)\". Push-to-talk has no paused capture, so only `listening` is interrupted, and an interruption never restarts the microphone.",
+      "enum": ["owner", "device", "permission", "lock", "sleep"]
+    },
+    "VoiceSessionFailure": {
+      "title": "VoiceSessionFailure",
+      "description": "R151.D14 (V1-3c): what failed in a voice session: `readiness` (the ASR model, microphone permission or Core could not be confirmed ready) or `transcriber` (the turn ended with no transcript and the draft unchanged). A read-aloud failure is the session's `playback` state, never this. A failure never carries audio, transcript text or device detail.",
+      "enum": ["readiness", "transcriber"]
     },
     "AttachmentReference": {
       "title": "AttachmentReference",

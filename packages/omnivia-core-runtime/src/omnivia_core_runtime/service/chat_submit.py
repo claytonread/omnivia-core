@@ -151,6 +151,11 @@ from omnivia_core_runtime.service.chat_tool_review import (
 )
 from omnivia_core_runtime.service.chat_turn_run_admission import admit_chat_generation
 from omnivia_core_runtime.service.chat_turn_settlement import settle_terminal_attempt
+from omnivia_core_runtime.service.chat_voice_session import (
+    VOICE_SESSION_COMMANDS,
+    end_conversation_voice_sessions,
+    voice_session_command,
+)
 from omnivia_core_runtime.service.mutation import MutationSettlementContext
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.storage.chat import (
@@ -3065,6 +3070,13 @@ def _conversation_lifecycle(
             ),
             updated_at_us=now,
         )
+        # R151.D14 (V1-3c): the Conversation's live voice sessions end with it.
+        end_conversation_voice_sessions(
+            writer.connection,
+            workspace_id=writer.workspace_id,
+            conversation_id=request.conversation_id,
+            at_us=now,
+        )
         return _ack(command_name, request.command_id, request.conversation_id)
 
     return command
@@ -5829,4 +5841,7 @@ def resolve_chat_command(
                 "actorId", "is not the principal this request was authenticated as"
             )
         return _discard_draft(discard)
+    if request.command_name in VOICE_SESSION_COMMANDS:
+        # R151.D14 (V1-3c): Core's voice session, moved only by Platform's acknowledgements.
+        return voice_session_command(request.command_name, request.command, context)
     return None
