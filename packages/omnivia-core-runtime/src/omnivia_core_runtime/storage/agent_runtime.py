@@ -1101,7 +1101,7 @@ class RuntimeWriter:
             ),
         )
 
-    def issue_effect(
+    def _issue_effect(
         self,
         *,
         effect_intent_id: str,
@@ -1115,9 +1115,9 @@ class RuntimeWriter:
         only while the intent carries no settlement and no receipt, so an intent is
         issued at most once and never after it was settled as not issued.
 
-        Nothing may be dispatched until the transaction this lands in has
-        committed. The standalone :func:`issue_effect` is the dispatch path: it
-        refuses a caller's transaction and commits before it returns.
+        Private, because nothing may be dispatched until the transaction this lands
+        in has committed: the standalone :func:`issue_effect` is the only public issue
+        path, and :func:`record_local_effect` the only other caller.
         """
         self._append_first_settlement(
             effect_intent_id=effect_intent_id,
@@ -1139,7 +1139,7 @@ class RuntimeWriter:
     ) -> None:
         """Settle one intent that was never issued as `not_committed` (declined or expired).
 
-        The same compare-and-set as :meth:`issue_effect`, so it is refused once the
+        The same compare-and-set as :meth:`_issue_effect`, so it is refused once the
         intent was issued (that would be a second, unlinked settlement) and refused
         over a retained receipt.
         """
@@ -1862,7 +1862,7 @@ def issue_effect(
         workspace_id=workspace_id,
         fencing_generation=fencing_generation,
     ) as writer:
-        writer.issue_effect(
+        writer._issue_effect(
             effect_intent_id=effect_intent_id,
             effect_settlement_id=effect_settlement_id,
             issued_at_us=issued_at_us,
@@ -1898,7 +1898,7 @@ def record_local_effect(
         workspace_id=workspace_id,
         fencing_generation=fencing_generation,
     ) as writer:
-        writer.issue_effect(
+        writer._issue_effect(
             effect_intent_id=receipt.effect_intent_id,
             effect_settlement_id=issue_settlement_id,
             issued_at_us=applied_at_us,

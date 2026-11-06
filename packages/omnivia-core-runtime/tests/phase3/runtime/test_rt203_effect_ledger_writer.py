@@ -40,6 +40,7 @@ from omnivia_core_runtime.service.material_dispatch_safety import (
     EFFECT_SETTLED_APPLIED,
 )
 from omnivia_core_runtime.storage.agent_runtime import (
+    RuntimeWriter,
     issue_effect,
     read_effect_intent,
     record_local_effect,
@@ -362,6 +363,15 @@ def test_an_intent_is_issued_once_and_never_after_not_committed(
 
     assert settlements(owned.connection, 1) == [("issue-0001", "unknown")]
     assert settlements(owned.connection, 2) == [("decline-0002", "not_committed")]
+
+
+def test_the_standalone_is_the_only_public_way_to_issue() -> None:
+    # A writer is lent into a caller's transaction, and an `unknown` written there is
+    # not committed when the caller dispatches, so the writer exposes no issue.
+    public = {name for name in dir(RuntimeWriter) if not name.startswith("_")}
+    assert {name for name in public if name.startswith("issue")} == {
+        "issue_capability_grant"
+    }
 
 
 def test_issue_is_refused_inside_a_caller_transaction(owned: m1.Owned) -> None:
