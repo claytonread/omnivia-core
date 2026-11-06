@@ -887,6 +887,76 @@ def test_a_stimulus_ingested_between_declarations_does_not_release_the_hold(decl
     assert declared.observations()[-1] == (us(D1 + DAY), "dead_lettered", "automation_concurrency", 0, 0)
 
 
+def test_no_chat_caller_can_take_an_occurrences_key(declared: Workspace) -> None:
+    # The occurrence key is computable by anyone who knows the schedule. Taken as a command id
+    # (here or in another Conversation), a new message id or an idempotency key, it would make
+    # the post fail on a unique id or answer idempotency_conflict, and the occurrence go missed.
+    key = _key(D1)
+    declared.at(D1 - timedelta(hours=1))
+    probe = declared.dispatcher()
+    schedule = parse_schedule(TriggerSchedule.from_wire(spec(message_text="human text")))
+    head = probe._head(CONVERSATION_ID)
+    door = declared.chat()
+
+    def human(command_id: str, idempotency_key: str, **fields: Any) -> Any:
+        request = probe._request(command_id, PRINCIPAL, schedule, head)
+        command = {**request.input["command"], **fields}
+        return door.dispatch(
+            replace(
+                request,
+                metadata=replace(request.metadata, idempotency_key=idempotency_key),
+                input={**request.input, "command": command},
+            )
+        )
+
+    created = door.dispatch(
+        chat_harness._request(
+            chat_harness._create_conversation_command(
+                command_id="cmd-other-create", actor_id=PRINCIPAL, requestedAt="2026-11-06T12:00:00Z"
+            ),
+            command_name="CreateConversation",
+            idempotency_key="cmd-other-create",
+            request_id="req-other-create",
+            expected_conversation=None,
+        )
+    )
+    assert isinstance(created, SuccessResponseEnvelope), created
+    refused = [
+        human(key, "idem-human-1"),
+        human("cmd-human-2", key),
+        human("cmd-human-3", "idem-human-3", newMessageId=f"{key}.msg"),
+        door.dispatch(
+            chat_harness._request(
+                chat_harness._first_send_command(
+                    command_id=key, conversation_id="cmd-other-create.conv", actor_id=PRINCIPAL
+                ),
+                idempotency_key="idem-other-first",
+                request_id="req-other-first",
+                expected_conversation=None,
+            )
+        ),
+        door.dispatch(  # not only SubmitMessage: every command's id is reserved
+            chat_harness._request(
+                chat_harness._create_conversation_command(
+                    command_id="sched-other-create", actor_id=PRINCIPAL, requestedAt="2026-11-06T12:00:00Z"
+                ),
+                command_name="CreateConversation",
+                idempotency_key="idem-sched-create",
+                request_id="req-sched-create-2",
+                expected_conversation=None,
+            )
+        ),
+    ]
+    assert [response.error.code for response in refused if isinstance(response, ErrorResponseEnvelope)] == [
+        "invalid_request"
+    ] * len(refused)
+
+    declared.at(D1 + timedelta(seconds=5))
+    assert declared.dispatcher().run_pass() == ()
+    assert declared.posted() == [("service", PRINCIPAL, spec()["message_text"], "human")]
+    assert declared.observations() == [(us(D1), "accepted", None, 1, 1)]
+
+
 def _mcp_authoring_session(principal: str) -> AuthenticatedSession:
     """An installed MCP authoring principal's grant, as `InstalledMcpAuthority.authenticate` builds it."""
     held = {kind: frozenset(g.value for g in AUTHORING_POLICY if g.kind is kind) for kind in McpGrantKind}

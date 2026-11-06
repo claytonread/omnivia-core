@@ -196,6 +196,9 @@ from omnivia_core_runtime.storage.chat_attachments import (
     transition_staged_attachment,
 )
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.trigger_telemetry import (
+    SCHEDULE_OCCURRENCE_KEY_PREFIX,
+)
 
 __all__ = [
     "CANCEL_QUEUED_SUBMISSION_COMMAND",
@@ -581,6 +584,25 @@ def _invalid(field: str, rule: str) -> OperationError:
         ERROR_CODE_INVALID_REQUEST,
         f"the chat command field {field!r} {rule}",
     )
+
+
+_RESERVED_KEY_RULE: Final = (
+    f"begins with {SCHEDULE_OCCURRENCE_KEY_PREFIX!r}, which Core's schedule dispatcher reserves"
+)
+
+
+def _refuse_reserved_keys(command: object, context: OperationContext) -> None:
+    """The two fields this build derives durable identifiers from, and the idempotency key."""
+    document = command if isinstance(command, Mapping) else {}
+    for field in ("commandId", "newMessageId"):
+        value = document.get(field)
+        if isinstance(value, str) and value.startswith(SCHEDULE_OCCURRENCE_KEY_PREFIX):
+            raise _invalid(field, _RESERVED_KEY_RULE)
+    key = context.request.metadata.idempotency_key
+    if key is not None and key.startswith(SCHEDULE_OCCURRENCE_KEY_PREFIX):
+        raise OperationError(
+            ERROR_CODE_INVALID_REQUEST, f"the chat command idempotency key {_RESERVED_KEY_RULE}"
+        )
 
 
 # --- the request document ----------------------------------------------------------
@@ -5548,7 +5570,15 @@ def resolve_chat_command(
     not name someone else as the author of a record this request is about to write.
     The other commands here name an actor that is matched against a row this workspace
     already holds, so the check that matters there is the one against the row.
+
+    A schedule occurrence's key is its post's command id and idempotency key, and every
+    durable identifier the post derives from it, so it is the schedule dispatcher's alone,
+    as `trigger.ingest` reserves it: a caller who computed it could otherwise take the
+    occurrence. Every caller-reachable command is refused a command id, new message id or
+    idempotency key with that prefix.
     """
+    if author_type != "service":
+        _refuse_reserved_keys(request.command, context)
     if request.command_name == REVIEW_DECISION_COMMAND:
         review = _decode_review_decision(request.command)
         if review.workspace_id != context.workspace_id:

@@ -130,7 +130,10 @@ Owner decisions A10 and A11 (PM `2026-11-06-RESOLUTION-owner-accepts-16.md`) reo
   schedule admits no ingested stimulus, and no trigger admits an event key with the dispatcher's
   `sched-` prefix (both `invalid_request`, nothing written). The progress and overlap reads count
   only `sched-` keyed observations, so a stimulus ingested while the trigger carried no schedule
-  cannot advance, hold or release a schedule it is declared with later.
+  cannot advance, hold or release a schedule it is declared with later. The chat door reserves the
+  same prefix: no caller's `chat.command` may carry a `commandId`, `newMessageId` or idempotency
+  key beginning `sched-` (`invalid_request`), so a computed occurrence key cannot take the post's
+  ids or its idempotency claim. Only the dispatcher's `service`-author resolver may.
 - **Restart, established.** A committed, unclaimed scheduled turn is claimed once by the next
   generation worker. A mid-stream one stays `running`: RT-109 classifies its carrying job
   `no_open_attempt` and leaves it, nothing in production recovers its lease, and `max_attempts` is 1,

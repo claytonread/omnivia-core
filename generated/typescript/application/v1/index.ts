@@ -8047,7 +8047,10 @@ export type AnalysisTarget = GovernedMetricReference | GovernedDataViewReference
  * envelope. Workspace-scoped through the request envelope's selected workspace, so this payload
  * never carries a second, independent workspace identifier. The envelope's `idempotency_key` is
  * required by the catalogue and is what makes a repeated submission answer from the settled
- * outcome rather than appending a second message.
+ * outcome rather than appending a second message. A caller's command may not carry a
+ * `commandId`, a `newMessageId` or an envelope `idempotency_key` beginning `sched-`: Core's
+ * schedule dispatcher reserves that prefix for each occurrence's post, and such a command is
+ * refused as `invalid_request` before anything is written.
  */
 export interface ChatCommandInput {
   /**
