@@ -24,7 +24,12 @@ microphone restart"), with read-aloud stopped and no other capture of the actor'
 (one capture owner, spec §1 item 4). `turn_submitted` records an explicit Send Platform
 already made; it submits nothing.
 
-Named limits: a press while a turn runs is refused (no record requires it), and the
+Named limits: a press while a turn runs is refused (no record requires it); a readiness
+loss while a turn runs is reported once it settles, since failing from `thinking` would
+drop the running turn and, after reconnecting, admit a second Send while it still ran;
+`INSERT/UPDATE OR REPLACE` bypass 0089's DELETE guard, and its two partial unique indexes
+widen that (a fenced `UPDATE OR REPLACE ... SET state = 'listening'` on one session
+deletes the actor's other, capturing one); the service issues neither. The
 destination pin binds nothing at delivery -- `SaveDraft` carries no branch and there is
 one draft per Conversation and actor (owner decision B7), so "no retarget at Send" is
 Platform's V1-3 to hold. Core records no audio, transcript or device detail.
@@ -76,7 +81,7 @@ _TRANSITIONS: Final[Mapping[str, tuple[frozenset[str], str, str | None]]] = {
     "turn_settled": (frozenset({"thinking"}), "ready", None),
     "capture_interrupted": (frozenset({"listening"}), "interrupted", None),
     "recovered": (frozenset({"interrupted"}), "review", None),
-    "readiness_failed": (frozenset({"connecting", "ready"}), "failed", "readiness"),
+    "readiness_failed": (frozenset({"connecting", "ready", "review"}), "failed", "readiness"),
     "transcriber_failed": (frozenset({"listening", "review"}), "failed", "transcriber"),
     "reconnecting": (frozenset({"interrupted", "failed"}), "connecting", None),
     "ended": (_STATES - {"ended"}, "ended", None),

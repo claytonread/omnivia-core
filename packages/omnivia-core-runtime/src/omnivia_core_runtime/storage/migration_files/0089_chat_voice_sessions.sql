@@ -4,7 +4,8 @@
 -- Platform owns capture and presentation (owner answer A6). One row is one actor's session,
 -- pinned when it starts to one Conversation and one branch of it; the actor's `normal`
 -- draft there receives its transcripts through the ordinary SaveDraft. The service holds the
--- transition table and moves a row only on a fact Platform acknowledged.
+-- transition table and moves a row only on a fact Platform acknowledged, or ends it when its
+-- Conversation is archived or deleted.
 --
 -- Playback is its own column, separate from the session's capture and turn state (spec §1
 -- item 2, §5.2): a turn settles while read-aloud plays, and stopping read-aloud stops only
@@ -22,8 +23,14 @@
 -- Named limits, not closed here:
 -- * `INSERT OR REPLACE` and `UPDATE OR REPLACE` resolve a key conflict by deleting the other
 --   row without firing the DELETE guard (recursive triggers are off) -- the same pre-existing
---   gap as 0029's tables. The service never issues either.
+--   gap as 0029's tables. This table's two partial unique indexes widen it: a fenced
+--   `UPDATE OR REPLACE ... SET state = 'listening'` on session B deletes the actor's live
+--   capturing session A, and one into a Conversation's live slot deletes that slot's session.
+--   The service never issues either.
 -- * A push-to-talk press while a turn runs (`thinking`) is refused; no record requires it.
+-- * A readiness loss is not taken while a turn runs (`thinking`): it is reported once the
+--   turn settles, because failing from `thinking` would drop the running turn from the record
+--   and, after reconnecting, admit a second Send while the first still ran.
 -- * The destination pin binds nothing at delivery: SaveDraft carries no branchId and there is
 --   one draft per Conversation and actor (owner decision B7), so "no retarget at Send" is
 --   Platform's V1-3 to hold.

@@ -65,7 +65,7 @@ STATE_FACTS: dict[str, tuple[set[str], str]] = {
     "turn_settled": ({"thinking"}, "ready"),
     "capture_interrupted": ({"listening"}, "interrupted"),
     "recovered": ({"interrupted"}, "review"),
-    "readiness_failed": ({"connecting", "ready"}, "failed"),
+    "readiness_failed": ({"connecting", "ready", "review"}, "failed"),
     "transcriber_failed": ({"listening", "review"}, "failed"),
     "reconnecting": ({"interrupted", "failed"}, "connecting"),
     "ended": (set(STATES) - {"ended"}, "ended"),
@@ -493,6 +493,7 @@ def test_one_capture_owner_per_actor_across_conversations(seeded: m1.Owned) -> N
 def test_a_failure_states_its_reason_and_reconnection_rechecks_readiness_first(seeded: m1.Owned) -> None:
     for state, fact, reason in (
         ("ready", "readiness_failed", "readiness"),
+        ("review", "readiness_failed", "readiness"),  # refuter F4: a permission or model loss found in review
         ("review", "transcriber_failed", "transcriber"),
         ("listening", "transcriber_failed", "transcriber"),
     ):
