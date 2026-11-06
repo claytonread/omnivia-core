@@ -788,6 +788,39 @@
       "sha256": "7afb596198c114cabdd460029fea3c3775d72ab6c43600282716e5b5d222fd11",
       "introduced_commit": "0cb436605b643c676171487d3a63c011351a6dfb",
       "accepted_commit": null
+    },
+    {
+      "number": 89,
+      "filename": "0089_reserved.sql",
+      "owner": "Reserved",
+      "repository": "omnivia-core",
+      "state": "reserved",
+      "predecessor": 88,
+      "sha256": null,
+      "introduced_commit": null,
+      "accepted_commit": null
+    },
+    {
+      "number": 90,
+      "filename": "0090_reserved.sql",
+      "owner": "Reserved",
+      "repository": "omnivia-core",
+      "state": "reserved",
+      "predecessor": 89,
+      "sha256": null,
+      "introduced_commit": null,
+      "accepted_commit": null
+    },
+    {
+      "number": 91,
+      "filename": "0091_runtime_trigger_schedules.sql",
+      "owner": "Workflow Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 90,
+      "sha256": "f111cf5ce448e3b81e46251abbd4662f1ea7d488914f619b7f0bbf8d8ce90e4f",
+      "introduced_commit": "62c0abe0fb6c751cbee15b2c09ad85fb1a104296",
+      "accepted_commit": null
     }
   ]
 }
