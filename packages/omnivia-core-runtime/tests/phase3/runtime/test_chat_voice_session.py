@@ -128,7 +128,8 @@ def _dispatch(holder: m1.Owned, name: str, command: dict[str, Any]) -> Any:
 
 
 def _start_command(command_id: str | None = None, **fields: Any) -> dict[str, Any]:
-    return {
+    """A start; `branchId=None` omits the branch (a new chat)."""
+    command = {
         "protocolVersion": PROTOCOL_VERSION,
         "commandId": command_id or _command_id("start"),
         "workspaceId": WORKSPACE_ID,
@@ -137,6 +138,7 @@ def _start_command(command_id: str | None = None, **fields: Any) -> dict[str, An
         "actorId": PRINCIPAL,
         **fields,
     }
+    return {key: value for key, value in command.items() if value is not None}
 
 
 def _report_command(
@@ -156,7 +158,7 @@ def _report_command(
     }
     if fact == "capture_interrupted" and "interruption" not in fields:
         command["interruption"] = "sleep"
-    return command
+    return {key: value for key, value in command.items() if value is not None}
 
 
 def _completed(response: Any) -> tuple[str, int]:
@@ -351,11 +353,12 @@ def _raw_session(
     actor_id: str = PRINCIPAL,
     state: str = "connecting",
     playback: str = "idle",
+    branch_id: str | None = BRANCH_ID,
 ) -> None:
     with _fenced(holder):
         holder.connection.execute(
             _RAW_INSERT,
-            (WORKSPACE_ID, session_id, CONVERSATION_ID, BRANCH_ID, actor_id, state, playback, BASE_US, BASE_US),
+            (WORKSPACE_ID, session_id, CONVERSATION_ID, branch_id, actor_id, state, playback, BASE_US, BASE_US),
         )
 
 
@@ -466,26 +469,58 @@ def test_one_live_session_per_actor_and_conversation_and_a_replayed_start_opens_
     assert _start(seeded) != first[0]
 
 
-def test_one_capture_owner_per_actor_across_conversations(seeded: m1.Owned) -> None:
-    """Refuter p1: spec §1 item 4 -- one capture owner, never two live captures."""
-    _other_conversation(seeded)
-    mine, version = _drive(seeded, "listening")
-    other = _start(seeded, conversationId=OTHER_CONVERSATION, branchId=OTHER_BRANCH)
+def _lost_capture_then_capture_elsewhere(holder: m1.Owned) -> tuple[str, int, str, int, dict[str, Any]]:
+    """A listening in the seeded conversation, its stop lost; B in the other one, ready."""
+    lost, lost_version = _drive(holder, "listening")
     elsewhere = {"conversationId": OTHER_CONVERSATION, "branchId": OTHER_BRANCH}
-    _, other_version = _completed(_report(seeded, other, "readiness_confirmed", 1, **elsewhere))
-    _refused(_report(seeded, other, "capture_started", other_version, **elsewhere), "conflict")
-    assert _state(seeded, other) == ("ready", "idle", other_version)
-    # The schema holds it too: a second listening row is refused.
+    other = _start(holder, **elsewhere)
+    _, other_version = _completed(_report(holder, other, "readiness_confirmed", 1, **elsewhere))
+    return lost, lost_version, other, other_version, elsewhere
+
+
+def test_one_capture_owner_a_capture_elsewhere_interrupts_a_capture_whose_stop_was_lost(seeded: m1.Owned) -> None:
+    """Refuter p1 and V1-3 item 3: one capture owner, and a lost `capture_stopped` blocks nothing."""
+    _other_conversation(seeded)
+    lost, lost_version, other, other_version, elsewhere = _lost_capture_then_capture_elsewhere(seeded)
+    command = _report_command(other, "capture_started", other_version, **elsewhere)
+    first = _completed(_dispatch(seeded, "ReportVoiceSessionFact", command))
+    assert _state(seeded, other) == ("listening", "idle", other_version + 1)
+    # Platform acknowledged B's source start, so A no longer owns the microphone.
+    assert _row(seeded, lost)[:5] == ("interrupted", "idle", "owner", None, lost_version + 1)
+    assert _read(seeded)["session"]["interruption"] == "owner"  # findable in its own conversation
+    # A replayed capture start answers from its settled outcome and interrupts nothing again.
+    assert _completed(_dispatch(seeded, "ReportVoiceSessionFact", command)) == first
+    assert _state(seeded, lost) == ("interrupted", "idle", lost_version + 1)
+    # Never resumed: the interrupted capture goes to review or a fresh check, never listening.
+    _refused(_report(seeded, lost, "capture_started", lost_version + 1), "conflict")
+    # The schema still holds one capturing session per actor.
     with _fenced(seeded), pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
         seeded.connection.execute(
-            "UPDATE omnivia_chat_voice_sessions SET state = 'listening', version = version + 1 "
-            "WHERE voice_session_id = ?",
-            (other,),
+            "UPDATE omnivia_chat_voice_sessions SET state = 'listening', interruption = NULL, "
+            "version = version + 1 WHERE voice_session_id = ?",
+            (lost,),
         )
-    # Once the first capture stops, the other may capture.
-    _completed(_report(seeded, mine, "capture_stopped", version))
-    _completed(_report(seeded, other, "capture_started", other_version, **elsewhere))
-    assert _state(seeded, other)[0] == "listening"
+
+
+def test_a_capture_lost_before_a_restart_is_interrupted_by_the_next_capture(tmp_path: Path) -> None:
+    path = tmp_path / "workspace.sqlite"
+    materialise_phase0_baseline(path)
+    m1.bootstrap_and_migrate(path, workspace_id=m1.WORKSPACE_ID)
+    holder = m1.take_ownership(path)
+    try:
+        gb05._seed_restart_workspace(holder)
+        _other_conversation(holder)
+        lost, lost_version, other, other_version, elsewhere = _lost_capture_then_capture_elsewhere(holder)
+    finally:
+        holder.connection.close()
+    restarted = m1.take_ownership(path)
+    try:
+        assert _state(restarted, lost) == ("listening", "idle", lost_version)
+        _completed(_report(restarted, other, "capture_started", other_version, **elsewhere))
+        assert _row(restarted, lost)[:3] == ("interrupted", "idle", "owner")
+        assert _state(restarted, other)[0] == "listening"
+    finally:
+        restarted.connection.close()
 
 
 # --- failure, interruption and reconnection --------------------------------------------
@@ -730,6 +765,59 @@ def _row_updated(holder: m1.Owned, session_id: str) -> int:
             "SELECT updated_at_us FROM omnivia_chat_voice_sessions WHERE voice_session_id = ?", (session_id,)
         ).fetchone()[0]
     )
+
+
+def test_a_new_chat_gets_a_branch_less_session_that_its_first_send_ends_never_retargets(seeded: m1.Owned) -> None:
+    """V1-3 gap 1: dictating the first message of a new chat, which has no branch yet."""
+    assert isinstance(_dispatcher(seeded).dispatch(gb01._create_request()), SuccessResponseEnvelope)
+    new_chat = {"conversationId": gb01.COLD_CONVERSATION_ID, "branchId": None}
+    session_id = _start(seeded, **new_chat)
+    assert "branchId" not in _read(seeded, conversationId=gb01.COLD_CONVERSATION_ID)["session"]
+    version = 1
+    for fact in ("readiness_confirmed", "capture_started", "capture_stopped"):
+        _, version = _completed(_report(seeded, session_id, fact, version, **new_chat))
+    # Delivery: the transcript goes to the Conversation's one draft, which names no branch (D2).
+    save = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "commandId": _command_id("save"),
+        "workspaceId": WORKSPACE_ID,
+        "conversationId": gb01.COLD_CONVERSATION_ID,
+        "actorId": PRINCIPAL,
+        "mode": "normal",
+        "text": "the dictated first message",
+        "attachmentReferences": [],
+        "contextReferences": [],
+    }
+    assert isinstance(_dispatch(seeded, "SaveDraft", save), SuccessResponseEnvelope)
+    # No retarget: a report that names a branch is not about this session.
+    _refused(
+        _report(seeded, session_id, "turn_submitted", version, conversationId=gb01.COLD_CONVERSATION_ID),
+        "conflict",
+    )
+    # The explicit Send gives the chat its first branch, and ends the branch-less session.
+    assert isinstance(_dispatcher(seeded).dispatch(gb01._first_send_request()), SuccessResponseEnvelope)
+    assert _row(seeded, session_id)[:5] == ("ended", "idle", None, None, version + 1)
+    assert _row(seeded, session_id)[6] is None  # still pinned to "no branch"
+    assert _read(seeded, conversationId=gb01.COLD_CONVERSATION_ID) == {"found": False}
+    _refused(_report(seeded, session_id, "turn_submitted", version + 1, **new_chat), "conflict")
+    # The next press starts a new session, pinned to the branch the send created.
+    _refused(_dispatch(seeded, "StartVoiceSession", _start_command(**new_chat)), "conflict")
+    pinned = _start(seeded, conversationId=gb01.COLD_CONVERSATION_ID, branchId=gb01.COLD_BRANCH_ID)
+    session = _read(seeded, conversationId=gb01.COLD_CONVERSATION_ID)["session"]
+    assert (session["voiceSessionId"], session["branchId"]) == (pinned, gb01.COLD_BRANCH_ID)
+
+
+def test_a_conversation_with_a_branch_takes_no_branch_less_session(seeded: m1.Owned) -> None:
+    _refused(_dispatch(seeded, "StartVoiceSession", _start_command(branchId=None)), "conflict")
+    with pytest.raises(sqlite3.IntegrityError, match="only in a conversation with no branch"):
+        _raw_session(seeded, "voice-branchless", branch_id=None)
+    # Nor does a pinned session lose its branch, or a branch-less one gain one.
+    _raw_session(seeded, "voice-pinned")
+    with _fenced(seeded), pytest.raises(sqlite3.IntegrityError, match="never moves"):
+        seeded.connection.execute(
+            "UPDATE omnivia_chat_voice_sessions SET branch_id = NULL, version = 2 "
+            "WHERE voice_session_id = 'voice-pinned'"
+        )
 
 
 # --- migration 0089 --------------------------------------------------------------------

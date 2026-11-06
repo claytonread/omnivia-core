@@ -3,14 +3,21 @@
 Core owns voice session semantics and Platform owns capture and presentation (reopen
 handoff §2, owner answer A6). `StartVoiceSession` opens one actor's session, with a
 server-issued id, pinned for its whole life to one Conversation and one open branch of
-it; the actor's `normal` draft there receives its transcripts through the ordinary
-`SaveDraft`, so this module writes no draft and sends nothing. Every later command
+it -- or, in a new chat that has no branch yet, to the Conversation and no branch. The
+actor's `normal` draft there receives its transcripts through the ordinary `SaveDraft`,
+which names no branch (D2), so this module writes no draft and sends nothing. A
+branch-less session is never given a branch: the first send, which gives the Conversation
+its first branch, ends it in that transaction, and the next press starts a session pinned
+to the new branch. Every later command
 restates that destination, and a session of another actor or pinned anywhere else is the
 same conflict as none at all; migration 0089 also refuses any change to it, so a session
 never moves.
 
-Only Platform's acknowledgements move a session -- except that archiving or deleting its
-Conversation ends it in that command's transaction. `ReportVoiceSessionFact` states one
+Only Platform's acknowledgements move a session, with three exceptions, each in the
+transaction of the command that causes it and each only ever an end or a stop: archiving
+or deleting its Conversation ends it; a branch-less one's first send ends it; and an
+accepted `capture_started` of another of the actor's sessions interrupts it (`owner`) if
+it was still `listening`. `ReportVoiceSessionFact` states one
 fact Platform observed, at the version it last saw. The session's capture and turn state
 and its read-aloud playback are separate (spec §1 item 2, §5.2): :data:`_TRANSITIONS`
 moves the state and :data:`_PLAYBACK` moves playback, so a turn settles while read-aloud
@@ -20,8 +27,8 @@ retry or resume. No fact reaches `listening` from `interrupted` or `failed`: an
 interruption (the spec's "recording/paused -> interrupted", owner/device/permission/
 lock/sleep loss, §5.1) goes to review (`recovered`) or to a fresh readiness check
 (`reconnecting`), and capture needs a new acknowledged source start ("never automatic
-microphone restart"), with read-aloud stopped and no other capture of the actor's live
-(one capture owner, spec §1 item 4). `turn_submitted` records an explicit Send Platform
+microphone restart"), with read-aloud stopped; the capture start then interrupts any
+other `listening` session of the actor (one capture owner, spec §1 item 4). `turn_submitted` records an explicit Send Platform
 already made; it submits nothing.
 
 Named limits: a press while a turn runs is refused (no record requires it); the session
@@ -100,11 +107,11 @@ _PLAYBACK: Final[Mapping[str, tuple[frozenset[str], str, frozenset[str] | None]]
 
 _MESSAGE_CONVERSATION: Final = "the conversation this command names is not an active conversation of this workspace"
 _MESSAGE_BRANCH: Final = "the branch this command names is not an open branch of that conversation"
+_MESSAGE_HAS_BRANCH: Final = "this conversation already has a branch, so a voice session names one"
 _MESSAGE_LIVE: Final = "this actor already has a live voice session in this conversation"
 _MESSAGE_SESSION: Final = "no voice session of this actor is pinned to this conversation and branch"
 _MESSAGE_VERSION: Final = "the voice session is not at the version this command expects"
 _MESSAGE_TRANSITION: Final = "the voice session's current state does not take this fact"
-_MESSAGE_CAPTURING: Final = "this actor already has a capturing voice session"
 
 _COLUMNS: Final = (
     "voice_session_id, conversation_id, branch_id, actor_id, state, playback, interruption, "
@@ -121,7 +128,6 @@ def _session(row: tuple[Any, ...]) -> dict[str, Any]:
     session: dict[str, Any] = {
         "voiceSessionId": row[0],
         "conversationId": row[1],
-        "branchId": row[2],
         "actorId": row[3],
         "state": row[4],
         "playback": row[5],
@@ -129,6 +135,8 @@ def _session(row: tuple[Any, ...]) -> dict[str, Any]:
         "createdAt": timestamp(row[9]),
         "updatedAt": timestamp(row[10]),
     }
+    if row[2] is not None:
+        session["branchId"] = row[2]
     if row[6] is not None:
         session["interruption"] = row[6]
     if row[7] is not None:
@@ -149,15 +157,22 @@ def live_voice_session(
 
 
 def end_conversation_voice_sessions(
-    connection: sqlite3.Connection, *, workspace_id: str, conversation_id: str, at_us: int
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    at_us: int,
+    branchless: bool = False,
 ) -> None:
-    """End every live session of a Conversation that is being archived or deleted.
+    """End a Conversation's live sessions whose destination is going away.
 
-    Called by `ArchiveConversation` and `DeleteConversation` inside their own transaction.
-    Both states are terminal, so the session's destination is gone for good; a live row
-    left behind would still count as its actor's capture owner after the Conversation
-    stopped answering reads, and the actor could never capture again. This is the one
-    move Core makes without a report, and it only ever ends a session.
+    Called inside the transaction of the command that removes it: `ArchiveConversation`
+    and `DeleteConversation` end every live session (both states are terminal, and a live
+    row left behind would still count as its actor's capture owner after the Conversation
+    stopped answering reads), and the first `SubmitMessage` ends the branch-less ones
+    (`branchless`), whose "no branch yet" destination it ends -- never retargeted to the
+    new branch. With the stale-capture interrupt in `_report`, these are the only moves
+    Core makes without a report on that session, and they only end or stop.
     """
     connection.execute(
         "UPDATE omnivia_chat_voice_sessions SET state = 'ended', playback = 'idle', "
@@ -165,8 +180,9 @@ def end_conversation_voice_sessions(
         # A wall clock stepped back must not abort the archive or delete on 0089's
         # monotonic `updated_at_us`: the instant never moves backwards.
         "updated_at_us = max(updated_at_us, ?) "
-        "WHERE workspace_id = ? AND conversation_id = ? AND state <> 'ended'",
-        (at_us, workspace_id, conversation_id),
+        "WHERE workspace_id = ? AND conversation_id = ? AND state <> 'ended' "
+        "AND (? = 0 OR branch_id IS NULL)",
+        (at_us, workspace_id, conversation_id, branchless),
     )
 
 
@@ -191,9 +207,18 @@ def _start(request: Mapping[str, Any]) -> ChatCommand:
         )
         if conversation is None or conversation.state != "active":
             raise ChatAggregateConflict(_MESSAGE_CONVERSATION)
-        branch = read_branch(connection, workspace_id=workspace_id, branch_id=request["branchId"])
-        if branch is None or branch.conversation_id != request["conversationId"] or branch.state != "open":
-            raise ChatAggregateConflict(_MESSAGE_BRANCH)
+        branch_id = request.get("branchId")
+        if branch_id is None:
+            # A new chat: pinned to the Conversation and no branch, only while it has none.
+            if connection.execute(
+                "SELECT 1 FROM omnivia_chat_message_branches WHERE workspace_id = ? AND conversation_id = ?",
+                (workspace_id, request["conversationId"]),
+            ).fetchone():
+                raise ChatAggregateConflict(_MESSAGE_HAS_BRANCH)
+        else:
+            branch = read_branch(connection, workspace_id=workspace_id, branch_id=branch_id)
+            if branch is None or branch.conversation_id != request["conversationId"] or branch.state != "open":
+                raise ChatAggregateConflict(_MESSAGE_BRANCH)
         if live_voice_session(
             connection,
             workspace_id=workspace_id,
@@ -213,7 +238,7 @@ def _start(request: Mapping[str, Any]) -> ChatCommand:
                 workspace_id,
                 session_id,
                 request["conversationId"],
-                request["branchId"],
+                request.get("branchId"),
                 request["actorId"],
                 settlement.settled_at_us,
                 settlement.settled_at_us,
@@ -224,12 +249,7 @@ def _start(request: Mapping[str, Any]) -> ChatCommand:
     return command
 
 
-def _next(
-    connection: sqlite3.Connection,
-    workspace_id: str,
-    request: Mapping[str, Any],
-    row: tuple[Any, ...],
-) -> tuple[str, str, str | None, str | None]:
+def _next(request: Mapping[str, Any], row: tuple[Any, ...]) -> tuple[str, str, str | None, str | None]:
     """The (state, playback, interruption, failure) one fact takes the session to, or a conflict."""
     state, playback, fact = row[0], row[1], request["fact"]
     if fact in _PLAYBACK:
@@ -240,18 +260,10 @@ def _next(
     sources, target_state, target_failure = _TRANSITIONS[fact]
     if state not in sources:
         raise ChatAggregateConflict(_MESSAGE_TRANSITION)
-    if fact == "capture_started":
+    if fact == "capture_started" and playback in ("speaking", "paused"):
         # The microphone never records OmniVia's own speech: a press stops read-aloud
         # first, and Platform acknowledges that before the capture start.
-        if playback in ("speaking", "paused"):
-            raise ChatAggregateConflict(_MESSAGE_TRANSITION)
-        # One capture owner (spec §1 item 4): no other session of this actor captures.
-        if connection.execute(
-            "SELECT 1 FROM omnivia_chat_voice_sessions WHERE workspace_id = ? AND actor_id = ? "
-            "AND state = 'listening'",
-            (workspace_id, request["actorId"]),
-        ).fetchone():
-            raise ChatAggregateConflict(_MESSAGE_CAPTURING)
+        raise ChatAggregateConflict(_MESSAGE_TRANSITION)
     return target_state, "idle" if fact == "ended" else playback, request.get("interruption"), target_failure
 
 
@@ -264,13 +276,13 @@ def _report(request: Mapping[str, Any]) -> ChatCommand:
         row = connection.execute(
             "SELECT state, playback, interruption, failure, version FROM omnivia_chat_voice_sessions "
             "WHERE workspace_id = ? AND voice_session_id = ? AND actor_id = ? "
-            "AND conversation_id = ? AND branch_id = ?",
+            "AND conversation_id = ? AND branch_id IS ?",
             (
                 workspace_id,
                 request["voiceSessionId"],
                 request["actorId"],
                 request["conversationId"],
-                request["branchId"],
+                request.get("branchId"),
             ),
         ).fetchone()
         # An archived or deleted Conversation (both terminal) takes `ended` and nothing else.
@@ -281,7 +293,19 @@ def _report(request: Mapping[str, Any]) -> ChatCommand:
         version = row[4]
         if version != request["expectedVersion"]:
             raise ChatAggregateConflict(_MESSAGE_VERSION)
-        state, playback, interruption, failure = _next(connection, workspace_id, request, tuple(row))
+        state, playback, interruption, failure = _next(request, tuple(row))
+        if request["fact"] == "capture_started":
+            # One capture owner (spec §1 item 4). Platform acknowledged this source start,
+            # so any other session of the actor still recorded `listening` -- its stop lost
+            # to a crash, a quit, an unreachable Core or a lost answer -- no longer owns
+            # the microphone: it is interrupted for `owner` loss, never resumed. Before this
+            # session's own write, so 0089's capturing index never sees two.
+            connection.execute(
+                "UPDATE omnivia_chat_voice_sessions SET state = 'interrupted', interruption = 'owner', "
+                "version = version + 1, updated_at_us = max(updated_at_us, ?) "
+                "WHERE workspace_id = ? AND actor_id = ? AND state = 'listening'",
+                (settlement.settled_at_us, workspace_id, request["actorId"]),
+            )
         connection.execute(
             "UPDATE omnivia_chat_voice_sessions SET state = ?, playback = ?, interruption = ?, "
             "failure = ?, version = ?, updated_at_us = max(updated_at_us, ?) "

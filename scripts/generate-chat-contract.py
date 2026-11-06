@@ -589,7 +589,9 @@
 #     Platform owns capture and presentation; migration 0089). `StartVoiceSession`
 #     and `ReportVoiceSessionFact` join the closed `ChatCommandName`, and
 #     `VoiceSessionQuery` joins chat.query's closed list. A session is pinned to one
-#     Conversation and branch, has a server-issued id, and only Platform's
+#     Conversation and branch (or, in a new chat before its first branch, to the
+#     Conversation and no branch, ended by that first send), has a server-issued
+#     id, and only Platform's
 #     acknowledged facts move it through the closed table `VoiceSessionFact`
 #     states; read-aloud is its own `playback` state, separate from capture and
 #     the turn (spec §1 item 2, §5.2). New $defs and two new registry members
@@ -704,7 +706,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "a79c41b20b7fa9ce58dbebf763338cab300f211eaa66bcc7489a0eff1615a198"
+    "27e8d2408945cff11e15395e2763db120281644e34fb82944fda47bbad311b84"
 )
 
 
