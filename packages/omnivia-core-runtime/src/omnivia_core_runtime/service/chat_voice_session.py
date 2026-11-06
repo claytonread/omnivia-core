@@ -9,7 +9,8 @@ restates that destination, and a session of another actor or pinned anywhere els
 same conflict as none at all; migration 0089 also refuses any change to it, so a session
 never moves.
 
-Only Platform's acknowledgements move a session. `ReportVoiceSessionFact` states one
+Only Platform's acknowledgements move a session -- except that archiving or deleting its
+Conversation ends it in that command's transaction. `ReportVoiceSessionFact` states one
 fact Platform observed, at the version it last saw. The session's capture and turn state
 and its read-aloud playback are separate (spec §1 item 2, §5.2): :data:`_TRANSITIONS`
 moves the state and :data:`_PLAYBACK` moves playback, so a turn settles while read-aloud
@@ -52,6 +53,7 @@ __all__ = [
     "REPORT_VOICE_SESSION_FACT_COMMAND",
     "START_VOICE_SESSION_COMMAND",
     "VOICE_SESSION_COMMANDS",
+    "end_conversation_voice_sessions",
     "live_voice_session",
     "voice_session_command",
 ]
@@ -139,6 +141,25 @@ def live_voice_session(
         (workspace_id, actor_id, conversation_id),
     ).fetchone()
     return None if row is None else _session(row)
+
+
+def end_conversation_voice_sessions(
+    connection: sqlite3.Connection, *, workspace_id: str, conversation_id: str, at_us: int
+) -> None:
+    """End every live session of a Conversation that is being archived or deleted.
+
+    Called by `ArchiveConversation` and `DeleteConversation` inside their own transaction.
+    Both states are terminal, so the session's destination is gone for good; a live row
+    left behind would still count as its actor's capture owner after the Conversation
+    stopped answering reads, and the actor could never capture again. This is the one
+    move Core makes without a report, and it only ever ends a session.
+    """
+    connection.execute(
+        "UPDATE omnivia_chat_voice_sessions SET state = 'ended', playback = 'idle', "
+        "interruption = NULL, failure = NULL, version = version + 1, updated_at_us = ? "
+        "WHERE workspace_id = ? AND conversation_id = ? AND state <> 'ended'",
+        (at_us, workspace_id, conversation_id),
+    )
 
 
 def _result(name: str, request: Mapping[str, Any], session_id: str, version: int) -> Mapping[str, Any]:

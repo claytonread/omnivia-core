@@ -660,6 +660,36 @@ def test_a_deleted_conversations_session_takes_ended_and_nothing_else(seeded: m1
     _refused(_dispatch(seeded, "StartVoiceSession", _start_command(**elsewhere)), "conflict")
 
 
+@pytest.mark.parametrize("lifecycle", ["DeleteConversation", "ArchiveConversation"])
+def test_deleting_or_archiving_a_conversation_ends_its_sessions_and_frees_the_capture_owner(
+    seeded: m1.Owned, lifecycle: str
+) -> None:
+    """Refuter F1: a capture in a Conversation that goes away does not block every later one."""
+    _other_conversation(seeded)
+    elsewhere = {"conversationId": OTHER_CONVERSATION, "branchId": OTHER_BRANCH}
+    gone = _start(seeded, **elsewhere)
+    version = 1
+    for fact in ("readiness_confirmed", "playback_started", "playback_failed", "capture_started"):
+        _, version = _completed(_report(seeded, gone, fact, version, **elsewhere))
+    assert _state(seeded, gone) == ("listening", "failed", version)
+    command_id = _command_id(lifecycle)
+    command = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "commandId": command_id,
+        "workspaceId": WORKSPACE_ID,
+        "conversationId": OTHER_CONVERSATION,
+        "actorId": PRINCIPAL,
+    }
+    assert isinstance(_dispatch(seeded, lifecycle, command), SuccessResponseEnvelope)
+    assert _row(seeded, gone)[:5] == ("ended", "idle", None, None, version + 1)
+    if lifecycle == "DeleteConversation":
+        _refused(_ask(seeded, conversationId=OTHER_CONVERSATION), "not_found")
+    else:
+        assert _read(seeded, conversationId=OTHER_CONVERSATION) == {"found": False}
+    # The actor captures again in a live Conversation.
+    _drive(seeded, "listening")
+
+
 # --- migration 0089 --------------------------------------------------------------------
 
 
