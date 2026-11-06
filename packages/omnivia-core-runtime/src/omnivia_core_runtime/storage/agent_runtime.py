@@ -99,6 +99,7 @@ from omnivia_core.contracts.v1 import (
     EFFECT_OUTCOME_COMMITTED,
     EFFECT_OUTCOME_NOT_COMMITTED,
     EFFECT_OUTCOME_UNKNOWN,
+    RUN_STATUS_RUNNING,
     RUN_TERMINAL_STATUSES,
     WAIT_STATUS_PENDING,
     ApiError,
@@ -1118,7 +1119,55 @@ class RuntimeWriter:
         Private, because nothing may be dispatched until the transaction this lands
         in has committed: the standalone :func:`issue_effect` is the only public issue
         path, and :func:`record_local_effect` the only other caller.
+
+        Every issue also passes the stop gate here: the attempt must still be open,
+        the run running, and no stop request unsettled. A stop that settled with no
+        obligations must not be followed by an effect issued under the run it
+        stopped.
         """
+        # Local import: runtime_stop imports this module.
+        from omnivia_core_runtime.storage.runtime_stop import (
+            read_unsettled_stop_request,
+        )
+
+        intent = read_effect_intent(
+            self.connection,
+            workspace_id=self.workspace_id,
+            effect_intent_id=effect_intent_id,
+        )
+        if intent is None:
+            raise StorageError(
+                f"effect intent {effect_intent_id!r} is not declared in this workspace"
+            )
+        if self._exists(
+            "SELECT 1 FROM omnivia_runtime_attempt_outcomes "
+            "WHERE workspace_id = ? AND attempt_id = ?",
+            (self.workspace_id, intent.attempt_id),
+        ):
+            raise StorageError(
+                f"attempt {intent.attempt_id!r} is closed; an effect is issued only "
+                "while its attempt is open"
+            )
+        status = self.connection.execute(
+            "SELECT run_status FROM omnivia_runtime_events "
+            "WHERE workspace_id = ? AND run_id = ? ORDER BY sequence DESC LIMIT 1",
+            (self.workspace_id, intent.run_id),
+        ).fetchone()
+        if status is None or status[0] != RUN_STATUS_RUNNING:
+            raise StorageError(
+                f"run {intent.run_id!r} is not running; an effect is issued only "
+                "while its run is"
+            )
+        if (
+            read_unsettled_stop_request(
+                self.connection, workspace_id=self.workspace_id, run_id=intent.run_id
+            )
+            is not None
+        ):
+            raise StorageError(
+                f"run {intent.run_id!r} has an unsettled stop request; nothing is "
+                "issued under a stop"
+            )
         self._append_first_settlement(
             effect_intent_id=effect_intent_id,
             effect_settlement_id=effect_settlement_id,

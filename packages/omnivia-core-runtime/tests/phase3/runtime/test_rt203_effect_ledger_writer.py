@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
 import test_application_audit_idempotency_migration as m1
+import test_c05_runtime_stop_progress_migration as m42
 import test_rt102_agent_runtime_migration as m18
 import test_rt203_approval_capability_grant_migration as m203
 import test_rt203_approval_capability_grant_repository as r203
@@ -417,6 +418,59 @@ def test_a_crash_after_the_compare_and_set_before_commit_leaves_it_unissued(
 
     issue(owned)
     assert settlements(owned.connection) == [("issue-0001", "unknown")]
+
+
+def close_attempt(holder: m1.Owned) -> None:
+    with guarded(holder):
+        m18.insert_attempt_outcome(
+            holder, status="cancelled", finished_at_us=BASE_US + 2 * MS
+        )
+
+
+def cancel_run(holder: m1.Owned) -> None:
+    with guarded(holder):
+        m18.insert_event(
+            holder,
+            sequence=2,
+            runtime_event_id="evt-cancel-0001",
+            occurred_at_us=BASE_US + 2 * MS,
+            event_kind="run.cancelled",
+            run_status="cancelled",
+        )
+
+
+def request_stop(holder: m1.Owned) -> None:
+    with guarded(holder):
+        insert(holder, "omnivia_runtime_stop_requests", m42.stop_request_row())
+
+
+#: Each closes exactly one of the three conditions an issue needs.
+STOP_GATE: dict[str, tuple[Callable[[m1.Owned], None], str]] = {
+    "attempt_closed": (close_attempt, "attempt .* is closed"),
+    "run_not_running": (cancel_run, "is not running"),
+    "stop_unsettled": (request_stop, "unsettled stop request"),
+}
+ISSUE_PATHS: dict[str, Callable[[m1.Owned], None]] = {
+    "issue_effect": issue,
+    "record_local_effect": local,
+}
+
+
+@pytest.mark.parametrize("path", sorted(ISSUE_PATHS))
+@pytest.mark.parametrize("gate", sorted(STOP_GATE))
+def test_nothing_is_issued_past_the_stop_gate(
+    owned: m1.Owned, gate: str, path: str
+) -> None:
+    seed(owned)
+    declare(owned)
+    close, refusal = STOP_GATE[gate]
+    close(owned)
+
+    with pytest.raises(StorageError, match=refusal):
+        ISSUE_PATHS[path](owned)
+    assert settlements(owned.connection) == []
+    assert count(owned.connection, m23.RECEIPTS) == 0
+    assert action_state(owned.connection) == EFFECT_PREDECLARED
 
 
 # --- receipt, not_committed, APPLIED ---------------------------------------------------
