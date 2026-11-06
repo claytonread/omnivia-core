@@ -66,6 +66,18 @@ def read_action_effect_state(
     )
     if head.resolution == EFFECT_HEAD_BRANCHED:
         return ACTION_EFFECT_BRANCHED
+    if (
+        head.outcome is None
+        and connection.execute(
+            "SELECT 1 FROM omnivia_runtime_effect_receipts "
+            "WHERE workspace_id = ? AND effect_intent_id = ?",
+            (workspace_id, effect_intent_id),
+        ).fetchone()
+        is not None
+    ):
+        # Observed with no issue record. 0023 admits that row and the writer never
+        # writes it; the effect may be in the world, so it is never issued again.
+        return EFFECT_ISSUED_UNKNOWN
     return _ACTION_STATE_BY_HEAD_OUTCOME[head.outcome]
 
 

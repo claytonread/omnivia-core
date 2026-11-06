@@ -672,6 +672,23 @@ def test_every_not_committed_head_is_terminal_and_never_dispatchable(
     assert action_state(owned.connection, 99) is None
 
 
+def test_a_receipt_with_no_settlement_is_never_dispatchable(owned: m1.Owned) -> None:
+    seed(owned)
+    declare(owned)
+    # 0023 admits a receipt with no issue record; this writer never writes one.
+    with guarded(owned):
+        insert(
+            owned,
+            m23.RECEIPTS,
+            m23.receipt_row(effect_intent_id=iid(1), observed_at_us=BASE_US + 3 * MS),
+        )
+
+    assert action_state(owned.connection) == EFFECT_ISSUED_UNKNOWN
+    assert action_state(owned.connection) not in ACTION_DISPATCHABLE_EFFECT_STATES
+    with pytest.raises(StorageError, match="at most once"):
+        issue(owned)
+
+
 # --- the local composite ---------------------------------------------------------------
 
 
