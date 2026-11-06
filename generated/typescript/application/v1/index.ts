@@ -3045,8 +3045,9 @@ export function isWorkflowResumeDiagnostic(value: unknown): value is WorkflowRes
 
 /**
  * The kind of stimulus a trigger declares. Closed: a value outside this vocabulary is refused.
- * Declaring a kind starts nothing, and `schedule` names no scheduler; the one stimulus this
- * build admits is `trigger.ingest`.
+ * Declaring a kind starts nothing. A `schedule` trigger that carries a `TriggerSchedule` is
+ * evaluated by Core's schedule dispatcher, which is built but not switched on in this build;
+ * every other stimulus is admitted through `trigger.ingest`.
  */
 export type TriggerKind = string;
 
@@ -7158,59 +7159,46 @@ export interface WorkflowReviewInput {
 }
 
 /**
- * Input for `trigger.declare`. Declares one trigger, bound to one Project and one released
- * Workflow version, with the subscription state it starts in, as one fenced write. Declaring
- * starts nothing: no scheduler, driver or poll runs, and the trigger admits a stimulus only
- * through `trigger.ingest`. A later declaration of the same trigger is a new numbered version.
- * It may change the Workflow version, plan, event contract or configuration, but never the
- * trigger's kind, Project or Workflow. Workspace-scoped through the request envelope's selected
- * workspace.
+ * A schedule (owner decisions A10 and A11): an RFC 5545 rule evaluated in an IANA time zone from
+ * a local start, and the one chat turn each due occurrence posts. An occurrence is identified by
+ * its due instant, computed in the zone with RFC 5545's rules: a local time in a daylight-saving
+ * gap is read with the offset before the gap, and a repeated local time names its first
+ * occurrence. A missed occurrence is skipped and recorded; with `catch_up_window_ms` the latest
+ * missed occurrence, and only it, is still posted while it is at most that late. Core posts the
+ * message as a `service` author for the declaring principal, with the text's provenance `human`,
+ * into `conversation_id`.
  */
-export interface TriggerDeclareInput {
+export interface TriggerSchedule {
   /**
-   * The Project the trigger belongs to.
+   * An RFC 5545 RRULE value in the subset Core evaluates: `FREQ=DAILY` or `FREQ=WEEKLY`, with
+   * optional `INTERVAL`, `BYDAY` (`MO` to `SU`), `BYHOUR` and `BYMINUTE`. Any other part is
+   * refused.
    */
-  readonly project_id: Identifier;
+  readonly rrule: string;
   /**
-   * The Workflow the trigger starts.
+   * The IANA time zone the rule is evaluated in.
    */
-  readonly workflow_id: Identifier;
+  readonly time_zone: string;
   /**
-   * The trigger, named by its caller and unique within the workspace.
+   * DTSTART: the local wall time in `time_zone` the rule counts from, as `YYYY-MM-DDTHH:MM:SS`
+   * with no offset; Core refuses any other form. No occurrence precedes it.
    */
-  readonly trigger_id: Identifier;
+  readonly start: string;
   /**
-   * The kind of stimulus the trigger declares.
+   * Opt-in: how late the latest missed occurrence may be and still be posted, once. Absent or
+   * zero, a missed occurrence is never posted.
    */
-  readonly trigger_kind: TriggerKind;
+  readonly catch_up_window_ms?: DurationMs;
   /**
-   * The released Workflow version this declaration binds.
+   * The Conversation each occurrence posts into, chosen when the schedule is made. It must be
+   * active when the schedule is declared and at each dispatch.
    */
-  readonly workflow_version: ReleaseVersion;
+  readonly conversation_id: Identifier;
   /**
-   * Digest of the sealed plan of that Workflow version.
+   * The message the owner wrote when making the schedule; posted unchanged as the occurrence's
+   * one text part. At most 16384 UTF-8 bytes.
    */
-  readonly plan_hash: ContentChecksum;
-  /**
-   * The one event type this trigger admits.
-   */
-  readonly event_type: Identifier;
-  /**
-   * Digest of the event contract a stimulus of this trigger must satisfy.
-   */
-  readonly event_contract_digest: ContentChecksum;
-  /**
-   * Digest of the trigger's configuration.
-   */
-  readonly configuration_digest: ContentChecksum;
-  /**
-   * The state the subscription starts in.
-   */
-  readonly subscription_state: TriggerInitialSubscriptionState;
-  /**
-   * Open code naming why the subscription starts in that state.
-   */
-  readonly subscription_reason: OpenCode;
+  readonly message_text: string;
 }
 
 /**
@@ -10153,6 +10141,71 @@ export interface WorkflowRunProjection {
    * verbatim.
    */
   readonly binding: JsonObject;
+}
+
+/**
+ * Input for `trigger.declare`. Declares one trigger, bound to one Project and one released
+ * Workflow version, with the subscription state it starts in, as one fenced write. Declaring
+ * starts nothing by itself. A `schedule` trigger may carry a `schedule`, which Core records with
+ * the declaring principal; Core's schedule dispatcher, when it is switched on (it is not in this
+ * build), evaluates that schedule and posts one chat turn per due occurrence, re-checking the
+ * subscription and that principal's current authority at every dispatch. Any other trigger
+ * admits a stimulus only through `trigger.ingest`. A later declaration of the same trigger is a
+ * new numbered version. It may change the Workflow version, plan, event contract or
+ * configuration, but never the trigger's kind, Project or Workflow. Workspace-scoped through the
+ * request envelope's selected workspace.
+ */
+export interface TriggerDeclareInput {
+  /**
+   * The Project the trigger belongs to.
+   */
+  readonly project_id: Identifier;
+  /**
+   * The Workflow the trigger starts.
+   */
+  readonly workflow_id: Identifier;
+  /**
+   * The trigger, named by its caller and unique within the workspace.
+   */
+  readonly trigger_id: Identifier;
+  /**
+   * The kind of stimulus the trigger declares.
+   */
+  readonly trigger_kind: TriggerKind;
+  /**
+   * The released Workflow version this declaration binds.
+   */
+  readonly workflow_version: ReleaseVersion;
+  /**
+   * Digest of the sealed plan of that Workflow version.
+   */
+  readonly plan_hash: ContentChecksum;
+  /**
+   * The one event type this trigger admits.
+   */
+  readonly event_type: Identifier;
+  /**
+   * Digest of the event contract a stimulus of this trigger must satisfy.
+   */
+  readonly event_contract_digest: ContentChecksum;
+  /**
+   * Digest of the trigger's configuration.
+   */
+  readonly configuration_digest: ContentChecksum;
+  /**
+   * The state the subscription starts in.
+   */
+  readonly subscription_state: TriggerInitialSubscriptionState;
+  /**
+   * Open code naming why the subscription starts in that state.
+   */
+  readonly subscription_reason: OpenCode;
+  /**
+   * What a `schedule` trigger runs and when. Only a `schedule` trigger of the chat-turn
+   * Workflow may carry one, and `configuration_digest` must then be the SHA-256 of its
+   * canonical JSON, or the declaration is refused.
+   */
+  readonly schedule?: TriggerSchedule;
 }
 
 /**

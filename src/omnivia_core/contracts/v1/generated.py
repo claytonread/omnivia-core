@@ -589,6 +589,7 @@ __all__ = [
     "TriggerLifecycleResult",
     "TriggerObservationHealth",
     "TriggerProcessingStatus",
+    "TriggerSchedule",
     "TriggerSubscriptionHealth",
     "TriggerSubscriptionState",
     "UpgradeState",
@@ -4251,8 +4252,9 @@ wire, with the same fail-safe reading as `RunStatus`.
 
 TriggerKind: TypeAlias = str
 """The kind of stimulus a trigger declares. Closed: a value outside this vocabulary is refused.
-Declaring a kind starts nothing, and `schedule` names no scheduler; the one stimulus this build
-admits is `trigger.ingest`.
+Declaring a kind starts nothing. A `schedule` trigger that carries a `TriggerSchedule` is
+evaluated by Core's schedule dispatcher, which is built but not switched on in this build; every
+other stimulus is admitted through `trigger.ingest`.
 """
 
 TriggerInitialSubscriptionState: TypeAlias = str
@@ -12445,27 +12447,23 @@ class WorkflowReviewInput:
 
 
 @dataclass(frozen=True, slots=True)
-class TriggerDeclareInput:
-    """Input for `trigger.declare`. Declares one trigger, bound to one Project and one released
-    Workflow version, with the subscription state it starts in, as one fenced write.
-    Declaring starts nothing: no scheduler, driver or poll runs, and the trigger admits a
-    stimulus only through `trigger.ingest`. A later declaration of the same trigger is a new
-    numbered version. It may change the Workflow version, plan, event contract or
-    configuration, but never the trigger's kind, Project or Workflow. Workspace-scoped
-    through the request envelope's selected workspace.
+class TriggerSchedule:
+    """A schedule (owner decisions A10 and A11): an RFC 5545 rule evaluated in an IANA time zone
+    from a local start, and the one chat turn each due occurrence posts. An occurrence is
+    identified by its due instant, computed in the zone with RFC 5545's rules: a local time
+    in a daylight-saving gap is read with the offset before the gap, and a repeated local
+    time names its first occurrence. A missed occurrence is skipped and recorded; with
+    `catch_up_window_ms` the latest missed occurrence, and only it, is still posted while it
+    is at most that late. Core posts the message as a `service` author for the declaring
+    principal, with the text's provenance `human`, into `conversation_id`.
     """
 
-    project_id: Identifier
-    workflow_id: Identifier
-    trigger_id: Identifier
-    trigger_kind: TriggerKind
-    workflow_version: ReleaseVersion
-    plan_hash: ContentChecksum
-    event_type: Identifier
-    event_contract_digest: ContentChecksum
-    configuration_digest: ContentChecksum
-    subscription_state: TriggerInitialSubscriptionState
-    subscription_reason: OpenCode
+    rrule: str
+    time_zone: str
+    start: str
+    conversation_id: Identifier
+    message_text: str
+    catch_up_window_ms: DurationMs | None = None
 
     def to_wire(self) -> dict[str, Any]:
         """Render this value as a JSON-compatible mapping.
@@ -12474,83 +12472,55 @@ class TriggerDeclareInput:
         round trip reproduces the original document exactly.
         """
         wire: dict[str, Any] = {}
-        wire["project_id"] = self.project_id
-        wire["workflow_id"] = self.workflow_id
-        wire["trigger_id"] = self.trigger_id
-        wire["trigger_kind"] = self.trigger_kind
-        wire["workflow_version"] = self.workflow_version
-        wire["plan_hash"] = self.plan_hash
-        wire["event_type"] = self.event_type
-        wire["event_contract_digest"] = self.event_contract_digest
-        wire["configuration_digest"] = self.configuration_digest
-        wire["subscription_state"] = self.subscription_state
-        wire["subscription_reason"] = self.subscription_reason
+        wire["rrule"] = self.rrule
+        wire["time_zone"] = self.time_zone
+        wire["start"] = self.start
+        if self.catch_up_window_ms is not None:
+            wire["catch_up_window_ms"] = self.catch_up_window_ms
+        wire["conversation_id"] = self.conversation_id
+        wire["message_text"] = self.message_text
         return wire
 
     @classmethod
-    def from_wire(cls, payload: object, path: str = "TriggerDeclareInput") -> TriggerDeclareInput:
-        """Decode a wire payload into a TriggerDeclareInput.
+    def from_wire(cls, payload: object, path: str = "TriggerSchedule") -> TriggerSchedule:
+        """Decode a wire payload into a TriggerSchedule.
 
         Unknown fields are ignored so a newer peer's additive minor release still decodes
         here. Missing required fields and wrongly typed values raise ContractDecodeError.
         """
         mapping = _require_mapping(payload, path)
-        field_project_id = _decode_str(
-            _require_field(mapping, "project_id", path),
-            f"{path}.project_id",
+        field_rrule = _decode_str(_require_field(mapping, "rrule", path), f"{path}.rrule")
+        field_time_zone = _decode_str(
+            _require_field(mapping, "time_zone", path),
+            f"{path}.time_zone",
         )
-        field_workflow_id = _decode_str(
-            _require_field(mapping, "workflow_id", path),
-            f"{path}.workflow_id",
+        field_start = _decode_str(_require_field(mapping, "start", path), f"{path}.start")
+        field_catch_up_window_ms: DurationMs | None = None
+        if "catch_up_window_ms" in mapping:
+            raw_catch_up_window_ms = mapping["catch_up_window_ms"]
+            if raw_catch_up_window_ms is None:
+                raise ContractDecodeError(
+                    f"{path}.catch_up_window_ms: null is not a valid value"
+                )
+            field_catch_up_window_ms = _decode_int(
+                raw_catch_up_window_ms,
+                f"{path}.catch_up_window_ms",
+            )
+        field_conversation_id = _decode_str(
+            _require_field(mapping, "conversation_id", path),
+            f"{path}.conversation_id",
         )
-        field_trigger_id = _decode_str(
-            _require_field(mapping, "trigger_id", path),
-            f"{path}.trigger_id",
-        )
-        field_trigger_kind = _decode_str(
-            _require_field(mapping, "trigger_kind", path),
-            f"{path}.trigger_kind",
-        )
-        field_workflow_version = _decode_str(
-            _require_field(mapping, "workflow_version", path),
-            f"{path}.workflow_version",
-        )
-        field_plan_hash = _decode_str(
-            _require_field(mapping, "plan_hash", path),
-            f"{path}.plan_hash",
-        )
-        field_event_type = _decode_str(
-            _require_field(mapping, "event_type", path),
-            f"{path}.event_type",
-        )
-        field_event_contract_digest = _decode_str(
-            _require_field(mapping, "event_contract_digest", path),
-            f"{path}.event_contract_digest",
-        )
-        field_configuration_digest = _decode_str(
-            _require_field(mapping, "configuration_digest", path),
-            f"{path}.configuration_digest",
-        )
-        field_subscription_state = _decode_str(
-            _require_field(mapping, "subscription_state", path),
-            f"{path}.subscription_state",
-        )
-        field_subscription_reason = _decode_str(
-            _require_field(mapping, "subscription_reason", path),
-            f"{path}.subscription_reason",
+        field_message_text = _decode_str(
+            _require_field(mapping, "message_text", path),
+            f"{path}.message_text",
         )
         return cls(
-            project_id=field_project_id,
-            workflow_id=field_workflow_id,
-            trigger_id=field_trigger_id,
-            trigger_kind=field_trigger_kind,
-            workflow_version=field_workflow_version,
-            plan_hash=field_plan_hash,
-            event_type=field_event_type,
-            event_contract_digest=field_event_contract_digest,
-            configuration_digest=field_configuration_digest,
-            subscription_state=field_subscription_state,
-            subscription_reason=field_subscription_reason,
+            rrule=field_rrule,
+            time_zone=field_time_zone,
+            start=field_start,
+            catch_up_window_ms=field_catch_up_window_ms,
+            conversation_id=field_conversation_id,
+            message_text=field_message_text,
         )
 
 
@@ -19561,6 +19531,131 @@ class WorkflowRunProjection:
             state=field_state,
             run_status=field_run_status,
             binding=field_binding,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerDeclareInput:
+    """Input for `trigger.declare`. Declares one trigger, bound to one Project and one released
+    Workflow version, with the subscription state it starts in, as one fenced write.
+    Declaring starts nothing by itself. A `schedule` trigger may carry a `schedule`, which
+    Core records with the declaring principal; Core's schedule dispatcher, when it is
+    switched on (it is not in this build), evaluates that schedule and posts one chat turn
+    per due occurrence, re-checking the subscription and that principal's current authority
+    at every dispatch. Any other trigger admits a stimulus only through `trigger.ingest`. A
+    later declaration of the same trigger is a new numbered version. It may change the
+    Workflow version, plan, event contract or configuration, but never the trigger's kind,
+    Project or Workflow. Workspace-scoped through the request envelope's selected workspace.
+    """
+
+    project_id: Identifier
+    workflow_id: Identifier
+    trigger_id: Identifier
+    trigger_kind: TriggerKind
+    workflow_version: ReleaseVersion
+    plan_hash: ContentChecksum
+    event_type: Identifier
+    event_contract_digest: ContentChecksum
+    configuration_digest: ContentChecksum
+    subscription_state: TriggerInitialSubscriptionState
+    subscription_reason: OpenCode
+    schedule: TriggerSchedule | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        """Render this value as a JSON-compatible mapping.
+
+        Absent optional fields are omitted rather than emitted as null, so a decode/encode
+        round trip reproduces the original document exactly.
+        """
+        wire: dict[str, Any] = {}
+        wire["project_id"] = self.project_id
+        wire["workflow_id"] = self.workflow_id
+        wire["trigger_id"] = self.trigger_id
+        wire["trigger_kind"] = self.trigger_kind
+        wire["workflow_version"] = self.workflow_version
+        wire["plan_hash"] = self.plan_hash
+        wire["event_type"] = self.event_type
+        wire["event_contract_digest"] = self.event_contract_digest
+        wire["configuration_digest"] = self.configuration_digest
+        wire["subscription_state"] = self.subscription_state
+        wire["subscription_reason"] = self.subscription_reason
+        if self.schedule is not None:
+            wire["schedule"] = self.schedule.to_wire()
+        return wire
+
+    @classmethod
+    def from_wire(cls, payload: object, path: str = "TriggerDeclareInput") -> TriggerDeclareInput:
+        """Decode a wire payload into a TriggerDeclareInput.
+
+        Unknown fields are ignored so a newer peer's additive minor release still decodes
+        here. Missing required fields and wrongly typed values raise ContractDecodeError.
+        """
+        mapping = _require_mapping(payload, path)
+        field_project_id = _decode_str(
+            _require_field(mapping, "project_id", path),
+            f"{path}.project_id",
+        )
+        field_workflow_id = _decode_str(
+            _require_field(mapping, "workflow_id", path),
+            f"{path}.workflow_id",
+        )
+        field_trigger_id = _decode_str(
+            _require_field(mapping, "trigger_id", path),
+            f"{path}.trigger_id",
+        )
+        field_trigger_kind = _decode_str(
+            _require_field(mapping, "trigger_kind", path),
+            f"{path}.trigger_kind",
+        )
+        field_workflow_version = _decode_str(
+            _require_field(mapping, "workflow_version", path),
+            f"{path}.workflow_version",
+        )
+        field_plan_hash = _decode_str(
+            _require_field(mapping, "plan_hash", path),
+            f"{path}.plan_hash",
+        )
+        field_event_type = _decode_str(
+            _require_field(mapping, "event_type", path),
+            f"{path}.event_type",
+        )
+        field_event_contract_digest = _decode_str(
+            _require_field(mapping, "event_contract_digest", path),
+            f"{path}.event_contract_digest",
+        )
+        field_configuration_digest = _decode_str(
+            _require_field(mapping, "configuration_digest", path),
+            f"{path}.configuration_digest",
+        )
+        field_subscription_state = _decode_str(
+            _require_field(mapping, "subscription_state", path),
+            f"{path}.subscription_state",
+        )
+        field_subscription_reason = _decode_str(
+            _require_field(mapping, "subscription_reason", path),
+            f"{path}.subscription_reason",
+        )
+        field_schedule: TriggerSchedule | None = None
+        if "schedule" in mapping:
+            raw_schedule = mapping["schedule"]
+            if raw_schedule is None:
+                raise ContractDecodeError(
+                    f"{path}.schedule: null is not a valid value"
+                )
+            field_schedule = TriggerSchedule.from_wire(raw_schedule, f"{path}.schedule")
+        return cls(
+            project_id=field_project_id,
+            workflow_id=field_workflow_id,
+            trigger_id=field_trigger_id,
+            trigger_kind=field_trigger_kind,
+            workflow_version=field_workflow_version,
+            plan_hash=field_plan_hash,
+            event_type=field_event_type,
+            event_contract_digest=field_event_contract_digest,
+            configuration_digest=field_configuration_digest,
+            subscription_state=field_subscription_state,
+            subscription_reason=field_subscription_reason,
+            schedule=field_schedule,
         )
 
 

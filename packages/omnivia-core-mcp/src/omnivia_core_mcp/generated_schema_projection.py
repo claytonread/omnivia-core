@@ -12123,7 +12123,7 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
     "https://contracts.omnivia.dev/application/v1/runtime.schema.json#/$defs/TriggerDeclareInput": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "TriggerDeclareInput",
-        "description": "Input for `trigger.declare`. Declares one trigger, bound to one Project and one released Workflow version, with the subscription state it starts in, as one fenced write. Declaring starts nothing: no scheduler, driver or poll runs, and the trigger admits a stimulus only through `trigger.ingest`. A later declaration of the same trigger is a new numbered version. It may change the Workflow version, plan, event contract or configuration, but never the trigger's kind, Project or Workflow. Workspace-scoped through the request envelope's selected workspace.",
+        "description": "Input for `trigger.declare`. Declares one trigger, bound to one Project and one released Workflow version, with the subscription state it starts in, as one fenced write. Declaring starts nothing by itself. A `schedule` trigger may carry a `schedule`, which Core records with the declaring principal; Core's schedule dispatcher, when it is switched on (it is not in this build), evaluates that schedule and posts one chat turn per due occurrence, re-checking the subscription and that principal's current authority at every dispatch. Any other trigger admits a stimulus only through `trigger.ingest`. A later declaration of the same trigger is a new numbered version. It may change the Workflow version, plan, event contract or configuration, but never the trigger's kind, Project or Workflow. Workspace-scoped through the request envelope's selected workspace.",
         "type": "object",
         "properties": {
             "project_id": {
@@ -12170,6 +12170,10 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
                 "$ref": "#/$defs/common__OpenCode",
                 "description": "Open code naming why the subscription starts in that state.",
             },
+            "schedule": {
+                "$ref": "#/$defs/runtime__TriggerSchedule",
+                "description": "What a `schedule` trigger runs and when. Only a `schedule` trigger of the chat-turn Workflow may carry one, and `configuration_digest` must then be the SHA-256 of its canonical JSON, or the declaration is refused.",
+            },
         },
         "required": [
             "project_id",
@@ -12186,6 +12190,13 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
         ],
         "unevaluatedProperties": False,
         "$defs": {
+            "common__DurationMs": {
+                "title": "DurationMs",
+                "description": "A bounded non-negative duration in milliseconds.",
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 86400000,
+            },
             "common__Identifier": {
                 "title": "Identifier",
                 "description": "Generic bounded, non-empty identifier used for clients, principals, roles, and deprecations.",
@@ -12228,7 +12239,7 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
             },
             "runtime__TriggerKind": {
                 "title": "TriggerKind",
-                "description": "The kind of stimulus a trigger declares. Closed: a value outside this vocabulary is refused. Declaring a kind starts nothing, and `schedule` names no scheduler; the one stimulus this build admits is `trigger.ingest`.",
+                "description": "The kind of stimulus a trigger declares. Closed: a value outside this vocabulary is refused. Declaring a kind starts nothing. A `schedule` trigger that carries a `TriggerSchedule` is evaluated by Core's schedule dispatcher, which is built but not switched on in this build; every other stimulus is admitted through `trigger.ingest`.",
                 "type": "string",
                 "enum": [
                     "manual",
@@ -12237,6 +12248,53 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
                     "cloudevent",
                     "catalogue_event",
                 ],
+            },
+            "runtime__TriggerSchedule": {
+                "title": "TriggerSchedule",
+                "description": "A schedule (owner decisions A10 and A11): an RFC 5545 rule evaluated in an IANA time zone from a local start, and the one chat turn each due occurrence posts. An occurrence is identified by its due instant, computed in the zone with RFC 5545's rules: a local time in a daylight-saving gap is read with the offset before the gap, and a repeated local time names its first occurrence. A missed occurrence is skipped and recorded; with `catch_up_window_ms` the latest missed occurrence, and only it, is still posted while it is at most that late. Core posts the message as a `service` author for the declaring principal, with the text's provenance `human`, into `conversation_id`.",
+                "type": "object",
+                "properties": {
+                    "rrule": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "An RFC 5545 RRULE value in the subset Core evaluates: `FREQ=DAILY` or `FREQ=WEEKLY`, with optional `INTERVAL`, `BYDAY` (`MO` to `SU`), `BYHOUR` and `BYMINUTE`. Any other part is refused.",
+                    },
+                    "time_zone": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "The IANA time zone the rule is evaluated in.",
+                    },
+                    "start": {
+                        "type": "string",
+                        "minLength": 19,
+                        "maxLength": 19,
+                        "description": "DTSTART: the local wall time in `time_zone` the rule counts from, as `YYYY-MM-DDTHH:MM:SS` with no offset; Core refuses any other form. No occurrence precedes it.",
+                    },
+                    "catch_up_window_ms": {
+                        "$ref": "#/$defs/common__DurationMs",
+                        "description": "Opt-in: how late the latest missed occurrence may be and still be posted, once. Absent or zero, a missed occurrence is never posted.",
+                    },
+                    "conversation_id": {
+                        "$ref": "#/$defs/common__Identifier",
+                        "description": "The Conversation each occurrence posts into, chosen when the schedule is made. It must be active when the schedule is declared and at each dispatch.",
+                    },
+                    "message_text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 16384,
+                        "description": "The message the owner wrote when making the schedule; posted unchanged as the occurrence's one text part. At most 16384 UTF-8 bytes.",
+                    },
+                },
+                "required": [
+                    "rrule",
+                    "time_zone",
+                    "start",
+                    "conversation_id",
+                    "message_text",
+                ],
+                "unevaluatedProperties": False,
             },
         },
     },
@@ -12655,7 +12713,7 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
             },
             "runtime__TriggerKind": {
                 "title": "TriggerKind",
-                "description": "The kind of stimulus a trigger declares. Closed: a value outside this vocabulary is refused. Declaring a kind starts nothing, and `schedule` names no scheduler; the one stimulus this build admits is `trigger.ingest`.",
+                "description": "The kind of stimulus a trigger declares. Closed: a value outside this vocabulary is refused. Declaring a kind starts nothing. A `schedule` trigger that carries a `TriggerSchedule` is evaluated by Core's schedule dispatcher, which is built but not switched on in this build; every other stimulus is admitted through `trigger.ingest`.",
                 "type": "string",
                 "enum": [
                     "manual",

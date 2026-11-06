@@ -2311,8 +2311,14 @@ def _attachment_entries(
     return tuple(attachment_draft_entry(reference.reference) for reference in pinned)
 
 
-def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatCommand:
+def _submit(
+    request: _SubmitMessage, blobs_root: Path | None = None, author_type: str = "human"
+) -> ChatCommand:
     """One decoded submission, as the command the mutation seam runs.
+
+    `author_type` is `human` for a message a person sent, and `service` only for the one
+    Core posts itself: a schedule's chat turn (A11), whose dispatcher is the author while
+    the owner who wrote the words keeps the text part's `human` provenance.
 
     Two variants, one transaction and one write order. The continuation advances an
     existing branch's head; the first send creates the branch that continuation would
@@ -2502,7 +2508,7 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
             message_id=request.message_id,
             conversation_id=request.conversation_id,
             role="user",
-            author_type="human",
+            author_type=author_type,
             author_id=request.actor_id,
             parent_message_id=parent_message_id,
             conversation_sequence=sequence,
@@ -5494,8 +5500,12 @@ def resolve_chat_command(
     context: OperationContext,
     *,
     blobs_root: Path | None = None,
+    author_type: str = "human",
 ) -> ChatCommand | None:
     """The production resolver for the Core-owned Chat W5 command subset.
+
+    `author_type` reaches `SubmitMessage` only. It stays `human` on every path a caller
+    can reach; the schedule dispatcher alone resolves with `service` (A11).
 
     `blobs_root` is the workspace blob root the attachment commands prove a file's
     physical presence against. Without one (a build that does not serve blobs) the
@@ -5706,7 +5716,7 @@ def resolve_chat_command(
             # Attachments cannot be proved without a blob root: dependency_unavailable,
             # never an unchecked file.
             return None
-        return _submit(submit, blobs_root)
+        return _submit(submit, blobs_root, author_type)
     if request.command_name == ENQUEUE_MESSAGE_COMMAND:
         enqueue = _decode_enqueue(request.command)
         if enqueue.workspace_id != context.workspace_id:

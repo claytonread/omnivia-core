@@ -92,6 +92,39 @@ live): the canonical runtime, through `trigger.declare`. Q3 (rejected signals): 
 Q4 (`wait_timer`): not added. Q5 (owner): Workflow Runtime. Q6 (retention) remains open. Q7 is
 settled by the exact DEV-REQ-112 wording carried by the `trigger.health` result schema.
 
+## Schedule dispatch (R151 slices 3 and 6, 6 Nov 2026): built, not switched on
+
+Owner decisions A10 and A11 (PM `2026-11-06-RESOLUTION-owner-accepts-16.md`) reopen Q1 for the
+`schedule` kind only. The design is the PM packet `2026-11-06-PACKET-schedules-agents-and-sources.md`
+§1. What is built, and the choices Core's design was left to make:
+
+- **Spec store.** `trigger.declare` takes an optional `schedule` (`TriggerSchedule`: an RRULE subset,
+  `FREQ=DAILY|WEEKLY` with `INTERVAL`, `BYDAY`, `BYHOUR`, `BYMINUTE`; an IANA zone; a local start; an
+  opt-in `catch_up_window_ms`; the Conversation; the owner's message text). Only a `schedule` trigger
+  of the chat-turn Workflow may carry one, and `configuration_digest` must be its canonical SHA-256.
+  Migration 0091 records it, with the declaring principal, in the declaration's own write.
+- **Dispatcher.** `RT/service/trigger_dispatch.py`. One pass per active schedule: due instants in the
+  zone with RFC 5545's gap and repeat rules; only the latest due occurrence can be posted, on time or
+  as the one coalesced catch-up; every other due occurrence is one `missed` record (0091); nothing due
+  during a pause is caught up; a clock behind the trigger's last record dispatches nothing.
+- **Where the subscription re-check sits: inside the command.** The post is one `chat.command`
+  `SubmitMessage` for the declaring principal, through the chat front door (`dispatch_for_session`
+  with the principal's current session). Its callback re-reads the subscription and declaration,
+  posts the message (`authorType` `service`, text provenance `human`), admits the chat turn's Run, and
+  records the accepted observation linked to the job and Run, in one fenced transaction. There is no
+  crash window between the post and its record. One key per (trigger, due instant) is the command
+  id, the idempotency key and the event key.
+- **Refused dispatch.** A `refused` record (0091) with `authority_not_current`,
+  `conversation_unavailable` or `release_not_current`. **Overlap**: an unresolved previous run
+  (`pending`, `in_progress`, `uncertain`, `unknown`) dead-letters the occurrence as
+  `automation_concurrency`.
+- **Restart, established.** A committed, unclaimed scheduled turn is claimed once by the next
+  generation worker. A mid-stream one stays `running`: RT-109 classifies its carrying job
+  `no_open_attempt` and leaves it, nothing in production recovers its lease, and `max_attempts` is 1,
+  so it is never re-run; it holds every later occurrence until reconciled.
+- **Not built.** Activation (slice 8: the poll hook, `may_dispatch`, the scheduled-run profile, B2
+  admission and budget). `trigger.health` does not yet report `missed` or `refused` records (slice 7).
+
 ---
 
 ## Historical design (founder review, 2026-09-23, Decision 4A)
