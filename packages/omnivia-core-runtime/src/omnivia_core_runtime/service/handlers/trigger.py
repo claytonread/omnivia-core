@@ -10,7 +10,9 @@ Workflow version is confirmed through the release authority seam `workflow.start
 here schedules, polls or enqueues. `trigger.ingest` records one observation and starts no job or
 run, so an accepted stimulus reads `unlinked`. A `schedule` declaration may carry a schedule
 (A10, A11), which `trigger.declare` records with the declaring principal in the declaration's own
-write; `service.trigger_dispatch` evaluates it, and is not switched on in this build.
+write; `service.trigger_dispatch` evaluates it, and is not switched on in this build. A trigger
+whose current declaration carries a schedule admits no stimulus through `trigger.ingest`, and no
+trigger admits an event key with the dispatcher's reserved prefix.
 
 Delivery is decided here, from the declaration and the subscription the store holds, and recorded
 by the store, which decides no acceptance of its own. A stimulus the trigger does not admit is
@@ -98,11 +100,13 @@ from omnivia_core_runtime.storage.trigger_telemetry import (
     DEFAULT_TRIGGER_PAGE,
     MAX_PAGE_OBSERVATION_WINDOW,
     MAX_TRIGGER_PAGE,
+    SCHEDULE_OCCURRENCE_KEY_PREFIX,
     ObservationView,
     TriggerObservation,
     TriggerTelemetry,
     list_workflow_trigger_telemetry,
     read_accepted_trigger_observation,
+    read_trigger_schedule,
     read_trigger_telemetry,
     transaction_local_telemetry_writer,
 )
@@ -159,6 +163,13 @@ _MESSAGE_SCHEDULE_DIGEST: Final = (
     "configuration_digest is not the digest of the schedule this declaration carries"
 )
 _MESSAGE_NO_CONVERSATION: Final = "no active conversation of this workspace has that identifier"
+_MESSAGE_SCHEDULED: Final = (
+    "this trigger carries a schedule, which only Core's schedule dispatcher delivers"
+)
+_MESSAGE_RESERVED_KEY: Final = (
+    f"an event idempotency key beginning {SCHEDULE_OCCURRENCE_KEY_PREFIX!r} is reserved for "
+    "Core's schedule dispatcher"
+)
 
 
 def _require(condition: bool, message: str) -> None:
@@ -635,6 +646,12 @@ class TriggerHandlers:
             is_identifier(request.event_idempotency_key),
             "event_idempotency_key is malformed",
         )
+        # Refused on every trigger, not only a scheduled one: a key admitted while a trigger
+        # carries no schedule would otherwise count toward one it is declared with later.
+        _require(
+            not request.event_idempotency_key.startswith(SCHEDULE_OCCURRENCE_KEY_PREFIX),
+            _MESSAGE_RESERVED_KEY,
+        )
         _require(is_identifier(request.event_type), "event_type is malformed")
         _require(is_content_checksum(request.envelope_digest), "envelope_digest is malformed")
         occurred = None if request.occurred_at is None else _microseconds(request.occurred_at)
@@ -650,6 +667,18 @@ class TriggerHandlers:
                 workflow_id=request.workflow_id,
                 trigger_id=request.trigger_id,
                 observation_limit=1,
+            )
+            # A scheduled trigger's stimuli are its due occurrences: an ingested one could
+            # release its overlap hold, advance its progress or take an occurrence's key.
+            _require(
+                read_trigger_schedule(
+                    fenced,
+                    workspace_id=context.workspace_id,
+                    trigger_id=request.trigger_id,
+                    declaration_sequence=telemetry.declaration.declaration_sequence,
+                )
+                is None,
+                _MESSAGE_SCHEDULED,
             )
             accepted = read_accepted_trigger_observation(
                 fenced,

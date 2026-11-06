@@ -730,6 +730,77 @@ def test_a_lost_conversation_refuses_the_occurrence(declared: Workspace) -> None
     assert declared.records() == [("refused", us(D1), us(D1), 1, "conversation_unavailable")]
 
 
+# --- trigger.ingest cannot reach a schedule -------------------------------------------------
+
+
+def _ingest(workspace: Workspace, key: str, *, occurred_at: str | None = None) -> Any:
+    values: dict[str, Any] = {
+        "project_id": PROJECT_ID,
+        "workflow_id": "chat.turn",
+        "trigger_id": TRIGGER_ID,
+        "event_id": f"evt-{key}",
+        "event_idempotency_key": key,
+        "event_type": EVENT_TYPE,
+        "envelope_digest": "sha256:" + "e" * 64,
+    }
+    if occurred_at is not None:
+        values["occurred_at"] = occurred_at
+    return workspace.trigger_call("trigger.ingest", values)
+
+
+def _refused(response: Any) -> bool:
+    return isinstance(response, ErrorResponseEnvelope) and response.error.code == "invalid_request"
+
+
+def test_a_scheduled_trigger_admits_no_ingested_stimulus(declared: Workspace) -> None:
+    # Each would release the overlap hold, silence the schedule, or take D1's key and abort
+    # the pass. Each is refused and writes nothing.
+    declared.at(D1 - timedelta(hours=1))
+    assert _refused(_ingest(declared, "external-stimulus-1"))
+    assert _refused(_ingest(declared, "sched-poison", occurred_at="2099-01-01T00:00:00Z"))
+    assert _refused(_ingest(declared, _key(D1)))
+    assert declared.observations() == []
+
+    declared.at(D1 + timedelta(seconds=5))
+    declared.dispatcher().run_pass()
+    assert declared.observations() == [(us(D1), "accepted", None, 1, 1)]
+    declared.at(D1 + timedelta(minutes=10))
+    assert _refused(_ingest(declared, "external-stimulus-2"))
+    declared.at(D1 + DAY + timedelta(seconds=5))
+    declared.dispatcher().run_pass()
+    assert len(declared.posted()) == 1
+    assert declared.observations()[-1] == (us(D1 + DAY), "dead_lettered", "automation_concurrency", 0, 0)
+
+
+def test_a_key_admitted_before_a_schedule_is_declared_cannot_silence_it(ws: Workspace) -> None:
+    unscheduled = ws.declare(carried=False, configuration_digest="sha256:" + "a" * 64)
+    assert isinstance(unscheduled, SuccessResponseEnvelope), unscheduled
+    assert _refused(_ingest(ws, "sched-poison", occurred_at="2099-01-01T00:00:00Z"))
+    assert _refused(_ingest(ws, _key(D1)))
+    assert isinstance(ws.declare(), SuccessResponseEnvelope)
+
+    ws.at(D1 + timedelta(seconds=5))
+    ws.dispatcher().run_pass()
+    assert len(ws.posted()) == 1 and ws.observations() == [(us(D1), "accepted", None, 1, 1)]
+
+
+def test_a_stimulus_ingested_between_declarations_does_not_release_the_hold(declared: Workspace) -> None:
+    declared.at(D1 + timedelta(seconds=5))
+    declared.dispatcher().run_pass()  # D1's run is pending
+    declared.at(D1 + timedelta(minutes=10))
+    assert isinstance(
+        declared.declare(carried=False, configuration_digest="sha256:" + "a" * 64), SuccessResponseEnvelope
+    )
+    accepted = _ingest(declared, "external-stimulus-1")
+    assert isinstance(accepted, SuccessResponseEnvelope) and accepted.result["delivery_status"] == "accepted"
+    assert isinstance(declared.declare(), SuccessResponseEnvelope)
+
+    declared.at(D1 + DAY + timedelta(seconds=5))
+    declared.dispatcher().run_pass()
+    assert len(declared.posted()) == 1
+    assert declared.observations()[-1] == (us(D1 + DAY), "dead_lettered", "automation_concurrency", 0, 0)
+
+
 # --- slice 6: restart and overlap ---------------------------------------------------------
 
 

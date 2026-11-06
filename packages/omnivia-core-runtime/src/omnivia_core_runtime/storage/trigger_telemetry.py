@@ -147,9 +147,10 @@ DISPATCH_REFUSAL_REASONS: Final[tuple[str, ...]] = (
     "release_not_current",
 )
 _DISPATCH_RECORD_KINDS: Final[tuple[str, ...]] = ("missed", "refused")
-#: Every observation the schedule dispatcher records carries a key with this prefix, so its
-#: progress is read from its own observations and never from a stimulus `trigger.ingest`
-#: admitted to the same trigger.
+#: Every observation the schedule dispatcher records carries a key with this prefix, and
+#: `trigger.ingest` refuses it on every trigger, so the schedule's progress and its overlap
+#: hold are read from the dispatcher's own observations and never from an ingested stimulus,
+#: whatever the trigger was declared as when that stimulus arrived.
 SCHEDULE_OCCURRENCE_KEY_PREFIX: Final = "sched-"
 
 #: What a subscription may move to from each state. `disabled` is terminal, and
@@ -1110,12 +1111,17 @@ def read_latest_accepted_view(
     workspace_id: str,
     declaration: TriggerDeclaration,
 ) -> ObservationView | None:
-    """The newest accepted observation of a trigger, beside its processing reading."""
+    """The schedule dispatcher's newest accepted observation of a trigger, and its reading."""
     row = connection.execute(
         f"SELECT {_OBSERVATION_COLUMNS} FROM {_OBSERVATIONS} "
         "WHERE workspace_id = ? AND trigger_id = ? AND delivery_status = 'accepted' "
-        "ORDER BY observation_sequence DESC LIMIT 1",
-        (workspace_id, declaration.trigger_id),
+        "AND substr(idempotency_key, 1, ?) = ? ORDER BY observation_sequence DESC LIMIT 1",
+        (
+            workspace_id,
+            declaration.trigger_id,
+            len(SCHEDULE_OCCURRENCE_KEY_PREFIX),
+            SCHEDULE_OCCURRENCE_KEY_PREFIX,
+        ),
     ).fetchone()
     if row is None:
         return None

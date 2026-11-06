@@ -118,6 +118,11 @@ Owner decisions A10 and A11 (PM `2026-11-06-RESOLUTION-owner-accepts-16.md`) reo
   `conversation_unavailable` or `release_not_current`. **Overlap**: an unresolved previous run
   (`pending`, `in_progress`, `uncertain`, `unknown`) dead-letters the occurrence as
   `automation_concurrency`.
+- **`trigger.ingest` cannot reach a schedule.** A trigger whose current declaration carries a
+  schedule admits no ingested stimulus, and no trigger admits an event key with the dispatcher's
+  `sched-` prefix (both `invalid_request`, nothing written). The progress and overlap reads count
+  only `sched-` keyed observations, so a stimulus ingested while the trigger carried no schedule
+  cannot advance, hold or release a schedule it is declared with later.
 - **Restart, established.** A committed, unclaimed scheduled turn is claimed once by the next
   generation worker. A mid-stream one stays `running`: RT-109 classifies its carrying job
   `no_open_attempt` and leaves it, nothing in production recovers its lease, and `max_attempts` is 1,

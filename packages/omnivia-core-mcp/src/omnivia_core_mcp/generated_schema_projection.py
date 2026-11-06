@@ -12876,7 +12876,7 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
     "https://contracts.omnivia.dev/application/v1/runtime.schema.json#/$defs/TriggerIngestInput": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "TriggerIngestInput",
-        "description": "Input for `trigger.ingest`: one synchronous, one-shot admission of one stimulus to a declared trigger. Core records exactly one observation of it, with its delivery decision and a digest of its envelope; the envelope and its payload are never stored. The decision is taken from the trigger's current declaration and subscription. An `active` subscription with a matching event type admits the stimulus. Any other state, or a mismatched type, is recorded as dead-lettered. A repeat of an accepted stimulus under the same event idempotency key is recorded as a duplicate when its digest matches, and refused as `idempotency_conflict` when it does not. Every admission in this build is record-only: it starts no job or run, so its processing reads `unlinked`. Workspace-scoped through the request envelope's selected workspace.",
+        "description": "Input for `trigger.ingest`: one synchronous, one-shot admission of one stimulus to a declared trigger. Core records exactly one observation of it, with its delivery decision and a digest of its envelope; the envelope and its payload are never stored. The decision is taken from the trigger's current declaration and subscription. An `active` subscription with a matching event type admits the stimulus. Any other state, or a mismatched type, is recorded as dead-lettered. A repeat of an accepted stimulus under the same event idempotency key is recorded as a duplicate when its digest matches, and refused as `idempotency_conflict` when it does not. A trigger whose current declaration carries a `schedule` admits no stimulus here, since Core's schedule dispatcher delivers its occurrences, and no trigger admits an `event_idempotency_key` beginning `sched-`, which that dispatcher reserves: both are refused as `invalid_request` and write nothing. Every admission in this build is record-only: it starts no job or run, so its processing reads `unlinked`. Workspace-scoped through the request envelope's selected workspace.",
         "type": "object",
         "properties": {
             "project_id": {
@@ -12897,7 +12897,7 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
             },
             "event_idempotency_key": {
                 "$ref": "#/$defs/common__Identifier",
-                "description": "The source's key for this event. An accepted key admits its event once; a repeat is a duplicate. This is not the request's idempotency key.",
+                "description": "The source's key for this event. An accepted key admits its event once; a repeat is a duplicate. A key beginning `sched-` is reserved for Core's schedule dispatcher and refused. This is not the request's idempotency key.",
             },
             "event_type": {
                 "$ref": "#/$defs/common__Identifier",
