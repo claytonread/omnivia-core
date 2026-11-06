@@ -265,9 +265,9 @@ def _report(request: Mapping[str, Any]) -> ChatCommand:
                 request["branchId"],
             ),
         ).fetchone()
-        # A deleted Conversation's session may only be ended, so it leaves no live row.
+        # An archived or deleted Conversation (both terminal) takes `ended` and nothing else.
         if row is None or conversation is None or (
-            conversation.state == "tombstoned" and request["fact"] != "ended"
+            conversation.state != "active" and request["fact"] != "ended"
         ):
             raise ChatAggregateConflict(_MESSAGE_SESSION)
         version = row[4]

@@ -323,16 +323,18 @@ def _fork_branch(holder: m1.Owned) -> None:
         )
 
 
-def _tombstone_other_conversation(holder: m1.Owned) -> None:
+def _close_other_conversation(holder: m1.Owned, state: str) -> None:
+    """Archive or tombstone the other conversation directly, as an older build could have."""
     with _writer(holder) as writer:
         writer.update_conversation(
             conversation_id=OTHER_CONVERSATION,
             expected_graph_revision=1,
             graph_revision=1,
             latest_conversation_sequence=1,
-            state="tombstoned",
+            state=state,
             updated_at_us=BASE_US + 10,
-            tombstoned_at_us=BASE_US + 10,
+            archived_at_us=BASE_US + 10 if state == "archived" else None,
+            tombstoned_at_us=BASE_US + 10 if state == "tombstoned" else None,
         )
 
 
@@ -640,17 +642,21 @@ def test_the_session_id_is_server_issued_so_another_actors_reused_command_id_rev
     assert _state(seeded, mine) == ("connecting", "idle", 1)
 
 
-def test_a_deleted_conversations_session_takes_ended_and_nothing_else(seeded: m1.Owned) -> None:
-    """Refuter p4: a tombstoned Conversation leaves no permanent live session."""
+@pytest.mark.parametrize("closed", ["tombstoned", "archived"])
+def test_an_archived_or_deleted_conversations_session_takes_ended_and_nothing_else(
+    seeded: m1.Owned, closed: str
+) -> None:
+    """Refuter p4 and F2: a terminal Conversation leaves no permanent live session."""
     _other_conversation(seeded)
     elsewhere = {"conversationId": OTHER_CONVERSATION, "branchId": OTHER_BRANCH}
     session_id = _start(seeded, **elsewhere)
     version = 1
     for fact in ("readiness_confirmed", "capture_started"):
         _, version = _completed(_report(seeded, session_id, fact, version, **elsewhere))
-    _tombstone_other_conversation(seeded)
-    _refused(_ask(seeded, conversationId=OTHER_CONVERSATION), "not_found")
-    for fact in ("capture_stopped", "capture_interrupted"):
+    _close_other_conversation(seeded, closed)
+    if closed == "tombstoned":
+        _refused(_ask(seeded, conversationId=OTHER_CONVERSATION), "not_found")
+    for fact in ("capture_stopped", "capture_interrupted", "playback_started"):
         _refused(_report(seeded, session_id, fact, version, **elsewhere), "conflict")
     # Access still holds: another actor or destination cannot end it.
     _refused(_report(seeded, session_id, "ended", version), "conflict")
