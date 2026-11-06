@@ -381,6 +381,85 @@ def test_enqueue_malformed_editable_parts_refuses_before_writing(seeded: m1.Owne
     assert _counts(seeded) == before
 
 
+def test_enqueue_and_update_refuse_parts_too_large_to_store_before_writing(seeded: m1.Owned) -> None:
+    stored_empty = '[{"payload":{"text":""},"type":"text","visibility":"standard"}]'
+    over = "a" * (chat.MAX_EDITABLE_PARTS_JSON_BYTES - len(stored_empty) + 1)
+    before = _counts(seeded)
+    enqueued = _dispatcher(seeded).dispatch(
+        _request(
+            _enqueue_command(text=over),
+            command_name="EnqueueMessage",
+            idempotency_key="idem-gb05-over",
+            request_id="req-gb05-over",
+        )
+    )
+    assert isinstance(enqueued, ErrorResponseEnvelope) and enqueued.error.code == "invalid_request"
+    assert _counts(seeded) == before
+
+    _enqueue(seeded)
+    queued = _counts(seeded)
+    updated = _dispatcher(seeded).dispatch(
+        _request(
+            _update_queue_command(queued_submission_id="cmd-gb05-enqueue.sub", text=over),
+            command_name="UpdateQueuedSubmission",
+            idempotency_key="idem-gb05-update-over",
+            request_id="req-gb05-update-over",
+        )
+    )
+    assert isinstance(updated, ErrorResponseEnvelope) and updated.error.code == "invalid_request"
+    assert _counts(seeded) == queued
+
+
+def test_a_lone_surrogate_in_caller_text_is_refused_before_writing(seeded: m1.Owned) -> None:
+    lone = "a\ud800b"
+    _enqueue(seeded)
+    draft = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "commandId": "cmd-surrogate-draft",
+        "workspaceId": WORKSPACE_ID,
+        "conversationId": CONVERSATION_ID,
+        "actorId": PRINCIPAL,
+        "mode": "normal",
+        "text": lone,
+        "attachmentReferences": [],
+        "contextReferences": [],
+    }
+    rename = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "commandId": "cmd-surrogate-rename",
+        "workspaceId": WORKSPACE_ID,
+        "conversationId": CONVERSATION_ID,
+        "actorId": PRINCIPAL,
+        "title": lone,
+    }
+    commands = {
+        "SubmitMessage": _submit_command(
+            command_id="cmd-surrogate-submit",
+            editable_parts=({"type": "text", "payload": {"text": lone}},),
+        ),
+        "EnqueueMessage": _enqueue_command(command_id="cmd-surrogate-enqueue", text=lone),
+        "UpdateQueuedSubmission": _update_queue_command(
+            command_id="cmd-surrogate-update", queued_submission_id="cmd-gb05-enqueue.sub", text=lone
+        ),
+        "SaveDraft": draft,
+        "RenameConversation": rename,
+    }
+    before = _counts(seeded)
+    for name, command in commands.items():
+        response = _dispatcher(seeded).dispatch(
+            _request(
+                command,
+                command_name=name,
+                idempotency_key=command["commandId"],
+                request_id=f"req-{command['commandId']}",
+            )
+        )
+        assert isinstance(response, ErrorResponseEnvelope), (name, response)
+        assert (name, response.error.code) == (name, "invalid_request")
+        assert "lone surrogate" in response.error.message, (name, response.error.message)
+    assert _counts(seeded) == before
+
+
 # --- 3. UpdateQueuedSubmission changes only content + version -----------------------
 
 

@@ -325,6 +325,16 @@ def _canonical_json_array(value: Sequence[Any]) -> str:
         ) from error
 
 
+#: 0029's bound on a queued submission's `editable_parts_json`, in bytes.
+MAX_EDITABLE_PARTS_JSON_BYTES: Final = 262_144
+
+
+def storable_editable_parts(editable_parts: Sequence[Any]) -> bool:
+    """Whether a submission's editable parts fit 0029's bound, measured as they are stored."""
+    stored = _canonical_json_array(editable_parts).encode("utf-8")
+    return len(stored) <= MAX_EDITABLE_PARTS_JSON_BYTES
+
+
 def _verified_json_object(text: object, label: str) -> Mapping[str, Any]:
     document = str(text)
     try:

@@ -1,10 +1,12 @@
-"""Trigger telemetry over migration 0043, and nothing above it.
+"""Trigger telemetry over migrations 0043 and 0091, and nothing above them.
 
 0043 adds four append-only tables: trigger declarations, subscription events, trigger
-observations and wait-signal observations. This module is their writer and their bounded
-reads. It starts no work, schedules nothing, resolves no wait and decides no
-acceptance; those belong to the writer that later owns each stimulus, and this module
-records what that writer decided in the fenced transaction it already holds.
+observations and wait-signal observations. 0091 adds two more: the schedule a `schedule`
+declaration carries, and the schedule dispatcher's own records of missed and refused
+occurrences. This module is their writer and their bounded reads. It starts no work,
+schedules nothing, resolves no wait and decides no acceptance; those belong to the writer
+that later owns each stimulus, and this module records what that writer decided in the
+fenced transaction it already holds.
 
 Writes
 ------
@@ -43,7 +45,7 @@ import re
 import sqlite3
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Final
 
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
@@ -53,27 +55,37 @@ from omnivia_core_runtime.storage.connection import StorageError
 __all__ = [
     "DEAD_LETTER_REASONS",
     "DELIVERY_STATUSES",
+    "DISPATCH_REFUSAL_REASONS",
     "MAX_OBSERVATION_WINDOW",
+    "MAX_SCHEDULE_JSON_BYTES",
     "MAX_TRIGGER_PAGE",
+    "SCHEDULE_OCCURRENCE_KEY_PREFIX",
     "SUBSCRIPTION_STATES",
     "TRIGGER_KINDS",
     "UNCERTAINTY_CODES",
     "UNCERTAIN_REASONS",
     "WAIT_DEAD_LETTER_REASONS",
+    "DispatchRecord",
     "ObservationView",
+    "ScheduleProgress",
     "SubscriptionEvent",
     "SubscriptionStatus",
     "TriggerDeclaration",
     "TriggerFailure",
     "TriggerObservation",
+    "TriggerScheduleRecord",
     "TriggerTelemetry",
     "TriggerTelemetryPage",
     "TriggerTelemetryWriter",
     "WaitSignalObservation",
     "WaitSignalTelemetry",
+    "list_current_schedules",
     "list_workflow_trigger_telemetry",
     "read_accepted_trigger_observation",
+    "read_latest_accepted_view",
+    "read_schedule_progress",
     "read_trigger_declaration",
+    "read_trigger_schedule",
     "read_trigger_telemetry",
     "read_wait_signal_observation",
     "read_wait_signal_telemetry",
@@ -85,6 +97,8 @@ _DECLARATIONS: Final = "omnivia_runtime_trigger_declarations"
 _SUBSCRIPTIONS: Final = "omnivia_runtime_trigger_subscription_events"
 _OBSERVATIONS: Final = "omnivia_runtime_trigger_observations"
 _WAIT_SIGNALS: Final = "omnivia_runtime_wait_signal_observations"
+_SCHEDULES: Final = "omnivia_runtime_trigger_schedules"
+_DISPATCH_RECORDS: Final = "omnivia_runtime_trigger_dispatch_records"
 
 #: Restated from 0043's CHECK constraints, which remain the authority. A value outside
 #: these refuses here with a message, and would refuse there regardless.
@@ -127,6 +141,18 @@ UNCERTAIN_REASONS: Final[tuple[str, ...]] = (
     "delivery_unconfirmed",
     "recovery_interrupted",
 )
+#: Restated from 0091's CHECK: why the schedule dispatcher did not post an occurrence.
+DISPATCH_REFUSAL_REASONS: Final[tuple[str, ...]] = (
+    "authority_not_current",
+    "conversation_unavailable",
+    "release_not_current",
+)
+_DISPATCH_RECORD_KINDS: Final[tuple[str, ...]] = ("missed", "refused")
+#: Every observation the schedule dispatcher records carries a key with this prefix, and
+#: `trigger.ingest` refuses it on every trigger, so the schedule's progress and its overlap
+#: hold are read from the dispatcher's own observations and never from an ingested stimulus,
+#: whatever the trigger was declared as when that stimulus arrived.
+SCHEDULE_OCCURRENCE_KEY_PREFIX: Final = "sched-"
 
 #: What a subscription may move to from each state. `disabled` is terminal, and
 #: nothing returns to the start: a subscription begins `active` or `paused`.
@@ -165,6 +191,13 @@ _WORKFLOW_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 _VERSION = re.compile(r"[0-9][0-9A-Za-z.+-]{0,127}")
 _CODE = re.compile(r"[a-z][a-z0-9_.]{0,127}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+#: 0091's `occurrence_nonce`: 256 bits as lowercase hex.
+_NONCE = re.compile(r"[0-9a-f]{64}")
+#: 0091's bound on a schedule's canonical JSON, in bytes: the largest schedule Core admits.
+#: Its message text fills the one text part chat stores in 0029's 262144-byte parts array
+#: (262081 bytes of JSON-escaped text), and every other field is at its schema bound (574
+#: bytes of keys, punctuation and fields).
+MAX_SCHEDULE_JSON_BYTES: Final = 262_655
 
 _TERMINAL = frozenset({"succeeded", "failed", "cancelled", "partially_completed"})
 _RUN_ROLLUP: Final[Mapping[str, str]] = {
@@ -262,6 +295,53 @@ class WaitSignalObservation:
     delivery_reason: str | None
     duplicate_of_observation_id: str | None
     audit_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerScheduleRecord:
+    """The schedule one `schedule` declaration carries, and the principal who declared it.
+
+    `occurrence_nonce` is the row's secret (0091): every occurrence key is a digest over it,
+    so it is read by the dispatcher alone and is left out of the repr.
+    """
+
+    trigger_id: str
+    declaration_sequence: int
+    principal_id: str
+    schedule_json: str
+    recorded_at_us: int
+    audit_ref: str
+    occurrence_nonce: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchRecord:
+    """A gap of missed occurrences, or one refused occurrence, of one schedule (0091)."""
+
+    dispatch_record_id: str
+    trigger_id: str
+    declaration_sequence: int
+    record_kind: str
+    first_due_at_us: int
+    last_due_at_us: int
+    occurrence_count: int
+    reason: str | None
+    recorded_at_us: int
+    audit_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleProgress:
+    """How far a schedule's dispatcher has got.
+
+    `handled_through_us` is the latest due instant it already posted, dead-lettered, missed
+    or refused, or `None` before its first. `last_written_at_us` is the latest instant any
+    observation or dispatch record of the trigger was written at, which the next write may
+    not precede (0043 and 0091 refuse a regression).
+    """
+
+    handled_through_us: int | None
+    last_written_at_us: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -707,6 +787,90 @@ class TriggerTelemetryWriter:
                     "different content"
                 )
 
+    def record_schedule(
+        self,
+        *,
+        trigger_id: str,
+        declaration_sequence: int,
+        principal_id: str,
+        schedule_json: str,
+        occurrence_nonce: str,
+        recorded_at_us: int,
+        audit_ref: str,
+    ) -> TriggerScheduleRecord:
+        """Record the schedule a `schedule` declaration carries, in that declaration's write.
+
+        0091 refuses one whose declaration is not a `schedule` declared under the same audit
+        event at the same instant. A replay on the same terms returns the stored row.
+        `occurrence_nonce` is the caller's fresh secret: 64 lowercase hex digits.
+        """
+        requested = TriggerScheduleRecord(
+            trigger_id=_text(trigger_id, _ID, "trigger_id"),
+            declaration_sequence=_time(declaration_sequence, "declaration_sequence"),
+            principal_id=_text(principal_id, _ID, "principal_id"),
+            schedule_json=schedule_json,
+            recorded_at_us=_time(recorded_at_us, "recorded_at_us"),
+            audit_ref=_text(audit_ref, _ID, "audit_ref"),
+            occurrence_nonce=_text(occurrence_nonce, _NONCE, "occurrence_nonce"),
+        )
+        if (
+            not isinstance(schedule_json, str)
+            or not 2 <= len(schedule_json.encode("utf-8")) <= MAX_SCHEDULE_JSON_BYTES
+        ):
+            raise StorageError("schedule_json is malformed")
+        stored = read_trigger_schedule(
+            self.connection,
+            workspace_id=self.workspace_id,
+            trigger_id=requested.trigger_id,
+            declaration_sequence=requested.declaration_sequence,
+        )
+        if stored is not None:
+            if stored != requested:
+                raise StorageError(
+                    f"the schedule of trigger {requested.trigger_id!r} was already "
+                    "recorded on different terms"
+                )
+            return stored
+        _insert(self.connection, _SCHEDULES, self.workspace_id, _fields(requested))
+        return requested
+
+    def record_dispatch(
+        self,
+        *,
+        dispatch_record_id: str,
+        trigger_id: str,
+        record_kind: str,
+        first_due_at_us: int,
+        last_due_at_us: int,
+        occurrence_count: int,
+        reason: str | None,
+        recorded_at_us: int,
+        audit_ref: str,
+    ) -> DispatchRecord:
+        """Append one missed gap or refused occurrence against the trigger's latest declaration."""
+        kind = _one_of(record_kind, _DISPATCH_RECORD_KINDS, "record_kind")
+        if kind == "refused":
+            reason = _one_of(reason, DISPATCH_REFUSAL_REASONS, "reason")
+        elif reason is not None:
+            raise StorageError("a missed gap carries no reason")
+        declaration = _latest_declaration(self.connection, self.workspace_id, trigger_id)
+        if declaration is None:
+            raise StorageError(f"trigger {trigger_id!r} is not declared")
+        recorded = DispatchRecord(
+            dispatch_record_id=_text(dispatch_record_id, _ID, "dispatch_record_id"),
+            trigger_id=_text(trigger_id, _ID, "trigger_id"),
+            declaration_sequence=declaration.declaration_sequence,
+            record_kind=kind,
+            first_due_at_us=_time(first_due_at_us, "first_due_at_us"),
+            last_due_at_us=_time(last_due_at_us, "last_due_at_us"),
+            occurrence_count=_time(occurrence_count, "occurrence_count"),
+            reason=reason,
+            recorded_at_us=_time(recorded_at_us, "recorded_at_us"),
+            audit_ref=_text(audit_ref, _ID, "audit_ref"),
+        )
+        _insert(self.connection, _DISPATCH_RECORDS, self.workspace_id, _fields(recorded))
+        return recorded
+
     def record_wait_signal(
         self,
         *,
@@ -877,6 +1041,105 @@ def read_accepted_trigger_observation(
         ),
     ).fetchone()
     return None if row is None else _observation_from_row(row)
+
+
+def read_trigger_schedule(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    trigger_id: str,
+    declaration_sequence: int,
+) -> TriggerScheduleRecord | None:
+    """The schedule one declaration carries, or `None` when it carries none."""
+    row = connection.execute(
+        f"SELECT trigger_id, declaration_sequence, principal_id, schedule_json, "
+        f"recorded_at_us, audit_ref, occurrence_nonce FROM {_SCHEDULES} "
+        "WHERE workspace_id = ? AND trigger_id = ? AND declaration_sequence = ?",
+        (workspace_id, trigger_id, declaration_sequence),
+    ).fetchone()
+    return None if row is None else TriggerScheduleRecord(*row)
+
+
+def list_current_schedules(
+    connection: sqlite3.Connection, *, workspace_id: str
+) -> tuple[tuple[TriggerDeclaration, TriggerScheduleRecord], ...]:
+    """Every trigger whose latest declaration carries a schedule, with it, by trigger id.
+
+    ponytail: unbounded over one workspace's schedules; page it if a workspace ever holds
+    more schedules than one dispatcher pass should read.
+    """
+    rows = connection.execute(
+        f"SELECT trigger_id, declaration_sequence FROM {_SCHEDULES} s "
+        "WHERE workspace_id = ? AND declaration_sequence = ("
+        f"SELECT MAX(declaration_sequence) FROM {_DECLARATIONS} d "
+        "WHERE d.workspace_id = s.workspace_id AND d.trigger_id = s.trigger_id) "
+        "ORDER BY trigger_id",
+        (workspace_id,),
+    ).fetchall()
+    current: list[tuple[TriggerDeclaration, TriggerScheduleRecord]] = []
+    for trigger_id, sequence in rows:
+        declaration = _latest_declaration(connection, workspace_id, str(trigger_id))
+        schedule = read_trigger_schedule(
+            connection,
+            workspace_id=workspace_id,
+            trigger_id=str(trigger_id),
+            declaration_sequence=int(sequence),
+        )
+        assert declaration is not None and schedule is not None  # selected just above
+        current.append((declaration, schedule))
+    return tuple(current)
+
+
+def read_schedule_progress(
+    connection: sqlite3.Connection, *, workspace_id: str, trigger_id: str
+) -> ScheduleProgress:
+    """How far the dispatcher has got with one schedule, from its own durable records."""
+    row = connection.execute(
+        "SELECT "
+        f"(SELECT MAX(occurred_at_us) FROM {_OBSERVATIONS} WHERE workspace_id = ?1 "
+        "AND trigger_id = ?2 AND substr(idempotency_key, 1, ?3) = ?4), "
+        f"(SELECT MAX(last_due_at_us) FROM {_DISPATCH_RECORDS} WHERE workspace_id = ?1 "
+        "AND trigger_id = ?2), "
+        f"(SELECT MAX(observed_at_us) FROM {_OBSERVATIONS} WHERE workspace_id = ?1 "
+        "AND trigger_id = ?2), "
+        f"(SELECT MAX(recorded_at_us) FROM {_DISPATCH_RECORDS} WHERE workspace_id = ?1 "
+        "AND trigger_id = ?2)",
+        (
+            workspace_id,
+            trigger_id,
+            len(SCHEDULE_OCCURRENCE_KEY_PREFIX),
+            SCHEDULE_OCCURRENCE_KEY_PREFIX,
+        ),
+    ).fetchone()
+    handled = [int(value) for value in row[:2] if value is not None]
+    written = [int(value) for value in row[2:] if value is not None]
+    return ScheduleProgress(
+        handled_through_us=max(handled) if handled else None,
+        last_written_at_us=max(written) if written else None,
+    )
+
+
+def read_latest_accepted_view(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    declaration: TriggerDeclaration,
+) -> ObservationView | None:
+    """The schedule dispatcher's newest accepted observation of a trigger, and its reading."""
+    row = connection.execute(
+        f"SELECT {_OBSERVATION_COLUMNS} FROM {_OBSERVATIONS} "
+        "WHERE workspace_id = ? AND trigger_id = ? AND delivery_status = 'accepted' "
+        "AND substr(idempotency_key, 1, ?) = ? ORDER BY observation_sequence DESC LIMIT 1",
+        (
+            workspace_id,
+            declaration.trigger_id,
+            len(SCHEDULE_OCCURRENCE_KEY_PREFIX),
+            SCHEDULE_OCCURRENCE_KEY_PREFIX,
+        ),
+    ).fetchone()
+    if row is None:
+        return None
+    return _view(connection, workspace_id, declaration, _observation_from_row(row))
 
 
 def read_trigger_telemetry(

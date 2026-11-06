@@ -1257,6 +1257,9 @@
     "TriggerFailureSource": {
       "$ref": "https://contracts.omnivia.dev/application/v1/runtime.schema.json#/$defs/TriggerFailureSource"
     },
+    "TriggerSchedule": {
+      "$ref": "https://contracts.omnivia.dev/application/v1/runtime.schema.json#/$defs/TriggerSchedule"
+    },
     "TriggerDeclareInput": {
       "$ref": "https://contracts.omnivia.dev/application/v1/runtime.schema.json#/$defs/TriggerDeclareInput"
     },

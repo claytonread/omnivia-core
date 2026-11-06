@@ -369,9 +369,11 @@ def test_a_populated_0088_workspace_reaches_0090_with_every_prior_fact_intact(
         finally:
             holder.connection.close()
 
-    assert [m.version for m in t34.apply_remaining_migrations(path)] == [
-        MIGRATION_VERSION
-    ]
+    # The catalogue stops at 0090 so this upgrade proves 0090 alone; later
+    # migrations (0091 trigger schedules) add tables of their own.
+    with m1.migration_catalogue_through(MIGRATION_VERSION):
+        applied = [m.version for m in t34.apply_remaining_migrations(path)]
+    assert applied == [MIGRATION_VERSION]
 
     with closing(open_database(path, OpenMode.EPHEMERAL)) as upgraded:
         after = capture_inventory(upgraded)

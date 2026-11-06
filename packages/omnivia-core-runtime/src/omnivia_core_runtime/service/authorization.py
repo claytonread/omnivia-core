@@ -833,8 +833,9 @@ def _normalized_request(request: object) -> RequestEnvelope:
     # attributes and builds lists and mappings, so an object of the wrong class fails it
     # with `AttributeError` and a non-iterable where the contract states a list fails it
     # with `TypeError`; those are the whole of what the encode can raise once the two
-    # types above are established. Everything that survives to be decoded is refused by
-    # the decoder's own error.
+    # types above are established, besides a `RecursionError` for input nested deeper than
+    # the interpreter's stack, which both halves recurse through. Everything that survives
+    # to be decoded is refused by the decoder's own error, or by that one.
     #
     # Neither original is chained on. What they say today is narrower than it once read
     # here -- decoding is structural, so it names a field path and a type rather than a
@@ -847,7 +848,7 @@ def _normalized_request(request: object) -> RequestEnvelope:
     wire: dict[str, Any] | None
     try:
         wire = encode_request(request)
-    except (AttributeError, TypeError):
+    except (AttributeError, TypeError, RecursionError):
         wire = None
     if wire is None:
         raise _invalid_request(_MESSAGE_MALFORMED_REQUEST)
@@ -855,7 +856,7 @@ def _normalized_request(request: object) -> RequestEnvelope:
     normalized: RequestEnvelope | None
     try:
         normalized = decode_request(wire)
-    except ContractDecodeError:
+    except (ContractDecodeError, RecursionError):
         normalized = None
     if normalized is None:
         raise _invalid_request(_MESSAGE_MALFORMED_REQUEST)

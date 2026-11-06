@@ -8,7 +8,11 @@ telemetry, by trigger or by Project and Workflow.
 These handlers own no trigger state. The store is `storage.trigger_telemetry`, and a declared
 Workflow version is confirmed through the release authority seam `workflow.start` uses. Nothing
 here schedules, polls or enqueues. `trigger.ingest` records one observation and starts no job or
-run, so an accepted stimulus reads `unlinked` until a Workflow Runtime enqueue seam links it.
+run, so an accepted stimulus reads `unlinked`. A `schedule` declaration may carry a schedule
+(A10, A11), which `trigger.declare` records with the declaring principal in the declaration's own
+write; `service.trigger_dispatch` evaluates it, and is not switched on in this build. A trigger
+whose current declaration carries a schedule admits no stimulus through `trigger.ingest`, and no
+trigger admits an event key with the dispatcher's reserved prefix.
 
 Delivery is decided here, from the declaration and the subscription the store holds, and recorded
 by the store, which decides no acceptance of its own. A stimulus the trigger does not admit is
@@ -19,6 +23,7 @@ Workflow, or that the store could not represent, is refused before anything is w
 from __future__ import annotations
 
 import re
+import secrets
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
@@ -50,6 +55,7 @@ from omnivia_core.contracts.v1 import (
     TriggerLifecycleInput,
     TriggerLifecycleResult,
     TriggerObservationHealth,
+    TriggerSchedule,
     TriggerSubscriptionHealth,
     idempotency_equivalence,
     is_content_checksum,
@@ -57,6 +63,7 @@ from omnivia_core.contracts.v1 import (
     is_open_code,
     is_release_version,
     is_timestamp,
+    to_canonical_json,
 )
 from omnivia_core.contracts.v1.semantics_jobs import IdempotencyEquivalence
 from omnivia_core_runtime.execution.profile import ExecutionContractError
@@ -66,6 +73,7 @@ from omnivia_core_runtime.service.authorization import (
     AuthenticatedSession,
     ServiceBinding,
 )
+from omnivia_core_runtime.service.chat_turn_workflow import CHAT_TURN_WORKFLOW_ID
 from omnivia_core_runtime.service.handlers.workflow import (
     WorkflowRelease,
     WorkflowReleaseResolver,
@@ -81,17 +89,25 @@ from omnivia_core_runtime.service.operations import (
     OperationContext,
     application_refusal,
 )
+from omnivia_core_runtime.service.trigger_dispatch import (
+    ScheduleInvalid,
+    parse_schedule,
+    schedule_digest,
+)
+from omnivia_core_runtime.storage.chat import read_conversation
 from omnivia_core_runtime.storage.connection import StorageError
 from omnivia_core_runtime.storage.memory import IdentifierAllocator
 from omnivia_core_runtime.storage.trigger_telemetry import (
     DEFAULT_TRIGGER_PAGE,
     MAX_PAGE_OBSERVATION_WINDOW,
     MAX_TRIGGER_PAGE,
+    SCHEDULE_OCCURRENCE_KEY_PREFIX,
     ObservationView,
     TriggerObservation,
     TriggerTelemetry,
     list_workflow_trigger_telemetry,
     read_accepted_trigger_observation,
+    read_trigger_schedule,
     read_trigger_telemetry,
     transaction_local_telemetry_writer,
 )
@@ -140,6 +156,20 @@ _MESSAGE_REUSED_KEY: Final = (
 _MESSAGE_EXACT_READ_PAGE: Final = "an exact trigger read takes no limit or page"
 _MESSAGE_UNDECLARED_KEY: Final = (
     "the request names a key the trigger contract does not declare, so it is refused"
+)
+_MESSAGE_SCHEDULE_KIND: Final = (
+    "only a schedule trigger of the chat-turn Workflow may carry a schedule in this build"
+)
+_MESSAGE_SCHEDULE_DIGEST: Final = (
+    "configuration_digest is not the digest of the schedule this declaration carries"
+)
+_MESSAGE_NO_CONVERSATION: Final = "no active conversation of this workspace has that identifier"
+_MESSAGE_SCHEDULED: Final = (
+    "this trigger carries a schedule, which only Core's schedule dispatcher delivers"
+)
+_MESSAGE_RESERVED_KEY: Final = (
+    f"an event idempotency key beginning {SCHEDULE_OCCURRENCE_KEY_PREFIX!r} is reserved for "
+    "Core's schedule dispatcher"
 )
 
 
@@ -337,6 +367,11 @@ class TriggerHandlers:
         raw = context.request.input
         if isinstance(raw, Mapping) and not set(raw) <= {f.name for f in fields(wire_type)}:
             raise application_refusal(ERROR_CODE_INVALID_REQUEST, _MESSAGE_UNDECLARED_KEY)
+        nested = raw.get("schedule") if isinstance(raw, Mapping) else None
+        if isinstance(nested, Mapping) and not set(nested) <= {
+            f.name for f in fields(TriggerSchedule)
+        }:
+            raise application_refusal(ERROR_CODE_INVALID_REQUEST, _MESSAGE_UNDECLARED_KEY)
         try:
             return wire_type.from_wire(raw)
         except (ContractDecodeError, ContractSemanticError) as error:
@@ -418,6 +453,20 @@ class TriggerHandlers:
             "configuration_digest is malformed",
         )
         _require(is_open_code(request.subscription_reason), "subscription_reason is malformed")
+        schedule = request.schedule
+        if schedule is not None:
+            _require(
+                request.trigger_kind == "schedule" and request.workflow_id == CHAT_TURN_WORKFLOW_ID,
+                _MESSAGE_SCHEDULE_KIND,
+            )
+            try:
+                parse_schedule(schedule)
+            except ScheduleInvalid as error:
+                raise application_refusal(ERROR_CODE_INVALID_REQUEST, str(error)) from error
+            _require(
+                request.configuration_digest == schedule_digest(schedule),
+                _MESSAGE_SCHEDULE_DIGEST,
+            )
         connection, identity, _guard = self._authority()
         grant, equivalence = self._grant(context, request.to_wire())
 
@@ -480,6 +529,27 @@ class TriggerHandlers:
                     )
                     subscription_state = step.subscription_state
                     subscription_sequence = step.subscription_sequence
+                if schedule is not None:
+                    # The Conversation must be one this workspace can post into now; every
+                    # dispatch checks it again.
+                    conversation = read_conversation(
+                        fenced,
+                        workspace_id=context.workspace_id,
+                        conversation_id=schedule.conversation_id,
+                    )
+                    if conversation is None or conversation.state != "active":
+                        raise application_refusal(ERROR_CODE_NOT_FOUND, _MESSAGE_NO_CONVERSATION)
+                    writer.record_schedule(
+                        trigger_id=declaration.trigger_id,
+                        declaration_sequence=declaration.declaration_sequence,
+                        principal_id=context.principal,
+                        schedule_json=to_canonical_json(schedule.to_wire()),
+                        # The secret every occurrence key is a digest over (0091): drawn
+                        # here, per declaration, and never projected by any read.
+                        occurrence_nonce=secrets.token_hex(32),
+                        recorded_at_us=declaration.declared_at_us,
+                        audit_ref=settlement.audit_ref,
+                    )
             except (StorageError, sqlite3.IntegrityError) as error:
                 raise application_refusal(ERROR_CODE_CONFLICT, str(error)) from error
             return TriggerDeclareResult(
@@ -580,6 +650,12 @@ class TriggerHandlers:
             is_identifier(request.event_idempotency_key),
             "event_idempotency_key is malformed",
         )
+        # Refused on every trigger, not only a scheduled one: a key admitted while a trigger
+        # carries no schedule would otherwise count toward one it is declared with later.
+        _require(
+            not request.event_idempotency_key.startswith(SCHEDULE_OCCURRENCE_KEY_PREFIX),
+            _MESSAGE_RESERVED_KEY,
+        )
         _require(is_identifier(request.event_type), "event_type is malformed")
         _require(is_content_checksum(request.envelope_digest), "envelope_digest is malformed")
         occurred = None if request.occurred_at is None else _microseconds(request.occurred_at)
@@ -595,6 +671,18 @@ class TriggerHandlers:
                 workflow_id=request.workflow_id,
                 trigger_id=request.trigger_id,
                 observation_limit=1,
+            )
+            # A scheduled trigger's stimuli are its due occurrences: an ingested one could
+            # release its overlap hold, advance its progress or take an occurrence's key.
+            _require(
+                read_trigger_schedule(
+                    fenced,
+                    workspace_id=context.workspace_id,
+                    trigger_id=request.trigger_id,
+                    declaration_sequence=telemetry.declaration.declaration_sequence,
+                )
+                is None,
+                _MESSAGE_SCHEDULED,
             )
             accepted = read_accepted_trigger_observation(
                 fenced,

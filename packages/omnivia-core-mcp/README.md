@@ -152,7 +152,7 @@ path, so the server cannot supply the `--workspace` value itself.
 the operation catalogue. A newly registered Core operation stays absent from MCP
 until somebody adds it to `manifest.py` and tests it.
 
-Manifest version `2.8` advertises fourteen tools under the `restricted` profile,
+Manifest version `2.9` advertises fourteen tools under the `restricted` profile,
 in this order:
 
 | Tool | Operation | Purpose | Scopes | Capability |
@@ -311,7 +311,7 @@ redacted record. Qualification by actual Claude Code and Codex CLI processes is
 tracked separately from those SDK-driven tests and must not be inferred from a
 configuration-form round trip. The retained real-host records are historical
 evidence for manifest `2.3` (thirteen restricted and eighteen authoring tools);
-they do not qualify the live `2.8` candidate.
+they do not qualify the live `2.9` candidate.
 
 **The shared-client integration is closed.** `server.connect` composes
 `ServiceClient` for both managed-local and remote mode. The shared client owns

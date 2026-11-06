@@ -117,8 +117,10 @@ __all__ = [
 #: sharing operations to the authoring profile, two as mutations and two as reads;
 #: `2.7` adds the four task-context operations to the authoring profile, two as
 #: mutations and two as reads; `2.8` adds the two project-context operations to the
-#: authoring profile, one as a mutation and one as a read.
-MANIFEST_VERSION: Final = "2.8"
+#: authoring profile, one as a mutation and one as a read; `2.9` re-projects the trigger
+#: schemas for schedules (`trigger_declare` takes a `schedule`, and `trigger_ingest` states
+#: its two refusals), with no tool added or withdrawn.
+MANIFEST_VERSION: Final = "2.9"
 
 #: The two profiles, named exactly as the configuration document names them. A
 #: profile selects a whole fixed inventory; it never filters one.
@@ -441,9 +443,13 @@ _AUTHORING_ADDITIONS: Final[tuple[ExposedOperation, ...]] = (
         description=(
             "Declare one trigger, bound to one Project and one released Workflow "
             "version, with the subscription state it starts in. Declaring starts "
-            "nothing, and the trigger admits a stimulus only through `trigger_ingest`. "
-            "Writes. Takes an outer object with the operation input under `input` and "
-            "a caller-chosen `idempotency_key`."
+            "nothing by itself. A `schedule` trigger of the chat-turn Workflow may carry a "
+            "`schedule`, which Core's schedule dispatcher (not switched on in this build) "
+            "posts as one chat turn per due occurrence, under the declaring principal's "
+            "current chat authority: an MCP principal holds none, so every occurrence it "
+            "schedules is refused and recorded. Any other trigger admits a stimulus only "
+            "through `trigger_ingest`. Writes. Takes an outer object with the operation "
+            "input under `input` and a caller-chosen `idempotency_key`."
         ),
     ),
     ExposedOperation(
@@ -467,8 +473,10 @@ _AUTHORING_ADDITIONS: Final[tuple[ExposedOperation, ...]] = (
             "Admit one stimulus to a declared trigger, synchronously and once. Core "
             "records one observation of it with its delivery decision and a digest of "
             "its envelope; the envelope and its payload are never stored. Admission "
-            "starts no job or run. Writes. Takes an outer object with the operation "
-            "input under `input` and a caller-chosen `idempotency_key`."
+            "starts no job or run. A trigger that carries a schedule admits no stimulus, "
+            "and an event idempotency key beginning `sched-` is reserved for Core's "
+            "schedule dispatcher: both are refused. Writes. Takes an outer object with the "
+            "operation input under `input` and a caller-chosen `idempotency_key`."
         ),
     ),
     ExposedOperation(

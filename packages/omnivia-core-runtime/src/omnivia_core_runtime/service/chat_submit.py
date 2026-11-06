@@ -85,6 +85,7 @@ and the two it left out are exactly the halves that would then go unchecked.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import unicodedata
@@ -159,6 +160,7 @@ from omnivia_core_runtime.service.chat_voice_session import (
 from omnivia_core_runtime.service.mutation import MutationSettlementContext
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.storage.chat import (
+    MAX_EDITABLE_PARTS_JSON_BYTES,
     ChatWriter,
     Draft,
     QueuedSubmission,
@@ -184,6 +186,7 @@ from omnivia_core_runtime.storage.chat import (
     read_queue_order_projection,
     read_queue_pause,
     read_queued_submission,
+    storable_editable_parts,
 )
 from omnivia_core_runtime.storage.chat_attachments import (
     attachment_draft_entry,
@@ -199,6 +202,9 @@ from omnivia_core_runtime.storage.chat_attachments import (
     transition_staged_attachment,
 )
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.trigger_telemetry import (
+    SCHEDULE_OCCURRENCE_KEY_PREFIX,
+)
 
 __all__ = [
     "CANCEL_QUEUED_SUBMISSION_COMMAND",
@@ -584,6 +590,41 @@ def _invalid(field: str, rule: str) -> OperationError:
         ERROR_CODE_INVALID_REQUEST,
         f"the chat command field {field!r} {rule}",
     )
+
+
+def _refuse_unencodable_text(command: object) -> None:
+    """Every string a command carries, in any field or key, is text UTF-8 can encode.
+
+    A lone surrogate cannot be encoded. Left to the command, it raised out of a part's size
+    check, the idempotency digest or a SQLite bind instead of refusing the request, so every
+    command is refused it here, before any of them.
+    """
+    try:
+        json.dumps(_plain_json(command), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise OperationError(
+            ERROR_CODE_INVALID_REQUEST,
+            "the chat command holds text UTF-8 cannot encode (a lone surrogate)",
+        ) from error
+
+
+_RESERVED_KEY_RULE: Final = (
+    f"begins with {SCHEDULE_OCCURRENCE_KEY_PREFIX!r}, which Core's schedule dispatcher reserves"
+)
+
+
+def _refuse_reserved_keys(command: object, context: OperationContext) -> None:
+    """The two fields this build derives durable identifiers from, and the idempotency key."""
+    document = command if isinstance(command, Mapping) else {}
+    for field in ("commandId", "newMessageId"):
+        value = document.get(field)
+        if isinstance(value, str) and value.startswith(SCHEDULE_OCCURRENCE_KEY_PREFIX):
+            raise _invalid(field, _RESERVED_KEY_RULE)
+    key = context.request.metadata.idempotency_key
+    if key is not None and key.startswith(SCHEDULE_OCCURRENCE_KEY_PREFIX):
+        raise OperationError(
+            ERROR_CODE_INVALID_REQUEST, f"the chat command idempotency key {_RESERVED_KEY_RULE}"
+        )
 
 
 # --- the request document ----------------------------------------------------------
@@ -1001,6 +1042,21 @@ def _validate_response_format_directives(parts: Sequence[_Part]) -> None:
         raise _invalid("editableParts", "cannot ask for a research report and a structured response together")
 
 
+def _validate_stored_parts(parts: Sequence[_Part]) -> None:
+    """The parts fit the one array a queued submission stores them in.
+
+    Each part already fits its own payload bound, but 0029 also bounds the stored array as a
+    whole, so a submission is measured as it is written and refused here rather than at the
+    `CHECK`.
+    """
+    if not storable_editable_parts([_editable_part_wire(part) for part in parts]):
+        raise _invalid(
+            "editableParts",
+            f"is larger than the {MAX_EDITABLE_PARTS_JSON_BYTES} bytes of canonical JSON a "
+            "queued submission stores",
+        )
+
+
 def _digest(document: str) -> str:
     return "sha256:" + hashlib.sha256(document.encode("utf-8")).hexdigest()
 
@@ -1335,6 +1391,7 @@ def _decode(command: Mapping[str, Any]) -> _SubmitMessage:
         raise _invalid("editableParts", "is not an array of one to 4096 parts")
     decoded = tuple(_part(item, index) for index, item in enumerate(parts))
     _validate_response_format_directives(tuple(part for part, _ in decoded))
+    _validate_stored_parts(tuple(part for part, _ in decoded))
 
     command_id = _derivable_identifier(command, "commandId")
     message_id = (
@@ -1408,6 +1465,7 @@ def _decode_enqueue(command: Mapping[str, Any]) -> _EnqueueMessage:
         raise _invalid("editableParts", "is not an array of one to 4096 parts")
     decoded = tuple(_part(item, index) for index, item in enumerate(parts))
     _validate_response_format_directives(tuple(part for part, _ in decoded))
+    _validate_stored_parts(tuple(part for part, _ in decoded))
 
     return _EnqueueMessage(
         command_id=_derivable_identifier(command, "commandId"),
@@ -1447,6 +1505,7 @@ def _decode_update_queue(command: Mapping[str, Any]) -> _UpdateQueuedSubmission:
         raise _invalid("editableParts", "is not an array of one to 4096 parts")
     decoded = tuple(_part(item, index) for index, item in enumerate(parts))
     _validate_response_format_directives(tuple(part for part, _ in decoded))
+    _validate_stored_parts(tuple(part for part, _ in decoded))
 
     return _UpdateQueuedSubmission(
         command_id=_derivable_identifier(command, "commandId"),
@@ -2316,8 +2375,14 @@ def _attachment_entries(
     return tuple(attachment_draft_entry(reference.reference) for reference in pinned)
 
 
-def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatCommand:
+def _submit(
+    request: _SubmitMessage, blobs_root: Path | None = None, author_type: str = "human"
+) -> ChatCommand:
     """One decoded submission, as the command the mutation seam runs.
+
+    `author_type` is `human` for a message a person sent, and `service` only for the one
+    Core posts itself: a schedule's chat turn (A11), whose dispatcher is the author while
+    the owner who wrote the words keeps the text part's `human` provenance.
 
     Two variants, one transaction and one write order. The continuation advances an
     existing branch's head; the first send creates the branch that continuation would
@@ -2507,7 +2572,7 @@ def _submit(request: _SubmitMessage, blobs_root: Path | None = None) -> ChatComm
             message_id=request.message_id,
             conversation_id=request.conversation_id,
             role="user",
-            author_type="human",
+            author_type=author_type,
             author_id=request.actor_id,
             parent_message_id=parent_message_id,
             conversation_sequence=sequence,
@@ -5512,8 +5577,12 @@ def resolve_chat_command(
     context: OperationContext,
     *,
     blobs_root: Path | None = None,
+    author_type: str = "human",
 ) -> ChatCommand | None:
     """The production resolver for the Core-owned Chat W5 command subset.
+
+    `author_type` reaches `SubmitMessage` only. It stays `human` on every path a caller
+    can reach; the schedule dispatcher alone resolves with `service` (A11).
 
     `blobs_root` is the workspace blob root the attachment commands prove a file's
     physical presence against. Without one (a build that does not serve blobs) the
@@ -5536,7 +5605,16 @@ def resolve_chat_command(
     not name someone else as the author of a record this request is about to write.
     The other commands here name an actor that is matched against a row this workspace
     already holds, so the check that matters there is the one against the row.
+
+    A schedule occurrence's key is its post's command id and idempotency key, and every
+    durable identifier the post derives from it, so it is the schedule dispatcher's alone,
+    as `trigger.ingest` reserves it: a caller who computed it could otherwise take the
+    occurrence. Every caller-reachable command is refused a command id, new message id or
+    idempotency key with that prefix.
     """
+    _refuse_unencodable_text(request.command)
+    if author_type != "service":
+        _refuse_reserved_keys(request.command, context)
     if request.command_name == REVIEW_DECISION_COMMAND:
         review = _decode_review_decision(request.command)
         if review.workspace_id != context.workspace_id:
@@ -5724,7 +5802,7 @@ def resolve_chat_command(
             # Attachments cannot be proved without a blob root: dependency_unavailable,
             # never an unchecked file.
             return None
-        return _submit(submit, blobs_root)
+        return _submit(submit, blobs_root, author_type)
     if request.command_name == ENQUEUE_MESSAGE_COMMAND:
         enqueue = _decode_enqueue(request.command)
         if enqueue.workspace_id != context.workspace_id:

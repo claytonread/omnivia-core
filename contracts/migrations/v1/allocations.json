@@ -810,6 +810,17 @@
       "sha256": "840209252981d1363f6b494f76926d75d184491a526dd01cbb5ceb76bfeff86f",
       "introduced_commit": "b4435df98396646355dda8eb4913ff9b42c7d299",
       "accepted_commit": null
+    },
+    {
+      "number": 91,
+      "filename": "0091_runtime_trigger_schedules.sql",
+      "owner": "Workflow Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 90,
+      "sha256": "baa3b14e8f6c4fada666d2e370241e47c3f675163743ec315da8252dd573eb52",
+      "introduced_commit": "098907b32e792c94ee3caf3cbf7b1731aa9263fd",
+      "accepted_commit": null
     }
   ]
 }

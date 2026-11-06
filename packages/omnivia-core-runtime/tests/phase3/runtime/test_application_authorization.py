@@ -525,6 +525,17 @@ def test_a_malformed_principal_claim_is_an_invalid_request() -> None:
     )
 
 
+def test_input_nested_past_the_interpreter_stack_is_an_invalid_request() -> None:
+    nested: dict[str, object] = {}
+    for _ in range(5000):
+        nested = {"a": nested}
+    error = refuse_envelope(
+        RequestEnvelope(operation=READ, metadata=metadata_for(READ_ENTRY), input={"k": nested})
+    )
+    assert error.code == ERROR_CODE_INVALID_REQUEST
+    assert error.__cause__ is None and error.__context__ is None
+
+
 # --- scopes and purpose --------------------------------------------------------
 
 
