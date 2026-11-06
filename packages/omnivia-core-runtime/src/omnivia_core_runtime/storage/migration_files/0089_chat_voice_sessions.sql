@@ -28,9 +28,8 @@
 --   capturing session A, and one into a Conversation's live slot deletes that slot's session.
 --   The service never issues either.
 -- * A push-to-talk press while a turn runs (`thinking`) is refused; no record requires it.
--- * A readiness loss is not taken while a turn runs (`thinking`): it is reported once the
---   turn settles, because failing from `thinking` would drop the running turn from the record
---   and, after reconnecting, admit a second Send while the first still ran.
+-- * The session records Platform's turn facts but is not linked to the Chat turn itself, so
+--   Chat's own turn admission, not this table, is what refuses a second Send.
 -- * The destination pin binds nothing at delivery: SaveDraft carries no branchId and there is
 --   one draft per Conversation and actor (owner decision B7), so "no retarget at Send" is
 --   Platform's V1-3 to hold.

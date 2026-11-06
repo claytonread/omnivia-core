@@ -66,7 +66,7 @@ STATE_FACTS: dict[str, tuple[set[str], str]] = {
     "turn_settled": ({"thinking"}, "ready"),
     "capture_interrupted": ({"listening"}, "interrupted"),
     "recovered": ({"interrupted"}, "review"),
-    "readiness_failed": ({"connecting", "ready", "review"}, "failed"),
+    "readiness_failed": ({"connecting", "ready", "review", "thinking"}, "failed"),
     "transcriber_failed": ({"listening", "review"}, "failed"),
     "reconnecting": ({"interrupted", "failed"}, "connecting"),
     "ended": (set(STATES) - {"ended"}, "ended"),
@@ -495,6 +495,7 @@ def test_a_failure_states_its_reason_and_reconnection_rechecks_readiness_first(s
     for state, fact, reason in (
         ("ready", "readiness_failed", "readiness"),
         ("review", "readiness_failed", "readiness"),  # refuter F4: a permission or model loss found in review
+        ("thinking", "readiness_failed", "readiness"),  # refuter F-B: and while a turn runs
         ("review", "transcriber_failed", "transcriber"),
         ("listening", "transcriber_failed", "transcriber"),
     ):
