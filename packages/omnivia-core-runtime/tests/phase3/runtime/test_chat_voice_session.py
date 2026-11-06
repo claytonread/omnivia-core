@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -65,7 +66,7 @@ STATE_FACTS: dict[str, tuple[set[str], str]] = {
     "turn_settled": ({"thinking"}, "ready"),
     "capture_interrupted": ({"listening"}, "interrupted"),
     "recovered": ({"interrupted"}, "review"),
-    "readiness_failed": ({"connecting", "ready", "review"}, "failed"),
+    "readiness_failed": ({"connecting", "ready", "review", "thinking"}, "failed"),
     "transcriber_failed": ({"listening", "review"}, "failed"),
     "reconnecting": ({"interrupted", "failed"}, "connecting"),
     "ended": (set(STATES) - {"ended"}, "ended"),
@@ -494,6 +495,7 @@ def test_a_failure_states_its_reason_and_reconnection_rechecks_readiness_first(s
     for state, fact, reason in (
         ("ready", "readiness_failed", "readiness"),
         ("review", "readiness_failed", "readiness"),  # refuter F4: a permission or model loss found in review
+        ("thinking", "readiness_failed", "readiness"),  # refuter F-B: and while a turn runs
         ("review", "transcriber_failed", "transcriber"),
         ("listening", "transcriber_failed", "transcriber"),
     ):
@@ -694,6 +696,40 @@ def test_deleting_or_archiving_a_conversation_ends_its_sessions_and_frees_the_ca
         assert _read(seeded, conversationId=OTHER_CONVERSATION) == {"found": False}
     # The actor captures again in a live Conversation.
     _drive(seeded, "listening")
+
+
+def test_a_wall_clock_stepped_back_past_the_last_report_neither_aborts_an_archive_nor_a_report(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuter F-A: 0089 keeps `updated_at_us` monotonic, so a late write clamps rather than aborts."""
+    _other_conversation(seeded)
+    elsewhere = {"conversationId": OTHER_CONVERSATION, "branchId": OTHER_BRANCH}
+    here, here_version = _drive(seeded, "ready")
+    gone = _start(seeded, **elsewhere)
+    _, gone_version = _completed(_report(seeded, gone, "readiness_confirmed", 1, **elsewhere))
+    last = _row_updated(seeded, gone)
+    # Back past both sessions' last report, still after the conversations' own last change.
+    monkeypatch.setattr(gb01, "WALL", gb01.WALL - timedelta(milliseconds=500))
+    _completed(_report(seeded, here, "capture_started", here_version))
+    assert _row_updated(seeded, here) == last
+    command = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "commandId": _command_id("archive"),
+        "workspaceId": WORKSPACE_ID,
+        "conversationId": OTHER_CONVERSATION,
+        "actorId": PRINCIPAL,
+    }
+    assert isinstance(_dispatch(seeded, "ArchiveConversation", command), SuccessResponseEnvelope)
+    assert _state(seeded, gone) == ("ended", "idle", gone_version + 1)
+    assert _row_updated(seeded, gone) == last
+
+
+def _row_updated(holder: m1.Owned, session_id: str) -> int:
+    return int(
+        holder.connection.execute(
+            "SELECT updated_at_us FROM omnivia_chat_voice_sessions WHERE voice_session_id = ?", (session_id,)
+        ).fetchone()[0]
+    )
 
 
 # --- migration 0089 --------------------------------------------------------------------
