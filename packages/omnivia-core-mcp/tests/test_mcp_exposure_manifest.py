@@ -306,7 +306,7 @@ def test_the_manifest_version_names_this_surface() -> None:
     minor one: a cached `1.1` listing is not a subset of what this advertises,
     it is the whole of one of two answers.
     """
-    assert manifest.MANIFEST_VERSION == "2.8"
+    assert manifest.MANIFEST_VERSION == "2.9"
 
 
 def test_captured_source_commit_is_explicitly_omitted_from_model_facing_mcp() -> None:
