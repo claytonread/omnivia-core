@@ -333,6 +333,9 @@ def test_reconciliation_settles_without_dispatching():
 
 
 def test_proved_not_applied_frees_a_new_attempt_but_not_the_uncertain_one():
+    """Not applicable to governed actions (packet §1a, N1): an action is never
+    re-issued under one intent, so its store refuses `proved_not_applied` outright --
+    `test_rt203_action_dispatch_store.py` proves that instead."""
     store = _predeclared(EFFECT)
     world = FakeWorld(raises=True)
     uncertain = _coordinator(store, FakeJournal(), world, attempt_id=ATTEMPT)

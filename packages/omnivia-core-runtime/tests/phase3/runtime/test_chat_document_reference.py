@@ -406,8 +406,9 @@ def test_0088_upgrades_an_existing_stage_with_no_name_and_it_still_resolves(tmp_
         finally:
             holder.connection.close()
 
-    # 89 (V1-3c): the voice session table follows; this upgrade still ends at head.
-    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [88, 89]
+    # 89 (V1-3c) the voice session table and 90 (governed actions 2b) the effect
+    # guards follow; this upgrade still ends at head.
+    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [88, 89, 90]
     upgraded = m1.take_ownership(path)
     try:
         service = att._service(upgraded)
