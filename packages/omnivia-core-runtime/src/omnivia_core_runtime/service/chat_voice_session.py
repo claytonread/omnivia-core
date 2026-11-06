@@ -161,7 +161,10 @@ def end_conversation_voice_sessions(
     """
     connection.execute(
         "UPDATE omnivia_chat_voice_sessions SET state = 'ended', playback = 'idle', "
-        "interruption = NULL, failure = NULL, version = version + 1, updated_at_us = ? "
+        "interruption = NULL, failure = NULL, version = version + 1, "
+        # A wall clock stepped back must not abort the archive or delete on 0089's
+        # monotonic `updated_at_us`: the instant never moves backwards.
+        "updated_at_us = max(updated_at_us, ?) "
         "WHERE workspace_id = ? AND conversation_id = ? AND state <> 'ended'",
         (at_us, workspace_id, conversation_id),
     )
@@ -281,7 +284,8 @@ def _report(request: Mapping[str, Any]) -> ChatCommand:
         state, playback, interruption, failure = _next(connection, workspace_id, request, tuple(row))
         connection.execute(
             "UPDATE omnivia_chat_voice_sessions SET state = ?, playback = ?, interruption = ?, "
-            "failure = ?, version = ?, updated_at_us = ? WHERE workspace_id = ? AND voice_session_id = ?",
+            "failure = ?, version = ?, updated_at_us = max(updated_at_us, ?) "
+            "WHERE workspace_id = ? AND voice_session_id = ?",
             (
                 state,
                 playback,
