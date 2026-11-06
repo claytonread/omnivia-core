@@ -312,6 +312,48 @@
       "then": { "required": ["mediaType", "sizeBytes"] },
       "else": { "not": { "anyOf": [{ "required": ["mediaType"] }, { "required": ["sizeBytes"] }, { "required": ["displayName"] }] } }
     },
+    "ReferenceReadQuery": {
+      "title": "ReferenceReadQuery",
+      "description": "R151.D13 (F1-3): a bounded byte range of one text or Markdown attachment, at the revision its Message pinned, for the Document Reference viewer and a provider request alike. The read authority is ReferenceResolveQuery's, revalidated at this call and not carried over from an earlier one, so a file revoked between two reads refuses the second. `offset` and `length` count bytes: a range past the end is cut at the end, and one starting at or past it is empty. The whole object is re-verified against its content address at every read. There is no path, URL or raw-store authority.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "conversationId", "length", "offset", "referenceId", "requestId", "sourceRevision", "workspaceId"],
+      "properties": {
+        "requestId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/RequestId" },
+        "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
+        "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+        "referenceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/AttachmentReferenceId" },
+        "sourceRevision": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "offset": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576,
+          "description": "At most 1 MiB, Core's own capture limit, so one read can cover any text file Core captured; its base64 fits one bounded reply."
+        }
+      }
+    },
+    "ReferenceReadResult": {
+      "title": "ReferenceReadResult",
+      "description": "`revalidation` is the contract's `ReferenceRevalidation`, with ReferenceResolveResult's states. Only a `valid` outcome carries the file's `mediaType` and `sizeBytes`, the `offset` read from, and `contentBase64`, the range's exact bytes in standard base64; an `invalid` one carries its `failure` and nothing about the file.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revalidation"],
+      "properties": {
+        "revalidation": { "$ref": "https://contracts.omnivia.dev/chat/v1/references.schema.json#/$defs/ReferenceRevalidation" },
+        "mediaType": { "enum": ["text/plain", "text/markdown"] },
+        "sizeBytes": { "type": "integer", "minimum": 0 },
+        "offset": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "contentBase64": { "type": "string", "maxLength": 1398104, "pattern": "^[A-Za-z0-9+/]*={0,2}$(?![\\s\\S])" }
+      },
+      "if": {
+        "properties": { "revalidation": { "properties": { "outcome": { "const": "valid" } }, "required": ["outcome"] } },
+        "required": ["revalidation"]
+      },
+      "then": { "required": ["contentBase64", "mediaType", "offset", "sizeBytes"] },
+      "else": { "not": { "anyOf": [{ "required": ["mediaType"] }, { "required": ["sizeBytes"] }, { "required": ["offset"] }, { "required": ["contentBase64"] }] } }
+    },
     "ConversationSnapshotQuery": {
       "title": "ConversationSnapshotQuery",
       "description": "The actor's selected-path Conversation snapshot (Chat technical delivery specification §10): `Conversation` plus the actor's resolved active branch path in one bounded read.",

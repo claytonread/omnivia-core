@@ -70,6 +70,7 @@ CONVERSATION_LIST = "ConversationListQuery"
 ATTACHMENT_LIST = "AttachmentListQuery"
 MESSAGE_PAGE = "MessagePageQuery"
 REFERENCE_RESOLVE = "ReferenceResolveQuery"
+REFERENCE_READ = "ReferenceReadQuery"
 
 C_ALPHA = "conv-q-alpha"
 C_BETA = "conv-q-beta"
@@ -372,7 +373,7 @@ _APPLICATION_CHAT_SCHEMA = (
 )
 
 
-def test_the_envelope_enumeration_is_exactly_the_codecs_six_closed_names() -> None:
+def test_the_envelope_enumeration_is_exactly_the_codecs_seven_closed_names() -> None:
     definitions = json.loads(_APPLICATION_CHAT_SCHEMA.read_text(encoding="utf-8"))["$defs"]
     for envelope, field in (
         ("ChatQueryInput", "query_name"),
@@ -380,7 +381,8 @@ def test_the_envelope_enumeration_is_exactly_the_codecs_six_closed_names() -> No
     ):
         assert set(definitions[envelope]["properties"][field]["enum"]) == CHAT_QUERY_NAMES
     assert CHAT_QUERY_NAMES == {
-        BRANCH_LIST, DESCENDANTS, CONVERSATION_LIST, ATTACHMENT_LIST, MESSAGE_PAGE, REFERENCE_RESOLVE
+        BRANCH_LIST, DESCENDANTS, CONVERSATION_LIST, ATTACHMENT_LIST, MESSAGE_PAGE, REFERENCE_RESOLVE,
+        REFERENCE_READ,
     }
     assert definitions["ChatQueryInput"]["unevaluatedProperties"] is False
     assert definitions["ChatQueryInput"]["required"] == ["query_name", "query"]

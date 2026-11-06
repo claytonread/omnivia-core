@@ -222,6 +222,28 @@ CHAT_QUERIES = {
             "sizeBytes": 12,
         },
     ),
+    # R151.D13 (F1-3): and for the bounded, revision-pinned range read.
+    "ReferenceReadQuery": (
+        {
+            "conversationId": "conv-1",
+            "referenceId": "ev-1",
+            "sourceRevision": "sha256:ab",
+            "offset": 0,
+            "length": 5,
+        },
+        {
+            "revalidation": {
+                "kind": "attachment",
+                "referenceId": "ev-1",
+                "outcome": "valid",
+                "sourceRevision": "sha256:ab",
+            },
+            "mediaType": "text/markdown",
+            "sizeBytes": 12,
+            "offset": 0,
+            "contentBase64": "IyBub3Q=",
+        },
+    ),
 }
 
 

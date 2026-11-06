@@ -10,6 +10,7 @@ and a refusal that says nothing about the file. Reuses the C7A/D7 harness: the
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 from pathlib import Path
@@ -254,13 +255,18 @@ def test_the_request_is_held_to_its_envelope_and_an_accessible_conversation(svc:
     _refused(_ask(svc, RESOLVE, "file-mine", revision, path="/etc/passwd"), "invalid_request")
 
 
-def test_without_the_blob_store_a_resolve_refuses_rather_than_guess(svc: Any) -> None:
+@pytest.mark.parametrize(
+    ("name", "fields"), [("ReferenceResolveQuery", {}), ("ReferenceReadQuery", {"offset": 0, "length": 1})]
+)
+def test_without_the_blob_store_a_reference_read_refuses_rather_than_guess(
+    svc: Any, name: str, fields: dict[str, int]
+) -> None:
     revision = _staged(svc, "file-a", b"a")
-    query = _query(RESOLVE, "file-a", revision)
+    query = _query(name, "file-a", revision, **fields)
     context = OperationContext(
         request=s0.envelope_for(
             get_operation_metadata("chat.query"),
-            operation_input={"query_name": RESOLVE, "query": query},
+            operation_input={"query_name": name, "query": query},
             request_id=query["requestId"],
             workspace_id=WORKSPACE_ID,
         ),
@@ -269,7 +275,7 @@ def test_without_the_blob_store_a_resolve_refuses_rather_than_guess(svc: Any) ->
         granted_operations=frozenset({"chat.query"}),
     )
     with pytest.raises(OperationError) as refused:
-        resolve_chat_query(svc.connection, ChatQueryInput(query_name=RESOLVE, query=query), context)
+        resolve_chat_query(svc.connection, ChatQueryInput(query_name=name, query=query), context)
     assert refused.value.code == "dependency_unavailable"
 
 
@@ -410,3 +416,88 @@ def test_0088_upgrades_an_existing_stage_with_no_name_and_it_still_resolves(tmp_
         assert _resolved(service, "file-after", att._digest(b"after"))["displayName"] == "after.md"
     finally:
         upgraded.connection.close()
+
+
+# --- F1-3: ReferenceReadQuery, a bounded revision-pinned range --------------------------
+
+READ = "ReferenceReadQuery"
+TEXT = "# Heading\nA line of text, and one more é accent.\n".encode()
+
+
+def _read(service: Any, reference_id: str, revision: str, offset: int, length: int, **fields: Any) -> dict[str, Any]:
+    return _answer(service, READ, reference_id, revision, offset=offset, length=length, **fields)
+
+
+def _bytes(result: dict[str, Any]) -> bytes:
+    assert result["revalidation"]["outcome"] == "valid", result
+    return base64.b64decode(result["contentBase64"], validate=True)
+
+
+def test_ranges_read_back_the_exact_bytes_and_are_cut_at_the_end(svc: Any) -> None:
+    revision = _staged(svc, "file-doc", TEXT, media_type="text/markdown")
+    first = _read(svc, "file-doc", revision, 0, 10)
+    assert {key: first[key] for key in ("mediaType", "sizeBytes", "offset")} == {
+        "mediaType": "text/markdown",
+        "sizeBytes": len(TEXT),
+        "offset": 0,
+    }
+    pieces, offset = [], 0
+    while offset < len(TEXT):
+        pieces.append(_bytes(_read(svc, "file-doc", revision, offset, 7)))
+        offset += 7
+    assert b"".join(pieces) == TEXT
+    assert _bytes(_read(svc, "file-doc", revision, len(TEXT) - 3, 1024)) == TEXT[-3:]
+    assert _bytes(_read(svc, "file-doc", revision, len(TEXT), 1)) == b""
+    assert _bytes(_read(svc, "file-doc", revision, len(TEXT) + 100, 1)) == b""
+    assert _bytes(_read(svc, "file-doc", revision, 0, 1024 * 1024)) == TEXT
+
+
+def test_a_range_outside_the_bounds_is_refused_before_any_read(svc: Any) -> None:
+    revision = _staged(svc, "file-bounds", TEXT)
+    for offset, length in ((0, 0), (0, 1024 * 1024 + 1), (-1, 10)):
+        _refused(_ask(svc, READ, "file-bounds", revision, offset=offset, length=length), "invalid_request")
+    _refused(_ask(svc, READ, "file-bounds", revision, offset=0), "invalid_request")
+
+
+def test_another_revision_is_refused_and_returns_no_bytes(svc: Any) -> None:
+    _staged(svc, "file-rev", TEXT)
+    assert _refusal(_read(svc, "file-rev", att._digest(b"another"), 0, 10)) == "source_revision_unavailable"
+
+
+def test_a_file_revoked_between_two_reads_refuses_the_second(svc: Any) -> None:
+    revision = _staged(svc, "file-revoked", TEXT)
+    labelled = _staged(svc, "file-relabelled", TEXT + b"!")
+    assert _bytes(_read(svc, "file-revoked", revision, 0, 5)) == TEXT[:5]
+    assert _bytes(_read(svc, "file-relabelled", labelled, 0, 5)) == TEXT[:5]
+    att._tombstone(svc, "file-revoked")
+    _label(svc, "file-relabelled")
+    assert _refusal(_read(svc, "file-revoked", revision, 5, 5)) == "permission_denied"
+    assert _refusal(_read(svc, "file-relabelled", labelled, 5, 5)) == "permission_denied"
+
+
+def test_a_read_is_held_to_the_principal_workspace_and_conversation(svc: Any) -> None:
+    mine = _staged(svc, "file-own", TEXT)
+    theirs = _seed_file(svc, "file-their", b"their text")
+    with att._fenced(svc):
+        att._raw_stage(svc, "file-their", revision=theirs, digest=att._digest(b"their text"), actor_id="actor-other")
+    _other_conversation(svc)
+
+    assert _refusal(_read(svc, "file-their", theirs, 0, 5)) == "not_found"
+    assert _refusal(_read(svc, "file-own", mine, 0, 5, conversationId=OTHER_CONVERSATION)) == "not_found"
+    _refused(_ask(svc, READ, "file-own", mine, offset=0, length=5, actorId="actor-other"), "invalid_request")
+    _refused(_ask(svc, READ, "file-own", mine, offset=0, length=5, workspaceId="ws-other"), "invalid_request")
+    _refused(_ask(svc, READ, "file-own", mine, offset=0, length=5, conversationId="conv-unknown"), "not_found")
+
+
+def test_bytes_that_no_longer_match_their_address_are_never_served(svc: Any) -> None:
+    revision = _staged(svc, "file-tampered", TEXT)
+    target = blob_path(svc.layout.blobs_path, att._digest(TEXT))
+    target.chmod(0o600)
+    with target.open("r+b") as handle:
+        handle.write(b"X")
+    assert _refusal(_read(svc, "file-tampered", revision, 1, 5)) == "not_found"
+
+
+def test_a_read_refuses_a_type_the_viewer_does_not_read(svc: Any) -> None:
+    revision = _staged(svc, "file-image", b"\x89PNG....", media_type="image/png")
+    assert _refusal(_read(svc, "file-image", revision, 0, 5)) == "target_incompatible"

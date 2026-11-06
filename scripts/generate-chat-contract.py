@@ -570,6 +570,13 @@
 #     UTF-16 code units, set once), and a `valid` resolve returns that bounded
 #     safe name; an `invalid` one never does. Both optional, so every document
 #     that validated before still validates; no fixture moves.
+#   queries.schema.json#/$defs/ReferenceReadQuery and ReferenceReadResult --
+#     R151.D13 (F1-3): a bounded byte range (at most 1 MiB, Core's own capture
+#     limit) of one text or Markdown attachment at its pinned revision, joining
+#     chat.query's closed list, revalidated at every read with
+#     ReferenceResolveQuery's authority; a `valid` result carries the range as
+#     base64, an `invalid` one nothing about the file. New $defs only; no
+#     fixture moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -674,7 +681,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "e7f916f47d9213c26c1b8669f64dc67806423d4fad120eeb74e23ccd9eb8746e"
+    "3f97879764ae07cf1cc0a7c3ad6d305238bf7af77dcafc86d2b464fe886f4e73"
 )
 
 
@@ -933,6 +940,8 @@ VALIDATION_ROOTS: dict[str, str] = {
     "DescendantsResult": "queries.schema.json#/$defs/DescendantsResult",
     "MessagePageQuery": "queries.schema.json#/$defs/MessagePageQuery",
     "MessagePageResult": "queries.schema.json#/$defs/MessagePageResult",
+    "ReferenceReadQuery": "queries.schema.json#/$defs/ReferenceReadQuery",
+    "ReferenceReadResult": "queries.schema.json#/$defs/ReferenceReadResult",
     "ReferenceResolveQuery": "queries.schema.json#/$defs/ReferenceResolveQuery",
     "ReferenceResolveResult": "queries.schema.json#/$defs/ReferenceResolveResult",
     "Direction": "generation.schema.json#/$defs/Direction",

@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = 'e7f916f47d9213c26c1b8669f64dc67806423d4fad120eeb74e23ccd9eb8746e'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '3f97879764ae07cf1cc0a7c3ad6d305238bf7af77dcafc86d2b464fe886f4e73'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -974,6 +974,8 @@ RECORD_VALIDATION_REFS: Final[Mapping[str, str]] = MappingProxyType(
         'MessagePageResult': 'queries.schema.json#/$defs/MessagePageResult',
         'ProviderInvocationRecord': 'provider.schema.json#/$defs/ProviderInvocationRecord',
         'ProviderInvocationRequest': 'provider.schema.json#/$defs/ProviderInvocationRequest',
+        'ReferenceReadQuery': 'queries.schema.json#/$defs/ReferenceReadQuery',
+        'ReferenceReadResult': 'queries.schema.json#/$defs/ReferenceReadResult',
         'ReferenceResolveQuery': 'queries.schema.json#/$defs/ReferenceResolveQuery',
         'ReferenceResolveResult': 'queries.schema.json#/$defs/ReferenceResolveResult',
         'ResnapshotResponse': 'events.schema.json#/$defs/ResnapshotResponse',
@@ -4637,6 +4639,135 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'hasMore',
                 'messages',
             ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/ReferenceReadQuery': {
+            'additionalProperties': False,
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'conversationId': {
+                    '$ref': 'common.schema.json#/$defs/ConversationId',
+                },
+                'length': {
+                    'maximum': 1048576,
+                    'minimum': 1,
+                    'type': 'integer',
+                },
+                'offset': {
+                    'maximum': 9007199254740991,
+                    'minimum': 0,
+                    'type': 'integer',
+                },
+                'referenceId': {
+                    '$ref': 'common.schema.json#/$defs/AttachmentReferenceId',
+                },
+                'requestId': {
+                    '$ref': 'common.schema.json#/$defs/RequestId',
+                },
+                'sourceRevision': {
+                    'maxLength': 128,
+                    'minLength': 1,
+                    'type': 'string',
+                },
+                'workspaceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceId',
+                },
+            },
+            'required': [
+                'actorId',
+                'conversationId',
+                'length',
+                'offset',
+                'referenceId',
+                'requestId',
+                'sourceRevision',
+                'workspaceId',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/ReferenceReadResult': {
+            'additionalProperties': False,
+            'else': {
+                'not': {
+                    'anyOf': [
+                        {
+                            'required': [
+                                'mediaType',
+                            ],
+                        },
+                        {
+                            'required': [
+                                'sizeBytes',
+                            ],
+                        },
+                        {
+                            'required': [
+                                'offset',
+                            ],
+                        },
+                        {
+                            'required': [
+                                'contentBase64',
+                            ],
+                        },
+                    ],
+                },
+            },
+            'if': {
+                'properties': {
+                    'revalidation': {
+                        'properties': {
+                            'outcome': {
+                                'const': 'valid',
+                            },
+                        },
+                        'required': [
+                            'outcome',
+                        ],
+                    },
+                },
+                'required': [
+                    'revalidation',
+                ],
+            },
+            'properties': {
+                'contentBase64': {
+                    'maxLength': 1398104,
+                    'pattern': '^[A-Za-z0-9+/]*={0,2}$(?![\\s\\S])',
+                    'type': 'string',
+                },
+                'mediaType': {
+                    'enum': [
+                        'text/plain',
+                        'text/markdown',
+                    ],
+                },
+                'offset': {
+                    'maximum': 9007199254740991,
+                    'minimum': 0,
+                    'type': 'integer',
+                },
+                'revalidation': {
+                    '$ref': 'references.schema.json#/$defs/ReferenceRevalidation',
+                },
+                'sizeBytes': {
+                    'minimum': 0,
+                    'type': 'integer',
+                },
+            },
+            'required': [
+                'revalidation',
+            ],
+            'then': {
+                'required': [
+                    'contentBase64',
+                    'mediaType',
+                    'offset',
+                    'sizeBytes',
+                ],
+            },
             'type': 'object',
         },
         'queries.schema.json#/$defs/ReferenceResolveQuery': {

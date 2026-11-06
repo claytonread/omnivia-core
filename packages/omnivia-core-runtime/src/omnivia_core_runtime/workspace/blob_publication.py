@@ -321,10 +321,44 @@ def blob_is_intact(blobs_root: Path, digest: str, length: int, *, rehash: bool) 
         os.close(descriptor)
 
 
+def read_verified_blob_range(
+    blobs_root: Path, digest: str, length: int, *, offset: int, count: int
+) -> bytes | None:
+    """The `count` bytes at `offset` of the object at `digest`, or `None` unless it is one
+    regular file of exactly `length` bytes whose SHA-256 is its address.
+
+    Opened as :func:`blob_is_intact` opens it, and the WHOLE object is re-hashed on every
+    call, in the same pass that keeps the range, so a range is never served from bytes that
+    do not verify. A range past the end is cut at the end; one starting there is empty.
+    """
+    # ponytail: a full re-hash per range; fine at text sizes (Core captures at most 1 MiB),
+    # per-chunk digests if a larger document type (PDF) ever reads in many ranges.
+    try:
+        descriptor = _opened_blob(blob_path(blobs_root, digest))
+    except (BlobPublicationRefused, OSError):
+        return None
+    try:
+        if os.fstat(descriptor).st_size != length:
+            return None
+        hasher = hashlib.sha256()
+        kept = bytearray()
+        position = 0
+        while chunk := os.read(descriptor, _CHUNK):
+            hasher.update(chunk)
+            kept += chunk[max(offset - position, 0) : max(offset + count - position, 0)]
+            position += len(chunk)
+        return bytes(kept) if f"sha256:{hasher.hexdigest()}" == digest else None
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
 __all__ = [
     "DIGEST_PATTERN",
     "BlobPublicationRefused",
     "blob_is_intact",
     "blob_path",
     "publish_blob",
+    "read_verified_blob_range",
 ]

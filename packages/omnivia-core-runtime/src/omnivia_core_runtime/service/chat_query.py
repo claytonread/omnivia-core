@@ -2,7 +2,7 @@
 
 `chat.query` serves exactly `BranchListQuery`, `DescendantsQuery`,
 `ConversationListQuery`, `AttachmentListQuery` (R151.D7), `MessagePageQuery`
-(R151.L8) and `ReferenceResolveQuery` (R151.D13), the reads the hosted UI needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
+(R151.L8), and `ReferenceResolveQuery` and `ReferenceReadQuery` (R151.D13), the reads the hosted UI needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
 a closed enumeration and carries its Chat Contract document opaquely, so everything
 that decides a request lives here and is checked in this order, before any storage
 read: the document against the *exact* Chat Contract definition the name selects
@@ -35,6 +35,7 @@ state `hasMore`. Every read is parameterised and runs in one read transaction.
 
 from __future__ import annotations
 
+import base64
 import sqlite3
 from collections.abc import Callable, Mapping
 from functools import partial
@@ -90,6 +91,7 @@ from omnivia_core_runtime.storage.chat_attachments import (
     stage_holders,
 )
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.workspace.blob_publication import read_verified_blob_range
 
 __all__ = ["resolve_chat_query"]
 
@@ -99,6 +101,7 @@ CONVERSATION_LIST_QUERY: Final = "ConversationListQuery"
 ATTACHMENT_LIST_QUERY: Final = "AttachmentListQuery"
 MESSAGE_PAGE_QUERY: Final = "MessagePageQuery"
 REFERENCE_RESOLVE_QUERY: Final = "ReferenceResolveQuery"
+REFERENCE_READ_QUERY: Final = "ReferenceReadQuery"
 
 _TOKEN_VERSION: Final = 1
 _TOKEN_KEYS: Final = frozenset({"a", "c", "v"})
@@ -477,23 +480,25 @@ def _blob_store(blobs_root: Path | None) -> Path:
     return blobs_root
 
 
-def _reference_resolve(
+def _reference(
     connection: sqlite3.Connection,
     query: Mapping[str, Any],
     context: OperationContext,
-    tokens: ContinuationTokenCodec,
-    *,
     blobs_root: Path | None,
+    *,
+    read: bool,
 ) -> dict[str, Any]:
-    """One document reference's current state for its viewer (R151.D13, F1).
+    """One document reference, revalidated now (R151.D13, F1): resolved, or read.
 
     `revalidation` is the contract's `ReferenceRevalidation`. Only a `valid` answer
-    carries the file's media type, size and stored safe name; a refusal carries the
-    reason alone, so a denied read never reveals a name (D13).
+    carries anything about the file -- its media type and size, and then the stored safe
+    name (a resolve) or the range's verified bytes (a read); a refusal carries the reason
+    alone, so a denied read never reveals a name (D13).
     """
     root = _blob_store(blobs_root)
     _require_conversation(connection, context, query["conversationId"])
     revalidation: dict[str, Any] = {"kind": "attachment", "referenceId": query["referenceId"]}
+    content: bytes | None = None
     try:
         row, evidence = resolve_reference(
             connection,
@@ -504,6 +509,16 @@ def _reference_resolve(
             source_revision=query["sourceRevision"],
             blobs_root=root,
         )
+        if read:
+            content = read_verified_blob_range(
+                root,
+                evidence.blob_content_digest,
+                evidence.content_length_bytes,
+                offset=query["offset"],
+                count=query["length"],
+            )
+            if content is None:
+                raise ReferenceUnavailable("not_found")
     except ReferenceUnavailable as refused:
         revalidation["outcome"] = "invalid"
         revalidation["failure"] = {
@@ -519,8 +534,40 @@ def _reference_resolve(
         "mediaType": evidence.media_type,
         "sizeBytes": evidence.content_length_bytes,
     }
-    _optional(result, "displayName", row.display_name)
+    if content is None:
+        _optional(result, "displayName", row.display_name)
+    else:
+        result["offset"] = query["offset"]
+        result["contentBase64"] = base64.b64encode(content).decode("ascii")
     return result
+
+
+def _reference_resolve(
+    connection: sqlite3.Connection,
+    query: Mapping[str, Any],
+    context: OperationContext,
+    tokens: ContinuationTokenCodec,
+    *,
+    blobs_root: Path | None,
+) -> dict[str, Any]:
+    """One document reference's current state for its viewer: `ReferenceResolveQuery`."""
+    return _reference(connection, query, context, blobs_root, read=False)
+
+
+def _reference_read(
+    connection: sqlite3.Connection,
+    query: Mapping[str, Any],
+    context: OperationContext,
+    tokens: ContinuationTokenCodec,
+    *,
+    blobs_root: Path | None,
+) -> dict[str, Any]:
+    """A bounded byte range of one document reference: `ReferenceReadQuery` (F1-3).
+
+    The authority is the resolve's, checked again at this read and never carried over
+    from an earlier one, so a file revoked between two reads refuses the second.
+    """
+    return _reference(connection, query, context, blobs_root, read=True)
 
 
 def _message_page(
@@ -625,9 +672,10 @@ _READS: Final[Mapping[str, Callable[..., dict[str, Any]]]] = {
     ATTACHMENT_LIST_QUERY: _attachment_list,
     MESSAGE_PAGE_QUERY: _message_page,
     REFERENCE_RESOLVE_QUERY: _reference_resolve,
+    REFERENCE_READ_QUERY: _reference_read,
 }
 #: The reads that check files against the service's blob store.
-_BLOB_READS: Final = frozenset({_attachment_list, _reference_resolve})
+_BLOB_READS: Final = frozenset({_attachment_list, _reference_resolve, _reference_read})
 
 
 def resolve_chat_query(
@@ -644,7 +692,7 @@ def resolve_chat_query(
     disagrees with the envelope, or a cursor that is not this query's; `not_found`
     for anything inaccessible; and `internal_non_recoverable` where durable state
     cannot be projected as the Chat Contract's own result document. `blobs_root` is
-    the service's blob store, which `AttachmentListQuery` and `ReferenceResolveQuery`
+    the service's blob store, which `AttachmentListQuery` and the two reference reads
     check each file against; without it they refuse as `dependency_unavailable`.
     """
     name = request.query_name
