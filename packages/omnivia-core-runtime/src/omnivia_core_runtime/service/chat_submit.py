@@ -154,6 +154,7 @@ from omnivia_core_runtime.service.chat_turn_settlement import settle_terminal_at
 from omnivia_core_runtime.service.mutation import MutationSettlementContext
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.storage.chat import (
+    MAX_EDITABLE_PARTS_JSON_BYTES,
     ChatWriter,
     Draft,
     QueuedSubmission,
@@ -179,6 +180,7 @@ from omnivia_core_runtime.storage.chat import (
     read_queue_order_projection,
     read_queue_pause,
     read_queued_submission,
+    storable_editable_parts,
 )
 from omnivia_core_runtime.storage.chat_attachments import (
     attachment_draft_entry,
@@ -996,6 +998,21 @@ def _validate_response_format_directives(parts: Sequence[_Part]) -> None:
         raise _invalid("editableParts", "cannot ask for a research report and a structured response together")
 
 
+def _validate_stored_parts(parts: Sequence[_Part]) -> None:
+    """The parts fit the one array a queued submission stores them in.
+
+    Each part already fits its own payload bound, but 0029 also bounds the stored array as a
+    whole, so a submission is measured as it is written and refused here rather than at the
+    `CHECK`.
+    """
+    if not storable_editable_parts([_editable_part_wire(part) for part in parts]):
+        raise _invalid(
+            "editableParts",
+            f"is larger than the {MAX_EDITABLE_PARTS_JSON_BYTES} bytes of canonical JSON a "
+            "queued submission stores",
+        )
+
+
 def _digest(document: str) -> str:
     return "sha256:" + hashlib.sha256(document.encode("utf-8")).hexdigest()
 
@@ -1330,6 +1347,7 @@ def _decode(command: Mapping[str, Any]) -> _SubmitMessage:
         raise _invalid("editableParts", "is not an array of one to 4096 parts")
     decoded = tuple(_part(item, index) for index, item in enumerate(parts))
     _validate_response_format_directives(tuple(part for part, _ in decoded))
+    _validate_stored_parts(tuple(part for part, _ in decoded))
 
     command_id = _derivable_identifier(command, "commandId")
     message_id = (
@@ -1403,6 +1421,7 @@ def _decode_enqueue(command: Mapping[str, Any]) -> _EnqueueMessage:
         raise _invalid("editableParts", "is not an array of one to 4096 parts")
     decoded = tuple(_part(item, index) for index, item in enumerate(parts))
     _validate_response_format_directives(tuple(part for part, _ in decoded))
+    _validate_stored_parts(tuple(part for part, _ in decoded))
 
     return _EnqueueMessage(
         command_id=_derivable_identifier(command, "commandId"),
@@ -1442,6 +1461,7 @@ def _decode_update_queue(command: Mapping[str, Any]) -> _UpdateQueuedSubmission:
         raise _invalid("editableParts", "is not an array of one to 4096 parts")
     decoded = tuple(_part(item, index) for index, item in enumerate(parts))
     _validate_response_format_directives(tuple(part for part, _ in decoded))
+    _validate_stored_parts(tuple(part for part, _ in decoded))
 
     return _UpdateQueuedSubmission(
         command_id=_derivable_identifier(command, "commandId"),

@@ -121,7 +121,13 @@ from omnivia_core_runtime.service.operations import (
     OperationContext,
     application_refusal,
 )
-from omnivia_core_runtime.storage.chat import ChatWriter, read_branch, read_conversation
+from omnivia_core_runtime.storage.chat import (
+    MAX_EDITABLE_PARTS_JSON_BYTES,
+    ChatWriter,
+    read_branch,
+    read_conversation,
+    storable_editable_parts,
+)
 from omnivia_core_runtime.storage.trigger_telemetry import (
     MAX_SCHEDULE_JSON_BYTES,
     SCHEDULE_OCCURRENCE_KEY_PREFIX,
@@ -173,10 +179,6 @@ _WEEKDAYS: Final = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 _NUMBER: Final = re.compile(r"[0-9]{1,4}")
 _START: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")
 _IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-#: 0029's bound on a queued submission's `editable_parts_json`, restated: a scheduled post's
-#: one text part is stored there, so this is the tightest bound chat puts on its text (1 MiB on
-#: the text and 262144 bytes on the part payload are both looser).
-_MAX_POSTED_PARTS_BYTES: Final = 262_144
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 _DAY: Final = timedelta(days=1)
 
@@ -251,13 +253,13 @@ def parse_schedule(schedule: TriggerSchedule) -> Schedule:
         raise ScheduleInvalid("catch_up_window_ms is not a duration")
     if _IDENTIFIER.fullmatch(schedule.conversation_id) is None:
         raise ScheduleInvalid("conversation_id is malformed")
-    # The one-part array chat stores is the part in brackets: the tightest of chat's bounds.
+    # The post's one text part is stored in a queued submission's parts array, which 0029
+    # bounds: the tightest of chat's bounds on a submitted text, checked as chat checks it.
     text = schedule.message_text
-    posted = len(to_canonical_json(_text_part(text)).encode("utf-8")) + 2
-    if not text or posted > _MAX_POSTED_PARTS_BYTES:
+    if not text or not storable_editable_parts([_text_part(text)]):
         raise ScheduleInvalid(
-            f"message_text must be text whose posted part is at most {_MAX_POSTED_PARTS_BYTES} "
-            "bytes of canonical JSON"
+            "message_text must be text whose posted part fits the "
+            f"{MAX_EDITABLE_PARTS_JSON_BYTES} bytes of canonical JSON a queued submission stores"
         )
     if len(to_canonical_json(schedule.to_wire()).encode("utf-8")) > MAX_SCHEDULE_JSON_BYTES:
         raise ScheduleInvalid(

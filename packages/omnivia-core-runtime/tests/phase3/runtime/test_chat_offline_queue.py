@@ -381,6 +381,35 @@ def test_enqueue_malformed_editable_parts_refuses_before_writing(seeded: m1.Owne
     assert _counts(seeded) == before
 
 
+def test_enqueue_and_update_refuse_parts_too_large_to_store_before_writing(seeded: m1.Owned) -> None:
+    stored_empty = '[{"payload":{"text":""},"type":"text","visibility":"standard"}]'
+    over = "a" * (chat.MAX_EDITABLE_PARTS_JSON_BYTES - len(stored_empty) + 1)
+    before = _counts(seeded)
+    enqueued = _dispatcher(seeded).dispatch(
+        _request(
+            _enqueue_command(text=over),
+            command_name="EnqueueMessage",
+            idempotency_key="idem-gb05-over",
+            request_id="req-gb05-over",
+        )
+    )
+    assert isinstance(enqueued, ErrorResponseEnvelope) and enqueued.error.code == "invalid_request"
+    assert _counts(seeded) == before
+
+    _enqueue(seeded)
+    queued = _counts(seeded)
+    updated = _dispatcher(seeded).dispatch(
+        _request(
+            _update_queue_command(queued_submission_id="cmd-gb05-enqueue.sub", text=over),
+            command_name="UpdateQueuedSubmission",
+            idempotency_key="idem-gb05-update-over",
+            request_id="req-gb05-update-over",
+        )
+    )
+    assert isinstance(updated, ErrorResponseEnvelope) and updated.error.code == "invalid_request"
+    assert _counts(seeded) == queued
+
+
 # --- 3. UpdateQueuedSubmission changes only content + version -----------------------
 
 

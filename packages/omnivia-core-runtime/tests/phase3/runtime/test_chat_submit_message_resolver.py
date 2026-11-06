@@ -733,6 +733,47 @@ def test_submit_refuses_a_malformed_provider_route_before_writing(
     assert _counts(seeded) == before
 
 
+#: The most JSON-escaped text one standard text part holds in the parts array 0029 stores.
+_STORED_TEXT_MAX = chat.MAX_EDITABLE_PARTS_JSON_BYTES - len(
+    json.dumps([{"payload": {"text": ""}, "type": "text", "visibility": "standard"}], separators=(",", ":"))
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "fits"),
+    (
+        ("a" * _STORED_TEXT_MAX, True),
+        ("a" * (_STORED_TEXT_MAX + 1), False),
+        # A quote is stored escaped, as two bytes.
+        ('"' * (_STORED_TEXT_MAX // 2) + "a", True),
+        ('"' * (_STORED_TEXT_MAX // 2 + 1), False),
+    ),
+    ids=("just-fits", "one-byte-over", "escaped-quotes-just-fit", "escaped-quotes-one-byte-over"),
+)
+def test_a_send_whose_stored_parts_would_not_fit_is_refused_before_writing(
+    seeded: m1.Owned, text: str, fits: bool
+) -> None:
+    # Each part fits its own payload bound; only the stored array as a whole is over.
+    assert len(json.dumps({"text": text}, separators=(",", ":"))) < chat_submit._MAX_PART_PAYLOAD_BYTES
+    before = _counts(seeded)
+    response = _dispatcher(seeded).dispatch(
+        _request(
+            _submit_command(
+                command_id="cmd-stored-parts", editable_parts=({"type": "text", "payload": {"text": text}},)
+            ),
+            idempotency_key="idem-stored-parts",
+            request_id="req-stored-parts",
+        )
+    )
+    if fits:
+        assert isinstance(response, SuccessResponseEnvelope), response
+        return
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "invalid_request"
+    assert "editableParts" in response.error.message
+    assert _counts(seeded) == before
+
+
 def test_reorder_queued_submission_updates_authoritative_worker_order(
     seeded: m1.Owned,
 ) -> None:
