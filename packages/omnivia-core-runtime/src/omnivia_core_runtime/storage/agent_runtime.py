@@ -132,10 +132,7 @@ from omnivia_core.contracts.v1 import (
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.storage.connection import StorageError
-from omnivia_core_runtime.storage.runtime_effect_head import (
-    EFFECT_HEAD_UNRESOLVED,
-    read_effect_head,
-)
+from omnivia_core_runtime.storage.runtime_effect_head import read_effect_head
 
 _STEP_STATUS_WAITING: Final = "waiting"
 
@@ -1242,11 +1239,8 @@ class RuntimeWriter:
             workspace_id=self.workspace_id,
             effect_intent_id=effect_intent_id,
         )
-        if (
-            head.resolution != EFFECT_HEAD_UNRESOLVED
-            or head.outcome != EFFECT_OUTCOME_UNKNOWN
-            or head.effect_settlement_id is None
-        ):
+        # The head reader names an `unknown` outcome only for a single, unresolved end.
+        if head.outcome != EFFECT_OUTCOME_UNKNOWN:
             raise StorageError(
                 f"effect intent {effect_intent_id!r} reads {head.resolution} "
                 f"({head.outcome}); only an issued, unresolved effect is linked APPLIED"
