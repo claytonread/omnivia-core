@@ -788,6 +788,17 @@
       "sha256": "7afb596198c114cabdd460029fea3c3775d72ab6c43600282716e5b5d222fd11",
       "introduced_commit": "0cb436605b643c676171487d3a63c011351a6dfb",
       "accepted_commit": null
+    },
+    {
+      "number": 90,
+      "filename": "0090_runtime_effect_guards_and_attempt_latches.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 89,
+      "sha256": "840209252981d1363f6b494f76926d75d184491a526dd01cbb5ceb76bfeff86f",
+      "introduced_commit": "b4435df98396646355dda8eb4913ff9b42c7d299",
+      "accepted_commit": null
     }
   ]
 }

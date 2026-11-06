@@ -200,6 +200,7 @@ EXPECTED_ALLOCATION = (
     (86, "0086_chat_turn_run_link.sql", "Chat", "candidate"),
     (87, "0087_chat_review_provenance_revocation.sql", "Chat", "candidate"),
     (88, "0088_chat_attachment_display_name.sql", "Chat", "candidate"),
+    (90, "0090_runtime_effect_guards_and_attempt_latches.sql", "Agent Runtime", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
