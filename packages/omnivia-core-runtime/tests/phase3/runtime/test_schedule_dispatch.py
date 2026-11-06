@@ -37,10 +37,12 @@ from omnivia_core_runtime.service.application import (
     build_trigger_application_dispatcher,
     chat_family_session,
 )
+from omnivia_core_runtime.service.authorization import AuthenticatedSession
 from omnivia_core_runtime.service.chat_generation import claim_queued_generation
 from omnivia_core_runtime.service.chat_part_registry import TEXT_MAX_UTF8_BYTES
 from omnivia_core_runtime.service.chat_run_lifecycle import record_run_terminal
 from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
+from omnivia_core_runtime.service.installed_mcp import AUTHORING_POLICY
 from omnivia_core_runtime.service.runtime_recovery import (
     CLASSIFICATION_NO_OPEN_ATTEMPT,
     recover_runtime_startup,
@@ -60,6 +62,7 @@ from omnivia_core_runtime.service.workflow_release import (
     WorkspaceWorkflowReleaseAuthority,
 )
 from omnivia_core_runtime.storage.chat import read_conversation
+from omnivia_core_runtime.storage.installation_store import McpGrantKind
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from omnivia_core_runtime.storage.trigger_telemetry import (
     ObservationView,
@@ -68,6 +71,7 @@ from omnivia_core_runtime.storage.trigger_telemetry import (
 
 from omnivia_core.chat_contract.v1 import PROTOCOL_VERSION
 from omnivia_core.contracts.v1 import (
+    CapabilityRef,
     ErrorResponseEnvelope,
     SuccessResponseEnvelope,
     TriggerSchedule,
@@ -270,10 +274,15 @@ class Workspace:
             resolve_release=WorkspaceWorkflowReleaseAuthority(service=self.holder, workspace_id=WS),
         )
 
-    def trigger_call(self, operation: str, operation_input: Mapping[str, Any]) -> Any:
+    def trigger_call(
+        self, operation: str, operation_input: Mapping[str, Any], session: Any = None
+    ) -> Any:
+        """One trigger call under the family's own grant, or under `session` as a transport resolves it."""
         key = f"k-sched-{next(self.keys)}"
         entry = get_operation_metadata(operation)
-        return self.triggers().dispatch(
+        door = self.triggers()
+        dispatch = door.dispatch if session is None else lambda request: door.dispatch_for_session(request, session)
+        return dispatch(
             s0.envelope_for(
                 entry,
                 operation_input=operation_input,
@@ -287,7 +296,12 @@ class Workspace:
         )
 
     def declare(
-        self, schedule: Mapping[str, Any] | None = None, *, carried: bool = True, **overrides: Any
+        self,
+        schedule: Mapping[str, Any] | None = None,
+        *,
+        carried: bool = True,
+        session: Any = None,
+        **overrides: Any,
     ) -> Any:
         schedule = spec() if schedule is None else schedule
         values: dict[str, Any] = {
@@ -307,7 +321,7 @@ class Workspace:
         if not carried:
             del values["schedule"]
         values.update(overrides)
-        return self.trigger_call("trigger.declare", values)
+        return self.trigger_call("trigger.declare", values, session)
 
     def move(self, state: str) -> None:
         response = self.trigger_call(
@@ -829,6 +843,45 @@ def test_a_stimulus_ingested_between_declarations_does_not_release_the_hold(decl
     declared.dispatcher().run_pass()
     assert len(declared.posted()) == 1
     assert declared.observations()[-1] == (us(D1 + DAY), "dead_lettered", "automation_concurrency", 0, 0)
+
+
+def _mcp_authoring_session(principal: str) -> AuthenticatedSession:
+    """An installed MCP authoring principal's grant, as `InstalledMcpAuthority.authenticate` builds it."""
+    held = {kind: frozenset(g.value for g in AUTHORING_POLICY if g.kind is kind) for kind in McpGrantKind}
+    return AuthenticatedSession(
+        principal_id=principal,
+        roles=held[McpGrantKind.ROLE],
+        installations=frozenset(),
+        workspaces=frozenset({WS}),
+        operations=held[McpGrantKind.OPERATION],
+        scopes=held[McpGrantKind.SCOPE],
+        purposes=held[McpGrantKind.PURPOSE],
+        capabilities=tuple(
+            CapabilityRef(id=g.value, version=str(g.version))
+            for g in AUTHORING_POLICY
+            if g.kind is McpGrantKind.CAPABILITY
+        ),
+    )
+
+
+def test_a_schedule_an_mcp_principal_declares_is_refused_and_recorded_at_every_dispatch(ws: Workspace) -> None:
+    # The declaring grant is the trigger family's, which never carries chat authority, so the
+    # check cannot sit at declaration: every dispatch refuses it, visibly, instead.
+    mcp = _mcp_authoring_session("mcp-authoring-principal")
+    assert "trigger.declare" in mcp.operations and "chat.command" not in mcp.operations
+    declared = ws.declare(session=mcp)
+    assert isinstance(declared, SuccessResponseEnvelope), declared
+    assert ws.rows(f"SELECT principal_id FROM {SCHEDULES}") == [("mcp-authoring-principal",)]
+
+    ws.at(D1 + timedelta(seconds=5))
+    ws.dispatcher(session=_mcp_authoring_session).run_pass()  # its own current grant
+    ws.at(D1 + DAY + timedelta(seconds=5))
+    ws.dispatcher(session=lambda _principal: None).run_pass()  # or none at all
+    assert ws.posted() == [] and ws.observations() == []
+    assert ws.records() == [
+        ("refused", us(D1), us(D1), 1, "authority_not_current"),
+        ("refused", us(D1 + DAY), us(D1 + DAY), 1, "authority_not_current"),
+    ]
 
 
 # --- slice 6: restart and overlap ---------------------------------------------------------

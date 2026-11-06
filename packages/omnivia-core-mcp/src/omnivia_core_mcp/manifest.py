@@ -441,9 +441,13 @@ _AUTHORING_ADDITIONS: Final[tuple[ExposedOperation, ...]] = (
         description=(
             "Declare one trigger, bound to one Project and one released Workflow "
             "version, with the subscription state it starts in. Declaring starts "
-            "nothing, and the trigger admits a stimulus only through `trigger_ingest`. "
-            "Writes. Takes an outer object with the operation input under `input` and "
-            "a caller-chosen `idempotency_key`."
+            "nothing by itself. A `schedule` trigger of the chat-turn Workflow may carry a "
+            "`schedule`, which Core's schedule dispatcher (not switched on in this build) "
+            "posts as one chat turn per due occurrence, under the declaring principal's "
+            "current chat authority: an MCP principal holds none, so every occurrence it "
+            "schedules is refused and recorded. Any other trigger admits a stimulus only "
+            "through `trigger_ingest`. Writes. Takes an outer object with the operation "
+            "input under `input` and a caller-chosen `idempotency_key`."
         ),
     ),
     ExposedOperation(
