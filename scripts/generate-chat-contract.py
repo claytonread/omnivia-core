@@ -569,8 +569,10 @@
 #     (F1-2, migration 0088): the stage request may name the file (1..1024
 #     characters, which the service sanitises to a base name of at most 120
 #     UTF-16 code units, set once), and a `valid` resolve returns that bounded
-#     safe name; an `invalid` one never does. Both optional, so every document
-#     that validated before still validates; no fixture moves.
+#     safe name; an `invalid` one never does. Its pattern excludes, as the
+#     sanitiser does, every character of General Category Cc, Cf, Cs, Zl or Zp
+#     (Unicode 14.0, Python 3.11's). Both optional, so every document that
+#     validated before still validates; no fixture moves.
 #   queries.schema.json#/$defs/ReferenceReadQuery and ReferenceReadResult --
 #     R151.D13 (F1-3): a bounded byte range (at most 1 MiB per read; a larger
 #     file is read in several ranges) of one text or Markdown attachment at
@@ -682,7 +684,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "e80fdb32e1c284f6ae2e03a1b548f91dd9d87d922a76c9fadb88a7df14b629f3"
+    "5a1be17f4f105e5962f16b56523c0d711921acd49dcf5141c3abb5f25f730e31"
 )
 
 

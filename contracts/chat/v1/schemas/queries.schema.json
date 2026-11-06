@@ -301,8 +301,8 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 120,
-          "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f\\u2028\\u2029]+$(?![\\s\\S])",
-          "description": "R151.D13's bounded safe name (migration 0088): a base name with no path separator, control or line-separator character, at most 120 UTF-16 code units. Descriptive text only, never a path, identifier or capability."
+          "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ud800-\\udfff\\ufeff\\ufff9-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc38\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc01\udb40\udc20-\udb40\udc7f]+$(?![\\s\\S])",
+          "description": "R151.D13's bounded safe name (migration 0088): a base name with no path separator and no character of General Category Cc, Cf, Cs, Zl or Zp (as of Unicode 14.0, the floor of Core's Python 3.11; the stage sanitiser removes every such character), at most 120 UTF-16 code units. Descriptive text only, never a path, identifier or capability."
         }
       },
       "if": {

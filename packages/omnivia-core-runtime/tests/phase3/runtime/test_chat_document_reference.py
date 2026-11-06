@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import base64
 import json
+import random
+import re
 import sqlite3
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -534,3 +537,55 @@ def test_the_contract_texts_state_the_read_bounds_truthfully() -> None:
     length = queries["$defs"]["ReferenceReadQuery"]["properties"]["length"]
     assert length["maximum"] == 1024 * 1024
     assert "capture limit" not in length["description"] and "several ranges" in length["description"]
+
+
+_DROPPED = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _name_valid(name: str) -> bool:
+    try:
+        validate_chat_query_result(
+            RESOLVE,
+            {
+                "revalidation": {"kind": "attachment", "referenceId": "file-x", "outcome": "valid"},
+                "mediaType": "text/plain",
+                "sizeBytes": 1,
+                "displayName": name,
+            },
+        )
+    except ChatContractDecodeError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    "unsafe", ["\u202e", "\u200f", "\ufeff", "\u0085", "\u2028", "\ud800", "\U000e0041", "/", "\\"]
+)
+def test_the_name_schema_refuses_what_the_sanitiser_removes(unsafe: str) -> None:
+    assert _name_valid("plan.md")
+    assert not _name_valid(f"plan{unsafe}.md")
+
+
+@pytest.mark.skipif(unicodedata.unidata_version != "14.0.0", reason="the schema states Unicode 14.0's classes")
+def test_the_name_schema_excludes_exactly_the_sanitisers_categories() -> None:
+    pattern = re.compile(
+        json.loads((_CONTRACTS / "chat/v1/schemas/queries.schema.json").read_text(encoding="utf-8"))["$defs"][
+            "ReferenceResolveResult"
+        ]["properties"]["displayName"]["pattern"]
+    )
+    wrong = [
+        hex(code)
+        for code in range(0x110000)
+        if (pattern.search(chr(code)) is not None)
+        != (unicodedata.category(chr(code)) not in _DROPPED and chr(code) not in "/\\")
+    ]
+    assert wrong == []
+
+
+def test_every_sanitised_name_is_one_the_schema_admits() -> None:
+    rng = random.Random(151)
+    pools = [(0x00, 0x7F), (0x80, 0x9F), (0x200B, 0x206F), (0xD800, 0xDFFF), (0xFE00, 0xFEFF), (0x1F300, 0x1FAFF), (0xE0000, 0xE007F)]
+    for _ in range(2000):
+        given = "".join(chr(rng.randint(*rng.choice(pools))) for _ in range(rng.choice([1, 5, 50, 121, 300])))
+        name = _safe_display_name(given)
+        assert name is None or _name_valid(name), ascii(name)
