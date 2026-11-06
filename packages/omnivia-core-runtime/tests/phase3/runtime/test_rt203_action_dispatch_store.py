@@ -39,6 +39,7 @@ from omnivia_core_runtime.service.material_dispatch_safety import (
     COMMIT_FAILED,
     COMMIT_UNCERTAIN,
     COMPUTATION_PURE,
+    EFFECT_BRANCHED,
     EFFECT_ISSUED_UNKNOWN,
     EFFECT_PREDECLARED,
     EFFECT_PROVED_NOT_APPLIED,
@@ -56,7 +57,6 @@ from omnivia_core_runtime.service.material_dispatch_safety import (
     STOP_EFFECT_STATE_RACED,
     STOP_RUN_STOP_REQUESTED,
     STOP_STALE_FENCE,
-    STOP_UNKNOWN_EFFECT_STATE,
     AttemptLatch,
     DispatchOutcome,
     MaterialDispatchCoordinator,
@@ -110,12 +110,15 @@ class LedgerJournal:
         return outcome
 
 
-def store(holder: m1.Owned) -> ActionEffectStore:
-    ticks = itertools.count(BASE_US + 2 * MS, MS)
+def store(
+    holder: m1.Owned, attempt_id: str = ATTEMPT, *, from_ms: int = 2
+) -> ActionEffectStore:
+    ticks = itertools.count(BASE_US + from_ms * MS, MS)
     return ActionEffectStore(
         holder.connection,
         holder.identity,
         workspace_id=WORKSPACE_ID,
+        attempt_id=attempt_id,
         audit_ref=l2a.AUDIT_REF,
         clock_us=lambda: next(ticks),
     )
@@ -127,13 +130,11 @@ def coordinator(
     journal: Callable[[str, str], str] | None = None,
     world: Callable[[str], None] | None = None,
     *,
-    attempt_id: str = ATTEMPT,
     fence: int | None = None,
     commit_retry_limit: int = 2,
 ) -> MaterialDispatchCoordinator:
     return action_dispatch_coordinator(
         ledger,
-        attempt_id,
         journal or LedgerJournal(holder),
         world or FakeWorld(),
         fence=holder.generation if fence is None else fence,
@@ -197,7 +198,7 @@ def test_every_ledger_state_reads_the_action_way_and_only_predeclared_dispatches
         3: EFFECT_SETTLED_APPLIED,
         4: EFFECT_SETTLED_NOT_APPLIED,
         5: EFFECT_SETTLED_NOT_APPLIED,
-        6: "branched",
+        6: EFFECT_BRANCHED,
         99: None,
     }
 
@@ -211,7 +212,7 @@ def test_every_ledger_state_reads_the_action_way_and_only_predeclared_dispatches
         3: (STOP_EFFECT_NOT_DISPATCHABLE, False),
         4: (STOP_EFFECT_NOT_DISPATCHABLE, False),
         5: (STOP_EFFECT_NOT_DISPATCHABLE, False),
-        6: (STOP_UNKNOWN_EFFECT_STATE, False),
+        6: (STOP_EFFECT_NOT_DISPATCHABLE, True),
         99: (STOP_EFFECT_NOT_DECLARED, False),
     }
     assert world.issued == []
@@ -410,9 +411,7 @@ def test_proved_not_applied_is_not_an_actions_and_frees_no_attempt(
     assert state(ledger) == EFFECT_ISSUED_UNKNOWN
 
     successor_world = FakeWorld()
-    successor = coordinator(
-        owned, ledger, world=successor_world, attempt_id=OTHER_ATTEMPT
-    )
+    successor = coordinator(owned, store(owned, OTHER_ATTEMPT), world=successor_world)
     assert successor.read_latch() is None
     assert successor.dispatch_material(iid(1)).stop_reason == STOP_EFFECT_NOT_DISPATCHABLE
     assert successor_world.issued == []
@@ -596,7 +595,66 @@ def test_without_the_gate_the_ledger_still_issues_nothing_under_a_stop(
 def test_an_action_coordinator_is_built_only_for_a_real_attempt(owned: m1.Owned) -> None:
     ledger = seeded(owned)
     with pytest.raises(StorageError, match="not a runtime attempt"):
-        coordinator(owned, ledger, attempt_id="attempt-not-there")
+        coordinator(owned, store(owned, "attempt-not-there"))
+    with l2a.guarded(owned):
+        m18.insert_attempt_outcome(owned, status="cancelled", finished_at_us=BASE_US + MS)
+    with pytest.raises(StorageError, match="is closed"):
+        coordinator(owned, ledger)
+
+
+def test_an_attempt_acts_only_on_the_intents_it_declared(owned: m1.Owned) -> None:
+    """The refuter's case: attempt-0001's coordinator, built while it was open, is
+    handed an intent attempt-0002 declared after 0001 closed. It issues nothing and
+    latches neither Attempt; 0002's own coordinator is the one that dispatches it."""
+    l2a.seed(owned)
+    world = FakeWorld()
+    first = coordinator(owned, store(owned, ATTEMPT, from_ms=6), world=world)
+    add_successor_attempt(owned)
+    l2a.declare(owned, 2, attempt_id=OTHER_ATTEMPT, declared_at=l2a.r203.at(5))
+
+    with pytest.raises(StorageError, match="declared by attempt"):
+        first.dispatch_material(iid(2))
+    assert world.issued == []
+    assert l2a.settlements(owned.connection, 2) == []
+    assert latch_rows(owned) == []
+
+    own = coordinator(
+        owned,
+        store(owned, OTHER_ATTEMPT, from_ms=6),
+        LedgerJournal(owned, receipt=COMMIT_UNCERTAIN),
+        world,
+    )
+    assert own.dispatch_material(iid(2)).dispatched is True
+    assert world.issued == [iid(2)]
+    assert [row[0] for row in latch_rows(owned)] == [OTHER_ATTEMPT]
+
+    # Nor does it answer for an intent it did not declare.
+    l2a.retain(owned, 2, observed_at=l2a.r203.at(7))
+    with pytest.raises(StorageError, match="declared by attempt"):
+        first.reconcile(iid(2), EFFECT_SETTLED_APPLIED)
+    assert state(first_store := store(owned), 2) == EFFECT_ISSUED_UNKNOWN
+    assert own.reconcile(iid(2), EFFECT_SETTLED_APPLIED).stop_reason is None
+    assert state(first_store, 2) == EFFECT_SETTLED_APPLIED
+
+
+def test_a_branched_effect_is_refused_and_stays_owed(owned: m1.Owned) -> None:
+    ledger = seeded(owned, 1)
+    l2a.issue(owned)
+    m90.raw_settlement(owned, 1, "stray-0001", "unknown")
+    world, journal = FakeWorld(), LedgerJournal(owned)
+    action = coordinator(owned, ledger, journal, world)
+
+    assert action.dispatch_material(iid(1)) == DispatchOutcome(
+        iid(1), False, 0, True, STOP_EFFECT_NOT_DISPATCHABLE
+    )
+    # No arm is chosen: refused, and still owed.
+    assert action.reconcile(iid(1), EFFECT_SETTLED_APPLIED) == DispatchOutcome(
+        iid(1), False, 0, True, STOP_EFFECT_NOT_RECONCILABLE
+    )
+    assert state(ledger) == EFFECT_BRANCHED
+    assert world.issued == [] and journal.fake.calls == []
+    assert action.read_latch() is None
+    assert l2a.obligations(owned.connection) != ()
 
 
 # --- the store's own contract ----------------------------------------------------------

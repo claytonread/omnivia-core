@@ -86,11 +86,14 @@ COMMIT_OUTCOMES: Final = frozenset({COMMIT_COMMITTED, COMMIT_FAILED, COMMIT_UNCE
 #:                      again. Governed actions read every `not_committed` head this
 #:                      way -- declined, expired or proven absent -- because an action
 #:                      is never re-issued under the same intent; a retry is a new one.
+#: `branched`           the ledger holds more than one answer and none is chosen: never
+#:                      dispatched, and reconciliation stays owed for good
 EFFECT_PREDECLARED: Final = "predeclared"
 EFFECT_ISSUED_UNKNOWN: Final = "issued_unknown"
 EFFECT_SETTLED_APPLIED: Final = "settled_applied"
 EFFECT_PROVED_NOT_APPLIED: Final = "proved_not_applied"
 EFFECT_SETTLED_NOT_APPLIED: Final = "settled_not_applied"
+EFFECT_BRANCHED: Final = "branched"
 EFFECT_STATES: Final = frozenset(
     {
         EFFECT_PREDECLARED,
@@ -98,7 +101,15 @@ EFFECT_STATES: Final = frozenset(
         EFFECT_SETTLED_APPLIED,
         EFFECT_PROVED_NOT_APPLIED,
         EFFECT_SETTLED_NOT_APPLIED,
+        EFFECT_BRANCHED,
     }
+)
+
+#: The states that owe reconciliation: the effect may be in the world and nothing has
+#: answered for it. The ledger itself is the durable obligation, so a refusal from one
+#: of these says `reconciliation_required` whether or not this Attempt is latched.
+RECONCILIATION_OWED_EFFECT_STATES: Final = frozenset(
+    {EFFECT_ISSUED_UNKNOWN, EFFECT_BRANCHED}
 )
 
 #: The only states a *new* material dispatch may start from. `issued_unknown` is
@@ -383,12 +394,13 @@ class MaterialDispatchCoordinator:
             )
         if state not in DISPATCHABLE_EFFECT_STATES:
             # `issued_unknown` is the poison case: the effect may already be in the
-            # world and no journal absence may argue otherwise.
+            # world and no journal absence may argue otherwise. `branched` is the same
+            # obligation with more than one answer on record.
             return DispatchOutcome(
                 effect_id,
                 dispatched=False,
                 commit_attempts=0,
-                reconciliation_required=state == EFFECT_ISSUED_UNKNOWN,
+                reconciliation_required=state in RECONCILIATION_OWED_EFFECT_STATES,
                 stop_reason=STOP_EFFECT_NOT_DISPATCHABLE,
             )
 
@@ -499,8 +511,13 @@ class MaterialDispatchCoordinator:
         if current not in EFFECT_STATES:
             return DispatchOutcome(effect_id, False, 0, True, STOP_UNKNOWN_EFFECT_STATE)
         if current != EFFECT_ISSUED_UNKNOWN:
+            # A branch is not reconciled by choosing an arm, and it stays owed.
             return DispatchOutcome(
-                effect_id, False, 0, False, STOP_EFFECT_NOT_RECONCILABLE
+                effect_id,
+                False,
+                0,
+                current in RECONCILIATION_OWED_EFFECT_STATES,
+                STOP_EFFECT_NOT_RECONCILABLE,
             )
         try:
             resolved = self._store.compare_and_set_effect_state(
@@ -591,6 +608,7 @@ __all__ = [
     "COMPUTATION_MATERIAL",
     "COMPUTATION_PURE",
     "DISPATCHABLE_EFFECT_STATES",
+    "EFFECT_BRANCHED",
     "EFFECT_ISSUED_UNKNOWN",
     "EFFECT_PREDECLARED",
     "EFFECT_PROVED_NOT_APPLIED",
@@ -602,6 +620,7 @@ __all__ = [
     "MAX_COMMIT_RETRY_LIMIT",
     "MAX_FENCE",
     "RECONCILED_EFFECT_STATES",
+    "RECONCILIATION_OWED_EFFECT_STATES",
     "STOP_ATTEMPT_LATCHED",
     "STOP_COMMIT_RETRIES_EXHAUSTED",
     "STOP_COMMIT_UNCERTAIN",

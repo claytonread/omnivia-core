@@ -12,9 +12,26 @@ a second `unknown` after `not_committed` would read as branched for good. A retr
 new intent.
 
 :class:`ActionEffectStore` is `MaterialDispatchCoordinator`'s `AuthoritativeStore`
-over 0023/0024 and 0090's Attempt latch (governed actions, slice 2b), and
-:func:`action_dispatch_coordinator` is the coordinator for an action, with the C05
-stop gate always wired. Tests are the only callers: nothing in production dispatches.
+over 0023/0024 and 0090's Attempt latch (governed actions, slice 2b), bound to one
+Attempt, and :func:`action_dispatch_coordinator` is the coordinator for that Attempt
+while it is open, with the C05 stop gate always wired. Tests are the only callers:
+nothing in production dispatches.
+
+Two named limits, each with the rule a later slice must keep:
+
+* R3, one unlinked settlement freezes a branch. 0024 needs a resulting settlement to
+  exist before its link, so a trigger cannot tell a result about to be linked from one
+  that never will be; a later settlement committed without its link leaves two ends,
+  which 0090 then freezes (no later settlement or link for that intent) and stop
+  obligations keep. Rule: every writer inserts a resulting settlement and its 0024 link
+  in one transaction, as ``link_effect_applied`` does -- including any later slice
+  that writes `NOT_APPLIED` or `PARTIAL`.
+* R4, a late receipt after `NOT_APPLIED`. 0090 admits a receipt for any issued intent,
+  so one observed after a `NOT_APPLIED` link is retained while the head stays
+  `not_committed` and reads `settled_not_applied`. Nothing writes `NOT_APPLIED` for an
+  action yet. Rule: the provider slice that first writes `NOT_APPLIED` from its
+  verified status route decides, before it does, what a contradicting receipt means
+  (packet §1 step 7, M2), and treats such an effect as an obligation until it has.
 """
 
 from __future__ import annotations
@@ -32,6 +49,7 @@ from omnivia_core.contracts.v1 import (
 from omnivia_core_runtime.ownership.fencing import StaleGeneration, fenced_transaction
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.service.material_dispatch_safety import (
+    EFFECT_BRANCHED,
     EFFECT_ISSUED_UNKNOWN,
     EFFECT_PREDECLARED,
     EFFECT_SETTLED_APPLIED,
@@ -58,7 +76,7 @@ from omnivia_core_runtime.storage.runtime_stop import read_unsettled_stop_reques
 ACTION_EFFECT_SETTLED_NOT_APPLIED: Final = EFFECT_SETTLED_NOT_APPLIED
 
 #: More than one end: an obligation that no reading resolves by choosing a side.
-ACTION_EFFECT_BRANCHED: Final = "branched"
+ACTION_EFFECT_BRANCHED: Final = EFFECT_BRANCHED
 
 #: The only state an action may be issued from.
 ACTION_DISPATCHABLE_EFFECT_STATES: Final = frozenset({EFFECT_PREDECLARED})
@@ -127,12 +145,12 @@ def _derived_id(kind: str, effect_intent_id: str) -> str:
 
 
 class ActionEffectStore:
-    """`MaterialDispatchCoordinator`'s authoritative store for governed actions.
+    """`MaterialDispatchCoordinator`'s authoritative store for one action Attempt.
 
     The effect ledger is 0023/0024 read through :func:`read_action_effect_state`,
-    and the latch is 0090's `omnivia_runtime_attempt_latches`. Every write is its own
-    fenced transaction at the coordinator's fence; a stale one raises
-    :class:`StaleFencingWrite`.
+    and the latch is 0090's `omnivia_runtime_attempt_latches`. It moves only intents
+    its own Attempt declared. Every write is its own fenced transaction at the
+    coordinator's fence; a stale one raises :class:`StaleFencingWrite`.
     """
 
     def __init__(
@@ -141,12 +159,14 @@ class ActionEffectStore:
         identity: ServiceInstanceIdentity,
         *,
         workspace_id: str,
+        attempt_id: str,
         audit_ref: str,
         clock_us: Callable[[], int],
     ) -> None:
         self.connection = connection
         self.identity = identity
         self.workspace_id = workspace_id
+        self.attempt_id = attempt_id
         self.audit_ref = audit_ref
         self.clock_us = clock_us
 
@@ -171,7 +191,8 @@ class ActionEffectStore:
         unchanged: lost to a concurrent writer, a closed attempt, a run no longer
         running or under a stop, or -- for `committed` -- no single retained receipt.
         The coordinator then issues nothing, or latches with reconciliation owed.
-        Any other transition is not an action's and raises.
+        Any other transition is not an action's and raises, and so does an intent
+        declared by another Attempt: only the Attempt that declared it acts on it.
         """
         if (expected, desired) not in _ACTION_TRANSITIONS:
             raise StorageError(
@@ -183,6 +204,14 @@ class ActionEffectStore:
             raise StorageError(
                 "an action effect is moved only in its own transaction; commit the "
                 "caller's first"
+            )
+        intent = read_effect_intent(
+            self.connection, workspace_id=self.workspace_id, effect_intent_id=effect_id
+        )
+        if intent is not None and intent.attempt_id != self.attempt_id:
+            raise StorageError(
+                f"effect {effect_id!r} was declared by attempt {intent.attempt_id!r}; "
+                f"attempt {self.attempt_id!r} does not act on it"
             )
         try:
             if desired == EFFECT_ISSUED_UNKNOWN:
@@ -259,27 +288,34 @@ class ActionEffectStore:
 
 def action_dispatch_coordinator(
     store: ActionEffectStore,
-    attempt_id: str,
     commit_journal: CommitJournal,
     dispatch_effect: DispatchEffect,
     *,
     fence: int,
     commit_retry_limit: int,
 ) -> MaterialDispatchCoordinator:
-    """The coordinator for one action Attempt, with the C05 stop gate always wired.
+    """The coordinator for the store's action Attempt, with the C05 stop gate wired.
 
-    For actions the gate is mandatory, so it is not a parameter: the stop intent is
-    the Attempt's run's unsettled 0025 stop request, re-read at every decision. The
-    ledger's issue checks the same request again inside its own transaction.
+    Built only while that Attempt is open. For actions the gate is mandatory, so it is
+    not a parameter: the stop intent is the Attempt's run's unsettled 0025 stop
+    request, re-read at every decision. The ledger's issue checks the same request,
+    and that the Attempt is still open, again inside its own transaction.
     """
+    attempt_id = store.attempt_id
     row = store.connection.execute(
-        "SELECT run_id FROM omnivia_runtime_attempts "
-        "WHERE workspace_id = ? AND attempt_id = ?",
+        "SELECT a.run_id, EXISTS (SELECT 1 FROM omnivia_runtime_attempt_outcomes o "
+        "WHERE o.workspace_id = a.workspace_id AND o.attempt_id = a.attempt_id) "
+        "FROM omnivia_runtime_attempts a WHERE a.workspace_id = ? AND a.attempt_id = ?",
         (store.workspace_id, attempt_id),
     ).fetchone()
     if row is None:
         raise StorageError(
             f"attempt {attempt_id!r} is not a runtime attempt of this workspace"
+        )
+    if row[1]:
+        raise StorageError(
+            f"attempt {attempt_id!r} is closed; an action coordinator is built only "
+            "for an open attempt"
         )
     run_id = str(row[0])
 
