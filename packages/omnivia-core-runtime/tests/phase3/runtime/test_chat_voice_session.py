@@ -1,9 +1,11 @@
 """V1-3c (R151.D14): Core's voice session over the public `chat.command` and `chat.query` seams.
 
 Core owns the session's identity, lifecycle and valid transitions; Platform reports what it
-observed. Every (state, fact) pair is driven through the real seam against a table written
-here independently of the service's, and the session's destination, access and
-no-auto-resume rules are each held to their own case. Reuses the GB-01 harness (`seeded`).
+observed. The session's capture/turn state and its read-aloud playback move separately
+(spec §1 item 2, §5.2). Every reachable (state, playback) pair meets every fact through the
+real seam, against tables written here independently of the service's, and the session's
+destination, capture-owner, access and no-auto-resume rules are each held to their own case.
+Reuses the GB-01 harness (`seeded`).
 """
 
 # ruff: noqa: F811
@@ -18,6 +20,7 @@ from typing import Any
 import pytest
 import test_application_audit_idempotency_migration as m1
 import test_chat_offline_queue as gb05
+import test_chat_submit_message_resolver as gb01
 import test_chat_text_transport_migration as t34
 import test_v06_5_s0_mutation_foundation as s0
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
@@ -49,45 +52,64 @@ OTHER_CONVERSATION = "conv-voice-other"
 OTHER_BRANCH = "branch-voice-other"
 FORK_BRANCH = "branch-voice-fork"
 
-STATES = (
-    "connecting", "ready", "listening", "review", "thinking", "speaking", "paused",
-    "interrupted", "failed", "ended",
-)
-#: The contract's `VoiceSessionFact` table, restated here rather than imported, so a
-#: change to the service's table that the contract does not state fails this suite.
-EXPECTED: dict[str, tuple[set[str], str]] = {
+STATES = ("connecting", "ready", "listening", "review", "thinking", "interrupted", "failed", "ended")
+#: The contract's `VoiceSessionFact` tables, restated here rather than imported, so a change
+#: to the service's tables that the contract does not state fails this suite.
+#: State facts: fact -> (states it leaves, state it enters).
+STATE_FACTS: dict[str, tuple[set[str], str]] = {
     "readiness_confirmed": ({"connecting"}, "ready"),
-    "capture_started": ({"ready", "review", "speaking", "paused"}, "listening"),
+    "capture_started": ({"ready", "review"}, "listening"),
     "capture_stopped": ({"listening"}, "review"),
+    "transcript_discarded": ({"review"}, "ready"),
     "turn_submitted": ({"ready", "review"}, "thinking"),
     "turn_settled": ({"thinking"}, "ready"),
-    "playback_started": ({"ready", "thinking"}, "speaking"),
-    "playback_paused": ({"speaking"}, "paused"),
-    "playback_resumed": ({"paused"}, "speaking"),
-    "playback_stopped": ({"speaking", "paused"}, "ready"),
     "capture_interrupted": ({"listening"}, "interrupted"),
     "recovered": ({"interrupted"}, "review"),
     "readiness_failed": ({"connecting", "ready"}, "failed"),
     "transcriber_failed": ({"listening", "review"}, "failed"),
-    "playback_failed": ({"speaking", "paused"}, "failed"),
     "reconnecting": ({"interrupted", "failed"}, "connecting"),
     "ended": (set(STATES) - {"ended"}, "ended"),
 }
-#: The shortest acknowledged path from `connecting` to each state.
-PATHS: dict[str, tuple[str, ...]] = {
-    "connecting": (),
-    "ready": ("readiness_confirmed",),
-    "listening": ("readiness_confirmed", "capture_started"),
-    "review": ("readiness_confirmed", "capture_started", "capture_stopped"),
-    "thinking": ("readiness_confirmed", "turn_submitted"),
-    "speaking": ("readiness_confirmed", "playback_started"),
-    "paused": ("readiness_confirmed", "playback_started", "playback_paused"),
-    "interrupted": ("readiness_confirmed", "capture_started", "capture_interrupted"),
-    "failed": ("readiness_failed",),
-    "ended": ("ended",),
+#: Playback facts: fact -> (playback it leaves, playback it enters, states it may happen in).
+PLAYBACK_FACTS: dict[str, tuple[set[str], str, set[str]]] = {
+    "playback_started": ({"idle", "failed"}, "speaking", {"ready", "review", "thinking"}),
+    "playback_paused": ({"speaking"}, "paused", set(STATES)),
+    "playback_resumed": ({"paused"}, "speaking", {"ready", "review", "thinking"}),
+    "playback_stopped": ({"speaking", "paused"}, "idle", set(STATES)),
+    "playback_failed": ({"speaking", "paused"}, "failed", set(STATES)),
+}
+#: The shortest acknowledged path from (`connecting`, `idle`) to each starting point.
+PATHS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("connecting", "idle"): (),
+    ("ready", "idle"): ("readiness_confirmed",),
+    ("listening", "idle"): ("readiness_confirmed", "capture_started"),
+    ("review", "idle"): ("readiness_confirmed", "capture_started", "capture_stopped"),
+    ("thinking", "idle"): ("readiness_confirmed", "turn_submitted"),
+    ("interrupted", "idle"): ("readiness_confirmed", "capture_started", "capture_interrupted"),
+    ("failed", "idle"): ("readiness_failed",),
+    ("ended", "idle"): ("ended",),
+    ("ready", "speaking"): ("readiness_confirmed", "playback_started"),
+    ("ready", "paused"): ("readiness_confirmed", "playback_started", "playback_paused"),
+    ("ready", "failed"): ("readiness_confirmed", "playback_started", "playback_failed"),
+    ("review", "speaking"): ("readiness_confirmed", "capture_started", "capture_stopped", "playback_started"),
+    ("thinking", "speaking"): ("readiness_confirmed", "turn_submitted", "playback_started"),
+    ("thinking", "paused"): ("readiness_confirmed", "turn_submitted", "playback_started", "playback_paused"),
+    ("listening", "failed"): ("readiness_confirmed", "playback_started", "playback_failed", "capture_started"),
+    ("failed", "speaking"): ("readiness_confirmed", "playback_started", "readiness_failed"),
 }
 
 _counter = iter(range(1, 1_000_000))
+
+
+def _expected(state: str, playback: str, fact: str) -> tuple[str, str] | None:
+    """Where the contract says `fact` takes (state, playback), or `None` for a refusal."""
+    if fact in PLAYBACK_FACTS:
+        sources, target, states = PLAYBACK_FACTS[fact]
+        return (state, target) if playback in sources and state in states else None
+    sources_, target_state = STATE_FACTS[fact]
+    if state not in sources_ or (fact == "capture_started" and playback in ("speaking", "paused")):
+        return None
+    return target_state, "idle" if fact == "ended" else playback
 
 
 def _command_id(prefix: str) -> str:
@@ -165,19 +187,20 @@ def _report(holder: m1.Owned, session_id: str, fact: str, expected_version: int,
     )
 
 
-def _drive(holder: m1.Owned, state: str) -> tuple[str, int]:
-    """A fresh session, moved to `state` by acknowledged facts only."""
+def _drive(holder: m1.Owned, state: str, playback: str = "idle") -> tuple[str, int]:
+    """A fresh session, moved to (state, playback) by acknowledged facts only."""
     session_id = _start(holder)
     version = 1
-    for fact in PATHS[state]:
+    for fact in PATHS[(state, playback)]:
         _, version = _completed(_report(holder, session_id, fact, version))
-    assert _row(holder, session_id)[0] == state
+    assert _state(holder, session_id) == (state, playback, version)
     return session_id, version
 
 
 def _row(holder: m1.Owned, session_id: str) -> tuple[Any, ...]:
+    """(state, playback, interruption, failure, version, conversation, branch, actor)."""
     row = holder.connection.execute(
-        "SELECT state, interruption, failure, version, conversation_id, branch_id, actor_id "
+        "SELECT state, playback, interruption, failure, version, conversation_id, branch_id, actor_id "
         "FROM omnivia_chat_voice_sessions WHERE workspace_id = ? AND voice_session_id = ?",
         (WORKSPACE_ID, session_id),
     ).fetchone()
@@ -185,15 +208,15 @@ def _row(holder: m1.Owned, session_id: str) -> tuple[Any, ...]:
     return tuple(row)
 
 
-def _state(holder: m1.Owned, session_id: str) -> tuple[str, int]:
-    state, _, _, version, *_ = _row(holder, session_id)
-    return state, version
+def _state(holder: m1.Owned, session_id: str) -> tuple[str, str, int]:
+    state, playback, _, _, version, *_ = _row(holder, session_id)
+    return state, playback, version
 
 
-def _end(holder: m1.Owned, session_id: str) -> None:
-    state, _, _, version, *_ = _row(holder, session_id)
+def _end(holder: m1.Owned, session_id: str, **fields: Any) -> None:
+    state, _, version = _state(holder, session_id)
     if state != "ended":
-        _completed(_report(holder, session_id, "ended", version))
+        _completed(_report(holder, session_id, "ended", version, **fields))
 
 
 def _ask(holder: m1.Owned, **fields: Any) -> Any:
@@ -300,31 +323,58 @@ def _fork_branch(holder: m1.Owned) -> None:
         )
 
 
-def _raw_session(holder: m1.Owned, session_id: str, *, actor_id: str = PRINCIPAL, state: str = "connecting") -> None:
+def _tombstone_other_conversation(holder: m1.Owned) -> None:
+    with _writer(holder) as writer:
+        writer.update_conversation(
+            conversation_id=OTHER_CONVERSATION,
+            expected_graph_revision=1,
+            graph_revision=1,
+            latest_conversation_sequence=1,
+            state="tombstoned",
+            updated_at_us=BASE_US + 10,
+            tombstoned_at_us=BASE_US + 10,
+        )
+
+
+_RAW_INSERT = (
+    "INSERT INTO omnivia_chat_voice_sessions (workspace_id, voice_session_id, conversation_id, "
+    "branch_id, actor_id, state, playback, version, created_at_us, updated_at_us) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)"
+)
+
+
+def _raw_session(
+    holder: m1.Owned,
+    session_id: str,
+    *,
+    actor_id: str = PRINCIPAL,
+    state: str = "connecting",
+    playback: str = "idle",
+) -> None:
     with _fenced(holder):
         holder.connection.execute(
-            "INSERT INTO omnivia_chat_voice_sessions (workspace_id, voice_session_id, conversation_id, "
-            "branch_id, actor_id, state, version, created_at_us, updated_at_us) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
-            (WORKSPACE_ID, session_id, CONVERSATION_ID, BRANCH_ID, actor_id, state, BASE_US, BASE_US),
+            _RAW_INSERT,
+            (WORKSPACE_ID, session_id, CONVERSATION_ID, BRANCH_ID, actor_id, state, playback, BASE_US, BASE_US),
         )
 
 
 # --- lifecycle: every valid and every invalid transition -------------------------------
 
 
-def test_every_fact_moves_exactly_the_states_the_contract_names_and_no_other(seeded: m1.Owned) -> None:
-    assert set(EXPECTED) == set(_fact_vocabulary())
-    for state in STATES:
-        for fact, (sources, target) in EXPECTED.items():
-            session_id, version = _drive(seeded, state)
+def test_every_fact_moves_exactly_what_the_contract_names_from_every_reachable_point(seeded: m1.Owned) -> None:
+    assert set(STATE_FACTS) | set(PLAYBACK_FACTS) == set(_fact_vocabulary())
+    assert {state for state, _ in PATHS} == set(STATES)
+    for (state, playback) in PATHS:
+        for fact in (*STATE_FACTS, *PLAYBACK_FACTS):
+            session_id, version = _drive(seeded, state, playback)
             response = _report(seeded, session_id, fact, version)
-            if state in sources:
-                assert _completed(response) == (session_id, version + 1), (state, fact)
-                assert _row(seeded, session_id)[0] == target, (state, fact)
-            else:
+            expected = _expected(state, playback, fact)
+            if expected is None:
                 _refused(response, "conflict")
-                assert _state(seeded, session_id) == (state, version), (state, fact)
+                assert _state(seeded, session_id) == (state, playback, version), (state, playback, fact)
+            else:
+                assert _completed(response) == (session_id, version + 1), (state, playback, fact)
+                assert _state(seeded, session_id)[:2] == expected, (state, playback, fact)
             _end(seeded, session_id)
 
 
@@ -337,7 +387,7 @@ def test_a_session_starts_connecting_and_a_turn_runs_only_on_acknowledgements(se
     assert _read(seeded) == {"found": False}
     session_id = _start(seeded)
     session = _read(seeded)["session"]
-    assert session["state"] == "connecting" and session["version"] == 1
+    assert (session["state"], session["playback"], session["version"]) == ("connecting", "idle", 1)
     assert {key: session[key] for key in ("voiceSessionId", "conversationId", "branchId", "actorId")} == {
         "voiceSessionId": session_id,
         "conversationId": CONVERSATION_ID,
@@ -345,35 +395,63 @@ def test_a_session_starts_connecting_and_a_turn_runs_only_on_acknowledgements(se
         "actorId": PRINCIPAL,
     }
     version = 1
-    for fact, state in (
-        ("readiness_confirmed", "ready"),
-        ("capture_started", "listening"),
-        ("capture_stopped", "review"),
-        ("turn_submitted", "thinking"),
-        ("playback_started", "speaking"),
-        ("playback_paused", "paused"),
-        ("capture_started", "listening"),  # a press while paused stops playback
-        ("capture_stopped", "review"),
-        ("turn_submitted", "thinking"),
-        ("turn_settled", "ready"),
-        ("ended", "ended"),
+    for fact, state, playback in (
+        ("readiness_confirmed", "ready", "idle"),
+        ("capture_started", "listening", "idle"),
+        ("capture_stopped", "review", "idle"),
+        ("turn_submitted", "thinking", "idle"),
+        ("playback_started", "thinking", "speaking"),
+        ("playback_paused", "thinking", "paused"),
+        ("playback_stopped", "thinking", "idle"),  # a press stops read-aloud first...
+        ("turn_settled", "ready", "idle"),
+        ("capture_started", "listening", "idle"),  # ...then capture starts
+        ("capture_stopped", "review", "idle"),
+        ("transcript_discarded", "ready", "idle"),
+        ("ended", "ended", "idle"),
     ):
         _, version = _completed(_report(seeded, session_id, fact, version))
-        assert _row(seeded, session_id)[0] == state
+        assert _state(seeded, session_id) == (state, playback, version), fact
     # Ended is history: no live session remains, and a new one may start.
     assert _read(seeded) == {"found": False}
     assert _start(seeded) != session_id
 
 
+def test_a_turn_settles_while_read_aloud_plays_and_stopping_read_aloud_stops_nothing_else(seeded: m1.Owned) -> None:
+    """Refuter p2/p2b: the turn and read-aloud are separate (spec §1 item 2, §5.2)."""
+    session_id, version = _drive(seeded, "thinking", "speaking")
+    _, version = _completed(_report(seeded, session_id, "turn_settled", version))
+    assert _state(seeded, session_id) == ("ready", "speaking", version)
+    _end(seeded, session_id)
+    session_id, version = _drive(seeded, "thinking", "speaking")
+    _, version = _completed(_report(seeded, session_id, "playback_stopped", version))
+    # Interrupt stops playback only: the turn still runs, so a second Send is refused.
+    assert _state(seeded, session_id) == ("thinking", "idle", version)
+    _refused(_report(seeded, session_id, "turn_submitted", version), "conflict")
+    # And a press while read-aloud plays waits for its stop to be acknowledged.
+    _end(seeded, session_id)
+    session_id, version = _drive(seeded, "ready", "speaking")
+    _refused(_report(seeded, session_id, "capture_started", version), "conflict")
+    assert _read(seeded)["session"]["playback"] == "speaking"
+
+
+def test_a_waiting_transcript_can_be_discarded_or_read_beside(seeded: m1.Owned) -> None:
+    """Refuter p10/p10b: review leaves for ready, and read-aloud may play during review."""
+    session_id, version = _drive(seeded, "review")
+    _, version = _completed(_report(seeded, session_id, "playback_started", version))
+    assert _state(seeded, session_id) == ("review", "speaking", version)
+    _, version = _completed(_report(seeded, session_id, "transcript_discarded", version))
+    assert _state(seeded, session_id) == ("ready", "speaking", version)
+
+
 def test_a_stale_version_changes_nothing_and_a_replay_answers_from_the_settled_outcome(seeded: m1.Owned) -> None:
     session_id = _start(seeded)
     _refused(_report(seeded, session_id, "readiness_confirmed", 2), "conflict")
-    assert _state(seeded, session_id) == ("connecting", 1)
+    assert _state(seeded, session_id) == ("connecting", "idle", 1)
     command = _report_command(session_id, "readiness_confirmed", 1)
     first = _dispatch(seeded, "ReportVoiceSessionFact", command)
     replay = _dispatch(seeded, "ReportVoiceSessionFact", command)
     assert _completed(first) == _completed(replay) == (session_id, 2)
-    assert _state(seeded, session_id) == ("ready", 2)
+    assert _state(seeded, session_id) == ("ready", "idle", 2)
 
 
 def test_one_live_session_per_actor_and_conversation_and_a_replayed_start_opens_none(seeded: m1.Owned) -> None:
@@ -386,6 +464,28 @@ def test_one_live_session_per_actor_and_conversation_and_a_replayed_start_opens_
     assert _start(seeded) != first[0]
 
 
+def test_one_capture_owner_per_actor_across_conversations(seeded: m1.Owned) -> None:
+    """Refuter p1: spec §1 item 4 -- one capture owner, never two live captures."""
+    _other_conversation(seeded)
+    mine, version = _drive(seeded, "listening")
+    other = _start(seeded, conversationId=OTHER_CONVERSATION, branchId=OTHER_BRANCH)
+    elsewhere = {"conversationId": OTHER_CONVERSATION, "branchId": OTHER_BRANCH}
+    _, other_version = _completed(_report(seeded, other, "readiness_confirmed", 1, **elsewhere))
+    _refused(_report(seeded, other, "capture_started", other_version, **elsewhere), "conflict")
+    assert _state(seeded, other) == ("ready", "idle", other_version)
+    # The schema holds it too: a second listening row is refused.
+    with _fenced(seeded), pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        seeded.connection.execute(
+            "UPDATE omnivia_chat_voice_sessions SET state = 'listening', version = version + 1 "
+            "WHERE voice_session_id = ?",
+            (other,),
+        )
+    # Once the first capture stops, the other may capture.
+    _completed(_report(seeded, mine, "capture_stopped", version))
+    _completed(_report(seeded, other, "capture_started", other_version, **elsewhere))
+    assert _state(seeded, other)[0] == "listening"
+
+
 # --- failure, interruption and reconnection --------------------------------------------
 
 
@@ -394,40 +494,48 @@ def test_a_failure_states_its_reason_and_reconnection_rechecks_readiness_first(s
         ("ready", "readiness_failed", "readiness"),
         ("review", "transcriber_failed", "transcriber"),
         ("listening", "transcriber_failed", "transcriber"),
-        ("paused", "playback_failed", "playback"),
     ):
         session_id, version = _drive(seeded, state)
         _, version = _completed(_report(seeded, session_id, fact, version))
-        assert _row(seeded, session_id)[:3] == ("failed", None, reason)
+        assert _row(seeded, session_id)[:4] == ("failed", "idle", None, reason)
         assert _read(seeded)["session"]["failure"] == reason
         # The next press needs a freshly checked transcriber: never straight to listening.
         _refused(_report(seeded, session_id, "capture_started", version), "conflict")
         _, version = _completed(_report(seeded, session_id, "reconnecting", version))
-        assert _row(seeded, session_id)[:3] == ("connecting", None, None)
+        assert _row(seeded, session_id)[:4] == ("connecting", "idle", None, None)
         assert "failure" not in _read(seeded)["session"]
         _refused(_report(seeded, session_id, "capture_started", version), "conflict")
         _, version = _completed(_report(seeded, session_id, "readiness_confirmed", version))
         _, version = _completed(_report(seeded, session_id, "capture_started", version))
-        assert _row(seeded, session_id)[0] == "listening"
+        assert _state(seeded, session_id)[0] == "listening"
         _end(seeded, session_id)
+
+
+def test_a_read_aloud_failure_is_playback_state_and_leaves_the_session_as_it_was(seeded: m1.Owned) -> None:
+    session_id, version = _drive(seeded, "thinking", "paused")
+    _, version = _completed(_report(seeded, session_id, "playback_failed", version))
+    assert _row(seeded, session_id)[:4] == ("thinking", "failed", None, None)
+    assert _read(seeded)["session"]["playback"] == "failed"
+    _, version = _completed(_report(seeded, session_id, "playback_started", version))
+    assert _state(seeded, session_id) == ("thinking", "speaking", version)
 
 
 @pytest.mark.parametrize("interruption", ["owner", "device", "permission", "lock", "sleep"])
 def test_an_interruption_never_resumes_capture_on_its_own(seeded: m1.Owned, interruption: str) -> None:
     session_id, version = _drive(seeded, "listening")
     _, version = _completed(_report(seeded, session_id, "capture_interrupted", version, interruption=interruption))
-    assert _row(seeded, session_id)[:2] == ("interrupted", interruption)
+    assert _row(seeded, session_id)[:3] == ("interrupted", "idle", interruption)
     assert _read(seeded)["session"]["interruption"] == interruption
     # Nothing moves it but a report, and no report takes it back to listening.
     assert _read(seeded)["session"]["version"] == version
-    for fact in ("capture_started", "readiness_confirmed", "playback_resumed", "turn_submitted"):
+    for fact in ("capture_started", "readiness_confirmed", "playback_started", "turn_submitted"):
         _refused(_report(seeded, session_id, fact, version), "conflict")
-    assert _state(seeded, session_id) == ("interrupted", version)
+    assert _state(seeded, session_id) == ("interrupted", "idle", version)
     # Review/recovery, then a new acknowledged press.
     _, version = _completed(_report(seeded, session_id, "recovered", version))
-    assert _row(seeded, session_id)[:2] == ("review", None)
+    assert _row(seeded, session_id)[:3] == ("review", "idle", None)
     _, version = _completed(_report(seeded, session_id, "capture_started", version))
-    assert _row(seeded, session_id)[0] == "listening"
+    assert _state(seeded, session_id)[0] == "listening"
 
 
 def test_only_a_listening_capture_is_interrupted_and_the_reason_goes_with_that_fact_alone(seeded: m1.Owned) -> None:
@@ -437,10 +545,10 @@ def test_only_a_listening_capture_is_interrupted_and_the_reason_goes_with_that_f
     _refused(_dispatch(seeded, "ReportVoiceSessionFact", command), "invalid_request")
     _refused(_report(seeded, session_id, "capture_stopped", version, interruption="sleep"), "invalid_request")
     _refused(_report(seeded, session_id, "capture_interrupted", version, interruption="network"), "invalid_request")
-    assert _state(seeded, session_id) == ("listening", version)
+    assert _state(seeded, session_id) == ("listening", "idle", version)
     _, version = _completed(_report(seeded, session_id, "capture_interrupted", version, interruption="device"))
     _, version = _completed(_report(seeded, session_id, "reconnecting", version))
-    assert _row(seeded, session_id)[:2] == ("connecting", None)
+    assert _row(seeded, session_id)[:3] == ("connecting", "idle", None)
 
 
 # --- destination pinning ---------------------------------------------------------------
@@ -462,7 +570,9 @@ def test_a_session_never_moves_to_another_conversation_or_branch(seeded: m1.Owne
             ),
             "conflict",
         )
-    assert _row(seeded, session_id) == ("listening", None, None, version, CONVERSATION_ID, BRANCH_ID, PRINCIPAL)
+    assert _row(seeded, session_id) == (
+        "listening", "idle", None, None, version, CONVERSATION_ID, BRANCH_ID, PRINCIPAL,
+    )
     assert _read(seeded, conversationId=OTHER_CONVERSATION) == {"found": False}
     for column, value in (("conversation_id", OTHER_CONVERSATION), ("branch_id", FORK_BRANCH), ("actor_id", "a-2")):
         with _fenced(seeded), pytest.raises(sqlite3.IntegrityError, match="never moves"):
@@ -477,7 +587,7 @@ def test_a_session_never_moves_to_another_conversation_or_branch(seeded: m1.Owne
     _end(seeded, session_id)
     fork_session = _start(seeded, branchId=FORK_BRANCH)
     assert _read(seeded)["session"]["branchId"] == FORK_BRANCH
-    assert _row(seeded, session_id)[4:6] == (CONVERSATION_ID, BRANCH_ID)
+    assert _row(seeded, session_id)[5:7] == (CONVERSATION_ID, BRANCH_ID)
     assert fork_session != session_id
 
 
@@ -488,8 +598,6 @@ def test_commands_and_the_read_are_held_to_the_principal_workspace_and_idempoten
     _refused(_dispatch(seeded, "StartVoiceSession", _start_command(actorId="actor-other")), "invalid_request")
     _refused(_dispatch(seeded, "StartVoiceSession", _start_command(workspaceId="ws-other")), "invalid_request")
     _refused(_dispatch(seeded, "StartVoiceSession", _start_command(audio="AAAA")), "invalid_request")
-    # The session id is the commandId plus `.voice`, so it must still fit 128 characters.
-    _refused(_dispatch(seeded, "StartVoiceSession", _start_command(command_id="c" * 123)), "invalid_request")
     session_id = _start(seeded)
     _refused(_report(seeded, session_id, "ended", 1, actorId="actor-other"), "invalid_request")
     _refused(_report(seeded, session_id, "ended", 1, workspaceId="ws-other"), "invalid_request")
@@ -504,41 +612,52 @@ def test_commands_and_the_read_are_held_to_the_principal_workspace_and_idempoten
     _refused(_ask(seeded, actorId="actor-other"), "invalid_request")
     _refused(_ask(seeded, workspaceId="ws-other"), "invalid_request")
     _refused(_ask(seeded, conversationId="conv-unknown"), "not_found")
-    assert _state(seeded, session_id) == ("connecting", 1)
+    assert _state(seeded, session_id) == ("connecting", "idle", 1)
 
 
 def test_another_actors_session_is_neither_read_nor_moved(seeded: m1.Owned) -> None:
     _raw_session(seeded, "voice-theirs", actor_id="actor-other")
     assert _read(seeded) == {"found": False}
     _refused(_report(seeded, "voice-theirs", "readiness_confirmed", 1), "conflict")
-    assert _state(seeded, "voice-theirs") == ("connecting", 1)
+    assert _state(seeded, "voice-theirs") == ("connecting", "idle", 1)
     # Their live session does not block this actor's own.
-    assert _read(seeded, conversationId=CONVERSATION_ID) == {"found": False}
     _start(seeded)
 
 
-def test_an_inaccessible_conversation_refuses_the_read_and_the_reports(seeded: m1.Owned) -> None:
+def test_the_session_id_is_server_issued_so_another_actors_reused_command_id_reveals_nothing(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuter p7: a WorkspaceScopedId is server-issued, never client-minted."""
+    mine = _start(seeded, command_id="cmd-shared-id")
+    assert "cmd-shared-id" not in mine
+    monkeypatch.setattr(gb01, "PRINCIPAL", "actor-two")
+    # Another principal's start under the same commandId is an ordinary start of its own.
+    theirs = _start(seeded, command_id="cmd-shared-id", actorId="actor-two")
+    assert theirs != mine
+    assert (_row(seeded, mine)[7], _row(seeded, theirs)[7]) == (PRINCIPAL, "actor-two")
+    assert _read(seeded, actorId="actor-two")["session"]["voiceSessionId"] == theirs
+    _refused(_report(seeded, mine, "ended", 1, actorId="actor-two"), "conflict")
+    assert _state(seeded, mine) == ("connecting", "idle", 1)
+
+
+def test_a_deleted_conversations_session_takes_ended_and_nothing_else(seeded: m1.Owned) -> None:
+    """Refuter p4: a tombstoned Conversation leaves no permanent live session."""
     _other_conversation(seeded)
-    session_id = _start(seeded, conversationId=OTHER_CONVERSATION, branchId=OTHER_BRANCH)
-    with _writer(seeded) as writer:
-        writer.update_conversation(
-            conversation_id=OTHER_CONVERSATION,
-            expected_graph_revision=1,
-            graph_revision=1,
-            latest_conversation_sequence=1,
-            state="tombstoned",
-            updated_at_us=BASE_US + 10,
-            tombstoned_at_us=BASE_US + 10,
-        )
+    elsewhere = {"conversationId": OTHER_CONVERSATION, "branchId": OTHER_BRANCH}
+    session_id = _start(seeded, **elsewhere)
+    version = 1
+    for fact in ("readiness_confirmed", "capture_started"):
+        _, version = _completed(_report(seeded, session_id, fact, version, **elsewhere))
+    _tombstone_other_conversation(seeded)
     _refused(_ask(seeded, conversationId=OTHER_CONVERSATION), "not_found")
-    _refused(
-        _report(seeded, session_id, "ended", 1, conversationId=OTHER_CONVERSATION, branchId=OTHER_BRANCH),
-        "conflict",
-    )
-    _refused(
-        _dispatch(seeded, "StartVoiceSession", _start_command(conversationId=OTHER_CONVERSATION, branchId=OTHER_BRANCH)),
-        "conflict",
-    )
+    for fact in ("capture_stopped", "capture_interrupted"):
+        _refused(_report(seeded, session_id, fact, version, **elsewhere), "conflict")
+    # Access still holds: another actor or destination cannot end it.
+    _refused(_report(seeded, session_id, "ended", version), "conflict")
+    _refused(_report(seeded, session_id, "ended", version, actorId="actor-other", **elsewhere), "invalid_request")
+    _end(seeded, session_id, **elsewhere)
+    assert _state(seeded, session_id) == ("ended", "idle", version + 1)
+    _refused(_dispatch(seeded, "StartVoiceSession", _start_command(**elsewhere)), "conflict")
 
 
 # --- migration 0089 --------------------------------------------------------------------
@@ -546,11 +665,11 @@ def test_an_inaccessible_conversation_refuses_the_read_and_the_reports(seeded: m
 
 def test_0089_holds_identity_destination_and_lifecycle_and_no_audio(seeded: m1.Owned) -> None:
     columns = {row[1] for row in seeded.connection.execute("PRAGMA table_info(omnivia_chat_voice_sessions)")}
-    # Identity, destination, state, reason, version and times only: no audio, transcript,
-    # device or path has a column to land in.
+    # Identity, destination, state, playback, reason, version and times only: no audio,
+    # transcript, device or path has a column to land in.
     assert columns == {
         "workspace_id", "voice_session_id", "conversation_id", "branch_id", "actor_id", "state",
-        "interruption", "failure", "version", "created_at_us", "updated_at_us",
+        "playback", "interruption", "failure", "version", "created_at_us", "updated_at_us",
     }
     triggers = {
         row[0]
@@ -559,12 +678,15 @@ def test_0089_holds_identity_destination_and_lifecycle_and_no_audio(seeded: m1.O
         )
     }
     assert triggers == {f"omnivia_guard_chat_voice_sessions_{verb}" for verb in ("insert", "update", "delete")}
-    with pytest.raises(sqlite3.IntegrityError, match="starts connecting"):
-        _raw_session(seeded, "voice-born-listening", state="listening")
+    for state, playback in (("listening", "idle"), ("connecting", "speaking")):
+        with pytest.raises(sqlite3.IntegrityError, match="starts connecting"):
+            _raw_session(seeded, "voice-born-wrong", state=state, playback=playback)
     _raw_session(seeded, "voice-raw")
     for statement, match in (
         ("UPDATE omnivia_chat_voice_sessions SET state = 'interrupted', version = 2", "CHECK"),
-        ("UPDATE omnivia_chat_voice_sessions SET state = 'ready', failure = 'readiness', version = 2", "CHECK"),
+        ("UPDATE omnivia_chat_voice_sessions SET state = 'failed', failure = 'playback', version = 2", "CHECK"),
+        ("UPDATE omnivia_chat_voice_sessions SET state = 'listening', playback = 'speaking', version = 2", "CHECK"),
+        ("UPDATE omnivia_chat_voice_sessions SET state = 'ended', playback = 'paused', version = 2", "CHECK"),
         ("UPDATE omnivia_chat_voice_sessions SET state = 'ready', version = 3", "advance by one"),
         ("DELETE FROM omnivia_chat_voice_sessions", "forbids DELETE"),
     ):
@@ -580,10 +702,8 @@ def test_0089_holds_identity_destination_and_lifecycle_and_no_audio(seeded: m1.O
         )
     with pytest.raises(sqlite3.Error, match="unguarded INSERT|no such function|not authorized"):
         seeded.connection.execute(
-            "INSERT INTO omnivia_chat_voice_sessions (workspace_id, voice_session_id, conversation_id, "
-            "branch_id, actor_id, state, version, created_at_us, updated_at_us) "
-            "VALUES (?, 'voice-unfenced', ?, ?, ?, 'connecting', 1, 1, 1)",
-            (WORKSPACE_ID, CONVERSATION_ID, BRANCH_ID, PRINCIPAL),
+            _RAW_INSERT,
+            (WORKSPACE_ID, "voice-unfenced", CONVERSATION_ID, BRANCH_ID, PRINCIPAL, "connecting", "idle", 1, 1),
         )
 
 

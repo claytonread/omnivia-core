@@ -438,8 +438,8 @@
     },
     "VoiceSessionFailure": {
       "title": "VoiceSessionFailure",
-      "description": "R151.D14 (V1-3c): what failed in a voice session: `readiness` (the ASR model, microphone permission or Core could not be confirmed ready), `transcriber` (the turn ended with no transcript and the draft unchanged) or `playback` (read-aloud failed). A failure never carries audio, transcript text or device detail.",
-      "enum": ["readiness", "transcriber", "playback"]
+      "description": "R151.D14 (V1-3c): what failed in a voice session: `readiness` (the ASR model, microphone permission or Core could not be confirmed ready) or `transcriber` (the turn ended with no transcript and the draft unchanged). A read-aloud failure is the session's `playback` state, never this. A failure never carries audio, transcript text or device detail.",
+      "enum": ["readiness", "transcriber"]
     },
     "AttachmentReference": {
       "title": "AttachmentReference",

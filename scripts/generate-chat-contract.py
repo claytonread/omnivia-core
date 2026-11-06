@@ -579,16 +579,19 @@
 #     fixture moves.
 #   commands.schema.json StartVoiceSessionRequest, VoiceSessionFact and
 #     ReportVoiceSessionFactRequest, queries.schema.json VoiceSessionState,
-#     VoiceSession, VoiceSessionQuery and VoiceSessionResult, and common.schema.json
+#     VoiceSessionPlayback, VoiceSession, VoiceSessionQuery and VoiceSessionResult,
+#     and common.schema.json
 #     VoiceSessionId, VoiceSessionInterruption and VoiceSessionFailure -- R151.D14
 #     (V1-3c, owner answer A6, 6 November 2026: Core owns voice session semantics,
 #     Platform owns capture and presentation; migration 0089). `StartVoiceSession`
 #     and `ReportVoiceSessionFact` join the closed `ChatCommandName`, and
 #     `VoiceSessionQuery` joins chat.query's closed list. A session is pinned to one
-#     Conversation and branch, and only Platform's acknowledged facts move it through
-#     the closed transition table `VoiceSessionFact` states. New $defs and two new
-#     registry members only, so every document that validated before still
-#     validates; no fixture moves.
+#     Conversation and branch, has a server-issued id, and only Platform's
+#     acknowledged facts move it through the closed table `VoiceSessionFact`
+#     states; read-aloud is its own `playback` state, separate from capture and
+#     the turn (spec §1 item 2, §5.2). New $defs and two new registry members
+#     only, so every document that validated before still validates; no fixture
+#     moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -693,7 +696,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "3e3c92d7b7ae9cd4cf8fab57b0dd3602b33da20612c3b5031500fed5b27889bf"
+    "613f3ffc2042351e4e1f2980ca7ddc49951cf7c7bc0bb8ee6323bc3410c2b2aa"
 )
 
 

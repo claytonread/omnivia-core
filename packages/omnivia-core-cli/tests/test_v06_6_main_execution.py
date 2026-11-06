@@ -250,11 +250,12 @@ CHAT_QUERIES = {
         {
             "found": True,
             "session": {
-                "voiceSessionId": "cmd-1.voice",
+                "voiceSessionId": "voice-out-1",
                 "conversationId": "conv-1",
                 "branchId": "branch-1",
                 "actorId": "actor-1",
                 "state": "listening",
+                "playback": "idle",
                 "version": 3,
                 "createdAt": "2026-11-06T00:00:00Z",
                 "updatedAt": "2026-11-06T00:00:01Z",

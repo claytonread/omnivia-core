@@ -6,12 +6,27 @@
 -- draft there receives its transcripts through the ordinary SaveDraft. The service holds the
 -- transition table and moves a row only on a fact Platform acknowledged.
 --
+-- Playback is its own column, separate from the session's capture and turn state (spec §1
+-- item 2, §5.2): a turn settles while read-aloud plays, and stopping read-aloud stops only
+-- read-aloud. The session id is server-issued, never the caller's command id.
+--
 -- The database's half: the destination, actor and identity never change (a session never
 -- moves to another Conversation or branch), the branch belongs to the Conversation (the
--- foreign key), every change advances the version by one, a session starts `connecting`,
--- `ended` is terminal, a reason is stated exactly in the state it explains, and an actor has
--- at most one live session per Conversation. There is deliberately no column for audio, a
--- transcript, a device or a path: Core records none of them.
+-- foreign key), every change advances the version by one, a session starts `connecting` with
+-- playback idle, `ended` is terminal with playback idle, a reason is stated exactly in the
+-- state it explains, the microphone never captures while read-aloud plays, an actor has at
+-- most one live session per Conversation, and at most one capturing (`listening`) session in
+-- the Workspace -- one capture owner (spec §1 item 4). There is deliberately no column for
+-- audio, a transcript, a device or a path: Core records none of them.
+--
+-- Named limits, not closed here:
+-- * `INSERT OR REPLACE` and `UPDATE OR REPLACE` resolve a key conflict by deleting the other
+--   row without firing the DELETE guard (recursive triggers are off) -- the same pre-existing
+--   gap as 0029's tables. The service never issues either.
+-- * A push-to-talk press while a turn runs (`thinking`) is refused; no record requires it.
+-- * The destination pin binds nothing at delivery: SaveDraft carries no branchId and there is
+--   one draft per Conversation and actor (owner decision B7), so "no retarget at Send" is
+--   Platform's V1-3 to hold.
 -- Comments stay outside the trigger bodies because the migration runner splits SQL
 -- statements and the schema fingerprint covers the stored trigger text.
 
@@ -22,6 +37,7 @@ CREATE TABLE IF NOT EXISTS omnivia_chat_voice_sessions (
     branch_id          TEXT    NOT NULL,
     actor_id           TEXT    NOT NULL,
     state              TEXT    NOT NULL,
+    playback           TEXT    NOT NULL,
     interruption       TEXT,
     failure            TEXT,
     version            INTEGER NOT NULL,
@@ -50,12 +66,15 @@ CREATE TABLE IF NOT EXISTS omnivia_chat_voice_sessions (
            AND actor_id GLOB '[A-Za-z0-9]*'
            AND actor_id NOT GLOB '*[^A-Za-z0-9._:-]*'
            AND instr(actor_id, char(0)) = 0),
-    CHECK (state IN ('connecting', 'ready', 'listening', 'review', 'thinking', 'speaking',
-                     'paused', 'interrupted', 'failed', 'ended')),
+    CHECK (state IN ('connecting', 'ready', 'listening', 'review', 'thinking', 'interrupted',
+                     'failed', 'ended')),
+    CHECK (playback IN ('idle', 'speaking', 'paused', 'failed')),
+    CHECK (state <> 'listening' OR playback IN ('idle', 'failed')),
+    CHECK (state <> 'ended' OR playback = 'idle'),
     CHECK (interruption IS NULL
            OR interruption IN ('owner', 'device', 'permission', 'lock', 'sleep')),
     CHECK ((state = 'interrupted') = (interruption IS NOT NULL)),
-    CHECK (failure IS NULL OR failure IN ('readiness', 'transcriber', 'playback')),
+    CHECK (failure IS NULL OR failure IN ('readiness', 'transcriber')),
     CHECK ((state = 'failed') = (failure IS NOT NULL)),
     CHECK (typeof(version) = 'integer' AND version >= 1),
     CHECK (typeof(created_at_us) = 'integer' AND created_at_us > 0),
@@ -68,6 +87,10 @@ CREATE TABLE IF NOT EXISTS omnivia_chat_voice_sessions (
 CREATE UNIQUE INDEX IF NOT EXISTS omnivia_idx_chat_voice_sessions_live
     ON omnivia_chat_voice_sessions (workspace_id, actor_id, conversation_id)
     WHERE state <> 'ended';
+
+CREATE UNIQUE INDEX IF NOT EXISTS omnivia_idx_chat_voice_sessions_capturing
+    ON omnivia_chat_voice_sessions (workspace_id, actor_id)
+    WHERE state = 'listening';
 
 CREATE TRIGGER IF NOT EXISTS omnivia_guard_chat_voice_sessions_insert
 BEFORE INSERT ON omnivia_chat_voice_sessions
@@ -87,7 +110,7 @@ BEGIN
        OR NEW.workspace_id IS NOT (
             SELECT workspace_id FROM omnivia_workspace_state WHERE singleton = 1);
     SELECT RAISE(ABORT, 'omnivia: a voice session starts connecting at version 1')
-    WHERE NEW.state IS NOT 'connecting' OR NEW.version IS NOT 1
+    WHERE NEW.state IS NOT 'connecting' OR NEW.playback IS NOT 'idle' OR NEW.version IS NOT 1
        OR NEW.updated_at_us IS NOT NEW.created_at_us;
 END;
 

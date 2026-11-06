@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '3e3c92d7b7ae9cd4cf8fab57b0dd3602b33da20612c3b5031500fed5b27889bf'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '613f3ffc2042351e4e1f2980ca7ddc49951cf7c7bc0bb8ee6323bc3410c2b2aa'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -1349,19 +1349,20 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'readiness_confirmed',
                 'capture_started',
                 'capture_stopped',
+                'transcript_discarded',
                 'turn_submitted',
                 'turn_settled',
-                'playback_started',
-                'playback_paused',
-                'playback_resumed',
-                'playback_stopped',
                 'capture_interrupted',
                 'recovered',
                 'readiness_failed',
                 'transcriber_failed',
-                'playback_failed',
                 'reconnecting',
                 'ended',
+                'playback_started',
+                'playback_paused',
+                'playback_resumed',
+                'playback_stopped',
+                'playback_failed',
             ],
         },
         'common.schema.json#/$defs/ActorId': {
@@ -1802,7 +1803,6 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             'enum': [
                 'readiness',
                 'transcriber',
-                'playback',
             ],
         },
         'common.schema.json#/$defs/VoiceSessionId': {
@@ -5140,6 +5140,9 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'interruption': {
                     '$ref': 'common.schema.json#/$defs/VoiceSessionInterruption',
                 },
+                'playback': {
+                    '$ref': 'queries.schema.json#/$defs/VoiceSessionPlayback',
+                },
                 'state': {
                     '$ref': 'queries.schema.json#/$defs/VoiceSessionState',
                 },
@@ -5160,12 +5163,21 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'branchId',
                 'conversationId',
                 'createdAt',
+                'playback',
                 'state',
                 'updatedAt',
                 'version',
                 'voiceSessionId',
             ],
             'type': 'object',
+        },
+        'queries.schema.json#/$defs/VoiceSessionPlayback': {
+            'enum': [
+                'idle',
+                'speaking',
+                'paused',
+                'failed',
+            ],
         },
         'queries.schema.json#/$defs/VoiceSessionQuery': {
             'additionalProperties': False,
@@ -5235,8 +5247,6 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'listening',
                 'review',
                 'thinking',
-                'speaking',
-                'paused',
                 'interrupted',
                 'failed',
                 'ended',
