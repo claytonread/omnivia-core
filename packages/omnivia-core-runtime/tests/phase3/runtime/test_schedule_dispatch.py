@@ -200,6 +200,7 @@ def test_nothing_precedes_the_start_and_the_window_is_half_open() -> None:
         ({"time_zone": "../etc/passwd"}, "time_zone"),
         ({"start": "2026-02-30T09:00:00"}, "start"),
         ({"catch_up_window_ms": 86_400_001}, "catch_up_window_ms"),
+        ({"message_text": "a\ud800b"}, "message_text"),
     ],
 )
 def test_a_schedule_core_cannot_evaluate_is_refused(overrides: dict[str, Any], refusal: str) -> None:
@@ -343,7 +344,8 @@ class Workspace:
             "plan_hash": chat_turn_plan().content_hash,
             "event_type": EVENT_TYPE,
             "event_contract_digest": "sha256:" + "c" * 64,
-            "configuration_digest": schedule_digest(TriggerSchedule.from_wire(schedule)),
+            "configuration_digest": overrides.pop("configuration_digest", None)
+            or schedule_digest(TriggerSchedule.from_wire(schedule)),
             "subscription_state": "active",
             "subscription_reason": "subscription.created",
             "schedule": dict(schedule),
@@ -511,6 +513,7 @@ def test_a_declared_schedule_is_recorded_with_its_principal_in_the_declarations_
         ({}, {**spec(), "count": 3}, "invalid_request"),
         ({}, spec(conversation_id="conv-nobody"), "not_found"),
         ({}, spec(message_text="a" * MAX_TEXT, rrule=LONG_RRULE + ",0" * 200), "invalid_request"),
+        ({"configuration_digest": "sha256:" + "b" * 64}, spec(message_text="a\ud800b"), "invalid_request"),
     ],
 )
 def test_a_schedule_core_cannot_run_is_refused_at_declaration_and_writes_nothing(

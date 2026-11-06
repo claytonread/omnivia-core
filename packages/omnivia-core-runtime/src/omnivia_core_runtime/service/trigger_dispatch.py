@@ -256,7 +256,11 @@ def parse_schedule(schedule: TriggerSchedule) -> Schedule:
     # The post's one text part is stored in a queued submission's parts array, which 0029
     # bounds: the tightest of chat's bounds on a submitted text, checked as chat checks it.
     text = schedule.message_text
-    if not text or not storable_editable_parts([_text_part(text)]):
+    try:
+        storable = bool(text) and storable_editable_parts([_text_part(text)])
+    except UnicodeEncodeError:  # a lone surrogate: not text UTF-8 can carry at all
+        storable = False
+    if not storable:
         raise ScheduleInvalid(
             "message_text must be text whose posted part fits the "
             f"{MAX_EDITABLE_PARTS_JSON_BYTES} bytes of canonical JSON a queued submission stores"
