@@ -6,9 +6,10 @@
 -- no branch yet, to the Conversation and no branch (`branch_id` NULL); the actor's `normal`
 -- draft there receives its transcripts through the ordinary SaveDraft, which names no branch
 -- (D2). The service holds the transition table and moves a row only on a fact Platform
--- acknowledged, or ends it when its Conversation is archived or deleted, and ends a
--- branch-less session in the transaction of the first send that gives the Conversation its
--- first branch: a session is never retargeted, so the next press starts a new session pinned
+-- acknowledged, or ends it when its Conversation is archived or deleted, interrupts it
+-- (`owner`) when another of the actor's sessions starts capturing while it is still
+-- `listening`, and ends a branch-less session in the transaction of the first send that
+-- gives the Conversation its first branch: a session is never retargeted, so the next press starts a new session pinned
 -- to that branch.
 --
 -- Playback is its own column, separate from the session's capture and turn state (spec §1
