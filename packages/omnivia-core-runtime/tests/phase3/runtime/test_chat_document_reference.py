@@ -504,6 +504,19 @@ def test_bytes_that_no_longer_match_their_address_are_never_served(svc: Any) -> 
     assert _refusal(_read(svc, "file-tampered", revision, 1, 5)) == "not_found"
 
 
+def test_an_object_altered_in_place_never_resolves_valid_with_its_name(svc: Any) -> None:
+    """The refuter's probe, inverted: resolve and read agree on bytes that do not verify."""
+    assert isinstance(_stage_named(svc, "file-altered", TEXT, "t.md"), SuccessResponseEnvelope)
+    revision = att._digest(TEXT)
+    assert _resolved(svc, "file-altered", revision)["displayName"] == "t.md"
+    target = blob_path(svc.layout.blobs_path, revision)
+    target.chmod(0o600)
+    with target.open("r+b") as handle:
+        handle.write(b"X")
+    assert _refusal(_resolved(svc, "file-altered", revision)) == "not_found"
+    assert _refusal(_read(svc, "file-altered", revision, 0, 5)) == "not_found"
+
+
 def test_a_read_refuses_a_type_the_viewer_does_not_read(svc: Any) -> None:
     revision = _staged(svc, "file-image", b"\x89PNG....", media_type="image/png")
     assert _refusal(_read(svc, "file-image", revision, 0, 5)) == "target_incompatible"

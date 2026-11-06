@@ -508,6 +508,8 @@ def _reference(
             reference_id=query["referenceId"],
             source_revision=query["sourceRevision"],
             blobs_root=root,
+            # A read re-hashes the whole object itself, in the pass that keeps its range.
+            rehash=not read,
         )
         if read:
             content = read_verified_blob_range(

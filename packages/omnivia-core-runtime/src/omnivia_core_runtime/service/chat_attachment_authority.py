@@ -276,6 +276,7 @@ def resolve_reference(
     reference_id: str,
     source_revision: str,
     blobs_root: Path,
+    rehash: bool = True,
 ) -> tuple[StagedAttachment, AttachmentEvidence]:
     """Revalidate one document reference for `actor_id`, or raise :class:`ReferenceUnavailable`.
 
@@ -287,6 +288,10 @@ def resolve_reference(
     `permission_denied`, D13's revoked), its source must not be tombstoned (else
     `not_found`, D13's deleted), `source_revision` must be the revision pinned at staging,
     verified bytes must still be there, and it must be text or Markdown.
+
+    `rehash` re-reads the bytes against their address, so an object altered in place is
+    `not_found` rather than `valid` with its name; only a caller that verifies the whole
+    object itself as it reads it (`ReferenceReadQuery`) turns it off.
 
     This is not :func:`revalidate_attachments` with ``require_staged=False``: that path
     re-proves only the evidence, for a reference a sent Message already carries, and
@@ -321,7 +326,7 @@ def resolve_reference(
         or evidence.blob_content_digest != row.blob_content_digest
     ):
         raise ReferenceUnavailable("source_revision_unavailable")
-    if attachment_unavailable(evidence, blobs_root, rehash=False):
+    if attachment_unavailable(evidence, blobs_root, rehash=rehash):
         raise ReferenceUnavailable("not_found")
     if evidence.media_type not in REFERENCE_TEXT_MEDIA_TYPES:
         raise ReferenceUnavailable("target_incompatible")
