@@ -10,6 +10,19 @@ Activation is slice 8, after B2 step 6 and the scheduled-run profile. `trigger.d
 imports only :func:`parse_schedule` and :func:`schedule_digest` from here, to refuse a
 schedule this dispatcher could not evaluate.
 
+**Choices A10 and A11 left to Core**, named here and in the trigger telemetry design note:
+
+- *Branch.* The post goes to the Conversation's default branch, stated at its current head
+  (`expectedHeadMessageId`, `expectedHeadVersion`), so a send that moved the head first
+  refuses the post; a Conversation with no default branch yet has it opened by the post.
+- *Author.* The message's `authorType` is `service` and its `authorId` is the declaring
+  human principal's id (the command's `actorId`): Core posts, on that person's behalf,
+  under that person's current authority. The text's provenance stays `human`.
+- *Audit principal.* The dispatcher's own `missed` and `refused` writes are audited as
+  `core-service`, the actor Core's ingestion, import and legacy import already write as,
+  under an operation outside the catalogue. The post itself is audited as the
+  `chat.command` it is, for the declaring principal.
+
 One pass, per schedule whose subscription is `active`:
 
 1. **Due time.** Each occurrence is identified by its due instant, computed in the

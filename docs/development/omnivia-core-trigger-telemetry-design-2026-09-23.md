@@ -131,6 +131,12 @@ Owner decisions A10 and A11 (PM `2026-11-06-RESOLUTION-owner-accepts-16.md`) reo
   generation worker. A mid-stream one stays `running`: RT-109 classifies its carrying job
   `no_open_attempt` and leaves it, nothing in production recovers its lease, and `max_attempts` is 1,
   so it is never re-run; it holds every later occurrence until reconciled.
+- **Choices with no owner record, named.** The post goes to the Conversation's default branch at
+  its current head (a send that moved the head first refuses it; a Conversation with no default
+  branch has it opened by the post). Its author is `service` with the declaring human principal's
+  id as `authorId`, posted under that principal's current authority. The dispatcher's own
+  `missed` and `refused` writes are audited as `core-service`, the actor Core's ingestion, import
+  and legacy import already use; the post is audited as its `chat.command`.
 - **Not built.** Activation (slice 8: the poll hook, `may_dispatch`, the scheduled-run profile, B2
   admission and budget). `trigger.health` does not yet report `missed` or `refused` records (slice 7).
 
