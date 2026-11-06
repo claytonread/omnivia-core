@@ -39,7 +39,6 @@ from omnivia_core_runtime.service.application import (
 )
 from omnivia_core_runtime.service.authorization import AuthenticatedSession
 from omnivia_core_runtime.service.chat_generation import claim_queued_generation
-from omnivia_core_runtime.service.chat_part_registry import TEXT_MAX_UTF8_BYTES
 from omnivia_core_runtime.service.chat_run_lifecycle import record_run_terminal
 from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.service.installed_mcp import AUTHORING_POLICY
@@ -65,6 +64,7 @@ from omnivia_core_runtime.storage.chat import read_conversation
 from omnivia_core_runtime.storage.installation_store import McpGrantKind
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from omnivia_core_runtime.storage.trigger_telemetry import (
+    MAX_SCHEDULE_JSON_BYTES,
     ObservationView,
     list_current_schedules,
 )
@@ -76,6 +76,7 @@ from omnivia_core.contracts.v1 import (
     SuccessResponseEnvelope,
     TriggerSchedule,
     get_operation_metadata,
+    to_canonical_json,
 )
 
 WS = m1.WORKSPACE_ID
@@ -88,13 +89,17 @@ EVENT_TYPE = "schedule.due"
 SCHEDULES = "omnivia_runtime_trigger_schedules"
 RECORDS = "omnivia_runtime_trigger_dispatch_records"
 OBSERVATIONS = "omnivia_runtime_trigger_observations"
-RUNTIME_SCHEMA = "contracts/application/v1/schemas/runtime.schema.json"
 ON_TIME_US = 60_000_000
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 #: Sydney is on AEDT (+11) in November: 09:00 local is 22:00 UTC the day before.
 DECLARED = datetime(2026, 11, 6, 12, 0, tzinfo=UTC)
 D1 = datetime(2026, 11, 6, 22, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
+#: The most JSON-escaped text a post's one text part holds: 0029 stores the parts array of a
+#: submission in at most 262144 bytes.
+MAX_TEXT = 262_144 - len("[" + to_canonical_json({"payload": {"text": ""}, "type": "text", "visibility": "standard"}) + "]")
+#: A 256-character rrule, the schema's bound, that Core evaluates.
+LONG_RRULE = "FREQ=DAILY;BYMINUTE=00" + ",0" * 117
 
 
 def us(moment: datetime) -> int:
@@ -202,15 +207,40 @@ def test_a_schedule_core_cannot_evaluate_is_refused(overrides: dict[str, Any], r
         parsed(**overrides)
 
 
-def test_message_text_has_a_submitted_chat_message_texts_bound_in_utf8_bytes() -> None:
-    at_bound = "é" * (TEXT_MAX_UTF8_BYTES // 2)
-    assert len(at_bound.encode("utf-8")) == TEXT_MAX_UTF8_BYTES
+def _schema(name: str = "runtime") -> Any:
+    path = Path(__file__).resolve().parents[5] / f"contracts/application/v1/schemas/{name}.schema.json"
+    return json.loads(path.read_text())["$defs"]
+
+
+def test_message_text_has_the_bound_chat_stores_a_text_part_in() -> None:
+    at_bound = "a" * MAX_TEXT
     assert parsed(message_text=at_bound).message_text == at_bound
-    with pytest.raises(ScheduleInvalid, match="message_text"):
-        parsed(message_text=at_bound + "a")
-    # The schema counts characters, so it states the same number, never a tighter one.
-    schema = json.loads((Path(__file__).resolve().parents[5] / RUNTIME_SCHEMA).read_text())
-    assert schema["$defs"]["TriggerSchedule"]["properties"]["message_text"]["maxLength"] == TEXT_MAX_UTF8_BYTES
+    for over in (at_bound + "a", '"' * (MAX_TEXT // 2 + 1)):  # an escaped quote takes two bytes
+        with pytest.raises(ScheduleInvalid, match="message_text"):
+            parsed(message_text=over)
+    # The schema counts characters, so it states the escaped-byte bound, never a tighter one.
+    assert _schema()["TriggerSchedule"]["properties"]["message_text"]["maxLength"] == MAX_TEXT
+
+
+def test_the_stored_schedule_bound_is_the_largest_schedule_core_admits() -> None:
+    # Each field at its own bound: the text fills chat's stored part, and every other field
+    # is ASCII that JSON never escapes, at its schema maxLength or maximum.
+    common, fields = _schema("common"), _schema()["TriggerSchedule"]["properties"]
+    largest = {
+        "catch_up_window_ms": common["DurationMs"]["maximum"],
+        "conversation_id": "c" * common["Identifier"]["maxLength"],
+        "message_text": "a" * MAX_TEXT,
+        "rrule": "r" * fields["rrule"]["maxLength"],
+        "start": "s" * fields["start"]["maxLength"],
+        "time_zone": "z" * fields["time_zone"]["maxLength"],
+    }
+    assert len(to_canonical_json(largest).encode("utf-8")) == MAX_SCHEDULE_JSON_BYTES
+    migration = Path(__file__).resolve().parents[3] / "src/omnivia_core_runtime/storage/migration_files"
+    assert f"BETWEEN 2 AND {MAX_SCHEDULE_JSON_BYTES}\n" in (migration / "0091_runtime_trigger_schedules.sql").read_text()
+    assert len(LONG_RRULE) == fields["rrule"]["maxLength"]
+    parsed(message_text="a" * MAX_TEXT, rrule=LONG_RRULE, catch_up_window_ms=86_400_000)
+    with pytest.raises(ScheduleInvalid, match="larger than"):
+        parsed(message_text="a" * MAX_TEXT, rrule=LONG_RRULE + ",0" * 200)
 
 
 @pytest.mark.parametrize(
@@ -480,6 +510,7 @@ def test_a_declared_schedule_is_recorded_with_its_principal_in_the_declarations_
         ({}, spec(rrule="FREQ=MINUTELY"), "invalid_request"),
         ({}, {**spec(), "count": 3}, "invalid_request"),
         ({}, spec(conversation_id="conv-nobody"), "not_found"),
+        ({}, spec(message_text="a" * MAX_TEXT, rrule=LONG_RRULE + ",0" * 200), "invalid_request"),
     ],
 )
 def test_a_schedule_core_cannot_run_is_refused_at_declaration_and_writes_nothing(
@@ -490,6 +521,17 @@ def test_a_schedule_core_cannot_run_is_refused_at_declaration_and_writes_nothing
     assert response.error.code == code
     assert ws.rows(f"SELECT COUNT(*) FROM {SCHEDULES}") == [(0,)]
     assert ws.rows("SELECT COUNT(*) FROM omnivia_runtime_trigger_declarations") == [(0,)]
+
+
+def test_the_largest_schedule_core_admits_is_declared_stored_and_posted(ws: Workspace) -> None:
+    schedule = spec(message_text="a" * MAX_TEXT, rrule=LONG_RRULE, catch_up_window_ms=86_400_000)
+    response = ws.declare(schedule)
+    assert isinstance(response, SuccessResponseEnvelope), response
+    (stored,) = ws.rows(f"SELECT schedule_json FROM {SCHEDULES}")[0]
+    assert TriggerSchedule.from_wire(json.loads(stored)).to_wire() == schedule
+    ws.at(D1 + timedelta(seconds=5))
+    assert ws.dispatcher().run_pass() == ()
+    assert ws.posted() == [("service", PRINCIPAL, schedule["message_text"], "human")]  # chat admits it
 
 
 def test_the_schedule_tables_are_append_only_and_fenced(declared: Workspace) -> None:

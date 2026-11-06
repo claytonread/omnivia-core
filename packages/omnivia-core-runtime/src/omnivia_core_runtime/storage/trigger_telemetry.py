@@ -57,6 +57,7 @@ __all__ = [
     "DELIVERY_STATUSES",
     "DISPATCH_REFUSAL_REASONS",
     "MAX_OBSERVATION_WINDOW",
+    "MAX_SCHEDULE_JSON_BYTES",
     "MAX_TRIGGER_PAGE",
     "SCHEDULE_OCCURRENCE_KEY_PREFIX",
     "SUBSCRIPTION_STATES",
@@ -190,8 +191,11 @@ _WORKFLOW_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 _VERSION = re.compile(r"[0-9][0-9A-Za-z.+-]{0,127}")
 _CODE = re.compile(r"[a-z][a-z0-9_.]{0,127}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-#: 0091 bounds a schedule's canonical JSON in bytes.
-_MAX_SCHEDULE_JSON_BYTES: Final = 131072
+#: 0091's bound on a schedule's canonical JSON, in bytes: the largest schedule Core admits.
+#: Its message text fills the one text part chat stores in 0029's 262144-byte parts array
+#: (262081 bytes of JSON-escaped text), and every other field is at its schema bound (574
+#: bytes of keys, punctuation and fields).
+MAX_SCHEDULE_JSON_BYTES: Final = 262_655
 
 _TERMINAL = frozenset({"succeeded", "failed", "cancelled", "partially_completed"})
 _RUN_ROLLUP: Final[Mapping[str, str]] = {
@@ -801,7 +805,7 @@ class TriggerTelemetryWriter:
         )
         if (
             not isinstance(schedule_json, str)
-            or not 2 <= len(schedule_json.encode("utf-8")) <= _MAX_SCHEDULE_JSON_BYTES
+            or not 2 <= len(schedule_json.encode("utf-8")) <= MAX_SCHEDULE_JSON_BYTES
         ):
             raise StorageError("schedule_json is malformed")
         stored = read_trigger_schedule(

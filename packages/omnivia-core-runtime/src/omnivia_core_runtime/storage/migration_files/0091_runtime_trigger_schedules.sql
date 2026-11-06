@@ -21,6 +21,10 @@
 -- declaration carries no principal and every dispatch re-checks that principal's
 -- current authority. The dispatcher re-hashes `schedule_json` against the
 -- declaration's `configuration_digest` and refuses a schedule that does not match.
+-- `schedule_json` is at most 262655 bytes, the largest schedule Core admits: its message
+-- text fills the one text part chat stores in 0029's 262144-byte `editable_parts_json`
+-- (262081 bytes of JSON-escaped text), and every other field is at its schema bound (574
+-- bytes of keys, punctuation and fields).
 --
 -- A dispatch record
 -- -----------------
@@ -67,7 +71,7 @@ CREATE TABLE IF NOT EXISTS omnivia_runtime_trigger_schedules (
            AND principal_id GLOB '[A-Za-z0-9]*'
            AND principal_id NOT GLOB '*[^A-Za-z0-9._:-]*'
            AND instr(principal_id, char(0)) = 0),
-    CHECK (typeof(schedule_json) = 'text' AND length(CAST(schedule_json AS BLOB)) BETWEEN 2 AND 131072
+    CHECK (typeof(schedule_json) = 'text' AND length(CAST(schedule_json AS BLOB)) BETWEEN 2 AND 262655
            AND json_valid(schedule_json) AND json_type(schedule_json) = 'object'),
     CHECK (typeof(recorded_at_us) = 'integer' AND recorded_at_us > 0),
     CHECK (typeof(audit_ref) = 'text' AND length(audit_ref) BETWEEN 1 AND 128

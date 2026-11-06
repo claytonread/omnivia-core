@@ -173,7 +173,6 @@ __all__ = [
     "SERVER_PANEL_PART_TYPE",
     "SPEC_SHEET_PART_TYPE",
     "SPEC_SHEET_RESPONSE_SCHEMA_REF",
-    "TEXT_MAX_UTF8_BYTES",
     "TEXT_PART_TYPE",
     "TIMELINE_PART_TYPE",
     "TIMELINE_RESPONSE_SCHEMA_REF",
@@ -535,12 +534,12 @@ def _require_text(payload: Mapping[str, Any], field: str, *, maximum: int) -> No
 #: committed Message part is not bounded there, and the Message's own
 #: `content_hash` plus the transport's envelope bound are what hold it, so this
 #: states the generous storage-side ceiling rather than inventing a stricter one.
-TEXT_MAX_UTF8_BYTES: Final = 1_048_576
+_TEXT_MAX_UTF8_BYTES: Final = 1_048_576
 
 
 def _validate_text(payload: Mapping[str, Any]) -> None:
     _require_exact_keys(payload, required=frozenset({"text"}), optional=frozenset())
-    _require_text(payload, "text", maximum=TEXT_MAX_UTF8_BYTES)
+    _require_text(payload, "text", maximum=_TEXT_MAX_UTF8_BYTES)
 
 
 def _validate_attachment(payload: Mapping[str, Any]) -> None:

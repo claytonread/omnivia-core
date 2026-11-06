@@ -12455,7 +12455,10 @@ class TriggerSchedule:
     time names its first occurrence. A missed occurrence is skipped and recorded; with
     `catch_up_window_ms` the latest missed occurrence, and only it, is still posted while it
     is at most that late. Core posts the message as a `service` author for the declaring
-    principal, with the text's provenance `human`, into `conversation_id`.
+    principal, with the text's provenance `human`, into `conversation_id`. Core stores the
+    schedule as canonical UTF-8 JSON of at most 262655 bytes, which every schedule whose
+    fields are within their own bounds fits; a larger one is refused at declaration as
+    `invalid_request`, before anything is written.
     """
 
     rrule: str

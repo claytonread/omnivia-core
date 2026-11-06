@@ -7166,7 +7166,9 @@ export interface WorkflowReviewInput {
  * occurrence. A missed occurrence is skipped and recorded; with `catch_up_window_ms` the latest
  * missed occurrence, and only it, is still posted while it is at most that late. Core posts the
  * message as a `service` author for the declaring principal, with the text's provenance `human`,
- * into `conversation_id`.
+ * into `conversation_id`. Core stores the schedule as canonical UTF-8 JSON of at most 262655
+ * bytes, which every schedule whose fields are within their own bounds fits; a larger one is
+ * refused at declaration as `invalid_request`, before anything is written.
  */
 export interface TriggerSchedule {
   /**
@@ -7196,11 +7198,12 @@ export interface TriggerSchedule {
   readonly conversation_id: Identifier;
   /**
    * The message the owner wrote when making the schedule; posted unchanged as the occurrence's
-   * one text part. Core counts it in UTF-8 bytes and refuses one over 1048576, the bound a
-   * submitted chat message's text has. JSON Schema counts characters, so `maxLength` states
-   * the same number, which is never tighter than Core's bound. The whole schedule is stored as
-   * at most 131072 bytes of canonical JSON, so a declaration whose schedule is larger is
-   * refused.
+   * one text part. Core admits only a text Chat can store as that part: Chat stores a
+   * submission's parts as canonical UTF-8 JSON of at most 262144 bytes, so the text is at most
+   * 262081 bytes once JSON-escaped (a quote, backslash or control character takes more than
+   * its own bytes). JSON Schema counts characters, so `maxLength` states 262081, which is
+   * never tighter than Core's bound; a longer text is refused at declaration as
+   * `invalid_request`.
    */
   readonly message_text: string;
 }
