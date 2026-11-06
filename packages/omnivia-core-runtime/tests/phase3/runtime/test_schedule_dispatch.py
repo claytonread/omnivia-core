@@ -38,6 +38,7 @@ from omnivia_core_runtime.service.application import (
     chat_family_session,
 )
 from omnivia_core_runtime.service.chat_generation import claim_queued_generation
+from omnivia_core_runtime.service.chat_part_registry import TEXT_MAX_UTF8_BYTES
 from omnivia_core_runtime.service.chat_run_lifecycle import record_run_terminal
 from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
 from omnivia_core_runtime.service.runtime_recovery import (
@@ -83,6 +84,7 @@ EVENT_TYPE = "schedule.due"
 SCHEDULES = "omnivia_runtime_trigger_schedules"
 RECORDS = "omnivia_runtime_trigger_dispatch_records"
 OBSERVATIONS = "omnivia_runtime_trigger_observations"
+RUNTIME_SCHEMA = "contracts/application/v1/schemas/runtime.schema.json"
 ON_TIME_US = 60_000_000
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 #: Sydney is on AEDT (+11) in November: 09:00 local is 22:00 UTC the day before.
@@ -188,13 +190,23 @@ def test_nothing_precedes_the_start_and_the_window_is_half_open() -> None:
         ({"time_zone": "Mars/Olympus"}, "time_zone"),
         ({"time_zone": "../etc/passwd"}, "time_zone"),
         ({"start": "2026-02-30T09:00:00"}, "start"),
-        ({"message_text": "é" * 8193}, "message_text"),
         ({"catch_up_window_ms": 86_400_001}, "catch_up_window_ms"),
     ],
 )
 def test_a_schedule_core_cannot_evaluate_is_refused(overrides: dict[str, Any], refusal: str) -> None:
     with pytest.raises(ScheduleInvalid, match=refusal):
         parsed(**overrides)
+
+
+def test_message_text_has_a_submitted_chat_message_texts_bound_in_utf8_bytes() -> None:
+    at_bound = "é" * (TEXT_MAX_UTF8_BYTES // 2)
+    assert len(at_bound.encode("utf-8")) == TEXT_MAX_UTF8_BYTES
+    assert parsed(message_text=at_bound).message_text == at_bound
+    with pytest.raises(ScheduleInvalid, match="message_text"):
+        parsed(message_text=at_bound + "a")
+    # The schema counts characters, so it states the same number, never a tighter one.
+    schema = json.loads((Path(__file__).resolve().parents[5] / RUNTIME_SCHEMA).read_text())
+    assert schema["$defs"]["TriggerSchedule"]["properties"]["message_text"]["maxLength"] == TEXT_MAX_UTF8_BYTES
 
 
 @pytest.mark.parametrize(

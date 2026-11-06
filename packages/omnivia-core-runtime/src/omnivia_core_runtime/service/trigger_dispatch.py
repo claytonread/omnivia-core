@@ -91,6 +91,7 @@ from omnivia_core_runtime.ownership.fencing import FencingError, fenced_transact
 from omnivia_core_runtime.ownership.identity import Clock
 from omnivia_core_runtime.service.authorization import AuthenticatedSession
 from omnivia_core_runtime.service.chat_command import ChatCommand
+from omnivia_core_runtime.service.chat_part_registry import TEXT_MAX_UTF8_BYTES
 from omnivia_core_runtime.service.chat_submit import (
     SUBMIT_MESSAGE_COMMAND,
     resolve_chat_command,
@@ -159,8 +160,6 @@ _WEEKDAYS: Final = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 _NUMBER: Final = re.compile(r"[0-9]{1,4}")
 _START: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")
 _IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-#: `TriggerSchedule.message_text`'s bound, in UTF-8 bytes.
-_MAX_MESSAGE_BYTES: Final = 16384
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 _DAY: Final = timedelta(days=1)
 
@@ -235,8 +234,9 @@ def parse_schedule(schedule: TriggerSchedule) -> Schedule:
         raise ScheduleInvalid("catch_up_window_ms is not a duration")
     if _IDENTIFIER.fullmatch(schedule.conversation_id) is None:
         raise ScheduleInvalid("conversation_id is malformed")
-    if not 1 <= len(schedule.message_text.encode("utf-8")) <= _MAX_MESSAGE_BYTES:
-        raise ScheduleInvalid(f"message_text must be 1 to {_MAX_MESSAGE_BYTES} bytes")
+    # A scheduled post is a chat turn, so its text has a submitted message text's bound.
+    if not 1 <= len(schedule.message_text.encode("utf-8")) <= TEXT_MAX_UTF8_BYTES:
+        raise ScheduleInvalid(f"message_text must be 1 to {TEXT_MAX_UTF8_BYTES} UTF-8 bytes")
     return Schedule(
         frequency=parts["FREQ"],
         interval=interval[0],

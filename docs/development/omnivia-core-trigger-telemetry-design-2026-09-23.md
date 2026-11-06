@@ -103,6 +103,10 @@ Owner decisions A10 and A11 (PM `2026-11-06-RESOLUTION-owner-accepts-16.md`) reo
   opt-in `catch_up_window_ms`; the Conversation; the owner's message text). Only a `schedule` trigger
   of the chat-turn Workflow may carry one, and `configuration_digest` must be its canonical SHA-256.
   Migration 0091 records it, with the declaring principal, in the declaration's own write.
+- **Limits.** The message text has a submitted chat message text's bound (`TEXT_MAX_UTF8_BYTES`,
+  1048576 UTF-8 bytes, `RT/service/chat_part_registry.py`), since a scheduled post is a chat turn;
+  the schema's `maxLength` states the same number in characters, never tighter. 0091 stores the
+  whole schedule as at most 131072 bytes of canonical JSON, so that is the tighter bound in practice.
 - **Dispatcher.** `RT/service/trigger_dispatch.py`. One pass per active schedule: due instants in the
   zone with RFC 5545's gap and repeat rules; only the latest due occurrence can be posted, on time or
   as the one coalesced catch-up; every other due occurrence is one `missed` record (0091); nothing due

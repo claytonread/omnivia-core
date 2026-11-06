@@ -7196,7 +7196,11 @@ export interface TriggerSchedule {
   readonly conversation_id: Identifier;
   /**
    * The message the owner wrote when making the schedule; posted unchanged as the occurrence's
-   * one text part. At most 16384 UTF-8 bytes.
+   * one text part. Core counts it in UTF-8 bytes and refuses one over 1048576, the bound a
+   * submitted chat message's text has. JSON Schema counts characters, so `maxLength` states
+   * the same number, which is never tighter than Core's bound. The whole schedule is stored as
+   * at most 131072 bytes of canonical JSON, so a declaration whose schedule is larger is
+   * refused.
    */
   readonly message_text: string;
 }
