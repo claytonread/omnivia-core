@@ -5,11 +5,13 @@ fails. One section per check:
 
 1. A turn that ends with a provider call outstanding: no late result mutates the settled
    turn, causes a second effect, or escapes the admitted budget.
+2. Core publishes whole milliseconds: events in the same millisecond keep canonical order.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -17,6 +19,9 @@ from omnivia_core_runtime.service.b2_pilot_budget import remaining_tokens
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
 from omnivia_core_runtime.service.chat_generation import GenerationTerminal
 from omnivia_core_runtime.service.chat_provider_usage import read_budget_state
+from omnivia_core_runtime.service.chat_snapshot import _tool_call
+from omnivia_core_runtime.service.handlers.chat import _event
+from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.storage import chat
 from test_chat_direction_continuation import (
     JOB_ID,
@@ -29,7 +34,7 @@ from test_chat_direction_continuation import (
     stop_generation,
     wire,
 )
-from test_chat_request_manifest import WORKSPACE_ID
+from test_chat_request_manifest import ACTOR_ID, CONVERSATION_ID, WALL, WORKSPACE_ID
 from test_chat_tool_call_part import owned, seeded  # noqa: F401 - the fixtures
 
 _TERMINAL_EVENTS = {"chat.generation.succeeded", "chat.generation.failed", "chat.generation.cancelled"}
@@ -182,3 +187,78 @@ def test_b5_1_the_stop_raises_terminal_when_text_follows_and_nothing_else_moves(
     assert [call.state for call in chat.read_chat_tool_calls_for_generation_job(
         seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=JOB_ID
     )] == ["proposed"]
+
+
+# ---------------------------------------------------------------------------
+# B5 (2): same-millisecond events keep canonical order
+# ---------------------------------------------------------------------------
+
+
+class _Ticking(FakeClock):
+    """Each wall reading is one microsecond after the last: distinct instants, one millisecond."""
+
+    def wall_time(self) -> datetime:
+        self._wall += timedelta(microseconds=1)
+        return self._wall
+
+
+def test_b5_2_same_millisecond_events_keep_canonical_order(seeded: Any) -> None:  # noqa: F811
+    """Three calls and their results, all inside one published millisecond.
+
+    The published timestamps cannot order them, so each surface must carry the order
+    itself: `chat.events` by `generationEventSequence`, a call's history by `sequence`, and
+    the snapshot's `toolCalls` array in the provider's order (the message's part order).
+    """
+    names = ["first", "second", "third"]
+
+    def script(request: Any) -> Iterator[dict[str, Any]]:
+        yield wire(request, 0, "stream-start")
+        ordinal = 1
+        for name in names:
+            for event_type, fields in (
+                ("tool-call", {"toolName": name, "input": {}}),
+                ("tool-result", {"output": {"ok": True}, "isError": False}),
+            ):
+                yield wire(request, ordinal, event_type, toolCallId=name, stepId=f"step-{name}", **fields)
+                ordinal += 1
+        yield wire(request, ordinal, "text-delta", delta="done", partId="part-1", stepId="step-text")
+        yield wire(request, ordinal + 1, "finish", finishReason="stop")
+
+    run(seeded, Scripted(script), clock=_Ticking(wall=WALL))
+    assert status(seeded).state == "succeeded"
+
+    published = [_event(event).to_wire() for event in events(seeded)]
+    assert len({event["occurred_at"] for event in published}) == 1, "the premise: one millisecond"
+    # Some even share a microsecond (one transaction writes several), so no clock orders them.
+    assert len({event.occurred_at_us for event in events(seeded)}) < len(published)
+    assert [event["generation_event_sequence"] for event in published] == list(range(1, len(published) + 1))
+
+    inputs = chat.read_conversation_snapshot_inputs(
+        seeded.connection, workspace_id=WORKSPACE_ID, conversation_id=CONVERSATION_ID, actor_id=ACTOR_ID
+    )
+    assert inputs is not None
+    projected = [
+        _tool_call(
+            call,
+            None,
+            ACTOR_ID,
+            chat.read_chat_tool_lifecycle(
+                seeded.connection, workspace_id=WORKSPACE_ID, tool_call_id=call.tool_call_id
+            ),
+        )
+        for call in inputs.tool_calls
+    ]
+    assert len({call["createdAt"] for call in projected}) == 1, "the premise: one millisecond"
+    assert [call["toolName"] for call in projected] == names
+    message_parts = [
+        call.tool_name
+        for call in chat.read_chat_tool_calls_for_generation_job(
+            seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=JOB_ID
+        )
+    ]
+    assert message_parts == names
+    for call in projected:
+        steps = call["lifecycle"]
+        assert len({step["occurredAt"] for step in steps}) == 1
+        assert [step["sequence"] for step in steps] == list(range(1, len(steps) + 1))
+        assert [step["state"] for step in steps] == ["prepared", "policy_checking", "running", "succeeded"]
