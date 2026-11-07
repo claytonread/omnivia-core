@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '27e8d2408945cff11e15395e2763db120281644e34fb82944fda47bbad311b84'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '3c332194a6b200a6c0a01a4abd2cc86c521219666c4ba40700113cecc4a5efec'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -5144,6 +5144,9 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'state': {
                     '$ref': 'queries.schema.json#/$defs/VoiceSessionState',
                 },
+                'turn': {
+                    '$ref': 'queries.schema.json#/$defs/VoiceSessionTurn',
+                },
                 'updatedAt': {
                     '$ref': 'common.schema.json#/$defs/Timestamp',
                 },
@@ -5162,6 +5165,7 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'createdAt',
                 'playback',
                 'state',
+                'turn',
                 'updatedAt',
                 'version',
                 'voiceSessionId',
@@ -5247,6 +5251,12 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
                 'interrupted',
                 'failed',
                 'ended',
+            ],
+        },
+        'queries.schema.json#/$defs/VoiceSessionTurn': {
+            'enum': [
+                'idle',
+                'running',
             ],
         },
         'references.schema.json#/$defs/ReferenceKind': {

@@ -596,7 +596,13 @@
 #     states; read-aloud is its own `playback` state, separate from capture and
 #     the turn (spec §1 item 2, §5.2). New $defs and two new registry members
 #     only, so every document that validated before still validates; no fixture
-#     moves.
+#     moves. Owner decision B10 (c), 7 November 2026, before any tag: a press
+#     while a reply streams captures from `thinking`, and the turn is the new
+#     required `VoiceSession.turn` (`VoiceSessionTurn`, idle or running), so
+#     `turn_settled` mid-capture moves only the turn and the capture stays
+#     `listening`; `thinking` is exactly `ready` while a turn runs, and
+#     `turn_submitted` needs the turn idle. A VoiceSession without `turn` no
+#     longer validates; no fixture carries one.
 #   queries.schema.json#/$defs/AttachmentAvailability -- R151.D13's split
 #     carried into the list (description only): `revoked` is now a file the
 #     actor's evidence-label grant no longer admits (send admission refuses it
@@ -706,7 +712,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "27e8d2408945cff11e15395e2763db120281644e34fb82944fda47bbad311b84"
+    "3c332194a6b200a6c0a01a4abd2cc86c521219666c4ba40700113cecc4a5efec"
 )
 
 

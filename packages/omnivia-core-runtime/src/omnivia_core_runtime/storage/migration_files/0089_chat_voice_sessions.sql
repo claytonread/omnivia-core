@@ -12,16 +12,20 @@
 -- gives the Conversation its first branch: a session is never retargeted, so the next press starts a new session pinned
 -- to that branch.
 --
--- Playback is its own column, separate from the session's capture and turn state (spec §1
--- item 2, §5.2): a turn settles while read-aloud plays, and stopping read-aloud stops only
--- read-aloud. The session id is server-issued, never the caller's command id.
+-- Playback is its own column, separate from the session's capture state (spec §1 item 2,
+-- §5.2): a turn settles while read-aloud plays, and stopping read-aloud stops only
+-- read-aloud. So is the turn (owner decision B10 (c)): a press while a reply streams
+-- captures from `thinking`, and the reply settling mid-capture moves only `turn`, never the
+-- capture; `thinking` is exactly `ready` while the turn runs. The session id is
+-- server-issued, never the caller's command id.
 --
 -- The database's half: the destination, actor and identity never change (a session never
 -- moves to another Conversation or branch, and a branch-less one never gains a branch), the
 -- branch belongs to the Conversation (the foreign keys), a branch-less session starts only in
 -- a Conversation that has no branch, every change advances the version by one, a session starts `connecting` with
--- playback idle, `ended` is terminal with playback idle, a reason is stated exactly in the
--- state it explains, the microphone never captures while read-aloud plays, an actor has at
+-- playback and turn idle, `ended` is terminal with playback idle, a reason is stated exactly
+-- in the state it explains, `thinking` holds a running turn and `ready` none, the microphone
+-- never captures while read-aloud plays, an actor has at
 -- most one live session per Conversation, and at most one capturing (`listening`) session in
 -- the Workspace -- one capture owner (spec §1 item 4). There is deliberately no column for
 -- audio, a transcript, a device or a path: Core records none of them.
@@ -33,7 +37,6 @@
 --   `UPDATE OR REPLACE ... SET state = 'listening'` on session B deletes the actor's live
 --   capturing session A, and one into a Conversation's live slot deletes that slot's session.
 --   The service never issues either.
--- * A push-to-talk press while a turn runs (`thinking`) is refused; no record requires it.
 -- * The session records Platform's turn facts but is not linked to the Chat turn itself, so
 --   Chat's own turn admission, not this table, is what refuses a second Send.
 -- * The destination pin binds nothing at delivery: SaveDraft carries no branchId and there is
@@ -50,6 +53,7 @@ CREATE TABLE IF NOT EXISTS omnivia_chat_voice_sessions (
     actor_id           TEXT    NOT NULL,
     state              TEXT    NOT NULL,
     playback           TEXT    NOT NULL,
+    turn               TEXT    NOT NULL,
     interruption       TEXT,
     failure            TEXT,
     version            INTEGER NOT NULL,
@@ -83,6 +87,9 @@ CREATE TABLE IF NOT EXISTS omnivia_chat_voice_sessions (
     CHECK (playback IN ('idle', 'speaking', 'paused', 'failed')),
     CHECK (state <> 'listening' OR playback IN ('idle', 'failed')),
     CHECK (state <> 'ended' OR playback = 'idle'),
+    CHECK (turn IN ('idle', 'running')),
+    CHECK (state <> 'thinking' OR turn = 'running'),
+    CHECK (state <> 'ready' OR turn = 'idle'),
     CHECK (interruption IS NULL
            OR interruption IN ('owner', 'device', 'permission', 'lock', 'sleep')),
     CHECK ((state = 'interrupted') = (interruption IS NOT NULL)),
@@ -124,7 +131,8 @@ BEGIN
        OR NEW.workspace_id IS NOT (
             SELECT workspace_id FROM omnivia_workspace_state WHERE singleton = 1);
     SELECT RAISE(ABORT, 'omnivia: a voice session starts connecting at version 1')
-    WHERE NEW.state IS NOT 'connecting' OR NEW.playback IS NOT 'idle' OR NEW.version IS NOT 1
+    WHERE NEW.state IS NOT 'connecting' OR NEW.playback IS NOT 'idle' OR NEW.turn IS NOT 'idle'
+       OR NEW.version IS NOT 1
        OR NEW.updated_at_us IS NOT NEW.created_at_us;
     SELECT RAISE(ABORT, 'omnivia: a branch-less voice session starts only in a conversation with no branch')
     WHERE NEW.branch_id IS NULL AND EXISTS (

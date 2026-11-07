@@ -1,8 +1,9 @@
 """V1-3c (R151.D14): Core's voice session over the public `chat.command` and `chat.query` seams.
 
 Core owns the session's identity, lifecycle and valid transitions; Platform reports what it
-observed. The session's capture/turn state and its read-aloud playback move separately
-(spec §1 item 2, §5.2). Every reachable (state, playback) pair meets every fact through the
+observed. The session's capture state, its turn and its read-aloud playback move separately
+(spec §1 item 2, §5.2; owner decision B10 (c) for the turn). Every reachable (state,
+playback, turn) point meets every fact through the
 real seam, against tables written here independently of the service's, and the session's
 destination, capture-owner, access and no-auto-resume rules are each held to their own case.
 Reuses the GB-01 harness (`seeded`).
@@ -56,14 +57,14 @@ FORK_BRANCH = "branch-voice-fork"
 STATES = ("connecting", "ready", "listening", "review", "thinking", "interrupted", "failed", "ended")
 #: The contract's `VoiceSessionFact` tables, restated here rather than imported, so a change
 #: to the service's tables that the contract does not state fails this suite.
-#: State facts: fact -> (states it leaves, state it enters).
-STATE_FACTS: dict[str, tuple[set[str], str]] = {
+#: State facts: fact -> (states it leaves, state it enters -- `None` for the state it was in).
+STATE_FACTS: dict[str, tuple[set[str], str | None]] = {
     "readiness_confirmed": ({"connecting"}, "ready"),
-    "capture_started": ({"ready", "review"}, "listening"),
+    "capture_started": ({"ready", "review", "thinking"}, "listening"),
     "capture_stopped": ({"listening"}, "review"),
     "transcript_discarded": ({"review"}, "ready"),
     "turn_submitted": ({"ready", "review"}, "thinking"),
-    "turn_settled": ({"thinking"}, "ready"),
+    "turn_settled": (set(STATES) - {"ended"}, None),
     "capture_interrupted": ({"listening"}, "interrupted"),
     "recovered": ({"interrupted"}, "review"),
     "readiness_failed": ({"connecting", "ready", "review", "thinking"}, "failed"),
@@ -71,6 +72,8 @@ STATE_FACTS: dict[str, tuple[set[str], str]] = {
     "reconnecting": ({"interrupted", "failed"}, "connecting"),
     "ended": (set(STATES) - {"ended"}, "ended"),
 }
+#: Turn facts also move the turn: fact -> (turn it leaves, turn it enters).
+TURN_FACTS: dict[str, tuple[str, str]] = {"turn_submitted": ("idle", "running"), "turn_settled": ("running", "idle")}
 #: Playback facts: fact -> (playback it leaves, playback it enters, states it may happen in).
 PLAYBACK_FACTS: dict[str, tuple[set[str], str, set[str]]] = {
     "playback_started": ({"idle", "failed"}, "speaking", {"ready", "review", "thinking"}),
@@ -82,22 +85,33 @@ PLAYBACK_FACTS: dict[str, tuple[set[str], str, set[str]]] = {
 _counter = iter(range(1, 1_000_000))
 
 
-def _expected(state: str, playback: str, fact: str) -> tuple[str, str] | None:
-    """Where the contract says `fact` takes (state, playback), or `None` for a refusal."""
+Point = tuple[str, str, str]  # (state, playback, turn)
+
+
+def _expected(state: str, playback: str, turn: str, fact: str) -> Point | None:
+    """Where the contract says `fact` takes (state, playback, turn), or `None` for a refusal."""
     if fact in PLAYBACK_FACTS:
         sources, target, states = PLAYBACK_FACTS[fact]
-        return (state, target) if playback in sources and state in states else None
+        return (state, target, turn) if playback in sources and state in states else None
     sources_, target_state = STATE_FACTS[fact]
     if state not in sources_ or (fact == "capture_started" and playback in ("speaking", "paused")):
         return None
-    return target_state, "idle" if fact == "ended" else playback
+    if fact in TURN_FACTS:
+        if turn != TURN_FACTS[fact][0]:
+            return None
+        turn = TURN_FACTS[fact][1]
+    target_state = target_state or state
+    if target_state in ("ready", "thinking"):  # thinking is exactly ready while a turn runs
+        target_state = "thinking" if turn == "running" else "ready"
+    return target_state, "idle" if fact == "ended" else playback, turn
 
 
-def _reachable() -> dict[tuple[str, str], tuple[str, ...]]:
-    """Every (state, playback) the tables above reach from (`connecting`, `idle`), each with
-    its shortest acknowledged path -- searched, not listed, so none can be left out."""
-    paths: dict[tuple[str, str], tuple[str, ...]] = {("connecting", "idle"): ()}
-    frontier = [("connecting", "idle")]
+def _reachable() -> dict[Point, tuple[str, ...]]:
+    """Every (state, playback, turn) the tables above reach from (`connecting`, `idle`,
+    `idle`), each with its shortest acknowledged path -- searched, not listed, so none can be
+    left out."""
+    paths: dict[Point, tuple[str, ...]] = {("connecting", "idle", "idle"): ()}
+    frontier: list[Point] = [("connecting", "idle", "idle")]
     while frontier:
         point = frontier.pop(0)
         for fact in (*STATE_FACTS, *PLAYBACK_FACTS):
@@ -188,20 +202,23 @@ def _report(holder: m1.Owned, session_id: str, fact: str, expected_version: int,
     )
 
 
-def _drive(holder: m1.Owned, state: str, playback: str = "idle") -> tuple[str, int]:
-    """A fresh session, moved to (state, playback) by acknowledged facts only."""
+def _drive(holder: m1.Owned, state: str, playback: str = "idle", turn: str | None = None) -> tuple[str, int]:
+    """A fresh session, moved to (state, playback, turn) by acknowledged facts only; the
+    turn defaults to the one `thinking` and `ready` hold (running only in `thinking`)."""
+    turn = turn or ("running" if state == "thinking" else "idle")
     session_id = _start(holder)
     version = 1
-    for fact in PATHS[(state, playback)]:
+    for fact in PATHS[(state, playback, turn)]:
         _, version = _completed(_report(holder, session_id, fact, version))
+    assert _point(holder, session_id) == (state, playback, turn)
     assert _state(holder, session_id) == (state, playback, version)
     return session_id, version
 
 
 def _row(holder: m1.Owned, session_id: str) -> tuple[Any, ...]:
-    """(state, playback, interruption, failure, version, conversation, branch, actor)."""
+    """(state, playback, interruption, failure, version, conversation, branch, actor, turn)."""
     row = holder.connection.execute(
-        "SELECT state, playback, interruption, failure, version, conversation_id, branch_id, actor_id "
+        "SELECT state, playback, interruption, failure, version, conversation_id, branch_id, actor_id, turn "
         "FROM omnivia_chat_voice_sessions WHERE workspace_id = ? AND voice_session_id = ?",
         (WORKSPACE_ID, session_id),
     ).fetchone()
@@ -212,6 +229,11 @@ def _row(holder: m1.Owned, session_id: str) -> tuple[Any, ...]:
 def _state(holder: m1.Owned, session_id: str) -> tuple[str, str, int]:
     state, playback, _, _, version, *_ = _row(holder, session_id)
     return state, playback, version
+
+
+def _point(holder: m1.Owned, session_id: str) -> Point:
+    row = _row(holder, session_id)
+    return row[0], row[1], row[8]
 
 
 def _end(holder: m1.Owned, session_id: str, **fields: Any) -> None:
@@ -341,8 +363,8 @@ def _close_other_conversation(holder: m1.Owned, state: str) -> None:
 
 _RAW_INSERT = (
     "INSERT INTO omnivia_chat_voice_sessions (workspace_id, voice_session_id, conversation_id, "
-    "branch_id, actor_id, state, playback, version, created_at_us, updated_at_us) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)"
+    "branch_id, actor_id, state, playback, turn, version, created_at_us, updated_at_us) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, 'idle', 1, ?, ?)"
 )
 
 
@@ -367,19 +389,22 @@ def _raw_session(
 
 def test_every_fact_moves_exactly_what_the_contract_names_from_every_reachable_point(seeded: m1.Owned) -> None:
     assert set(STATE_FACTS) | set(PLAYBACK_FACTS) == set(_fact_vocabulary())
-    assert {state for state, _ in PATHS} == set(STATES)
-    assert len(PATHS) == 25  # every reachable (state, playback) pair, not a chosen subset
-    for (state, playback) in PATHS:
+    assert {state for state, _, _ in PATHS} == set(STATES)
+    assert len(PATHS) == 42  # every reachable (state, playback, turn) point, not a chosen subset
+    for point in PATHS:
         for fact in (*STATE_FACTS, *PLAYBACK_FACTS):
-            session_id, version = _drive(seeded, state, playback)
+            session_id, version = _drive(seeded, *point)
             response = _report(seeded, session_id, fact, version)
-            expected = _expected(state, playback, fact)
+            expected = _expected(*point, fact)
             if expected is None:
                 _refused(response, "conflict")
-                assert _state(seeded, session_id) == (state, playback, version), (state, playback, fact)
+                assert _point(seeded, session_id) == point, (point, fact)
+                assert _state(seeded, session_id)[2] == version, (point, fact)
             else:
-                assert _completed(response) == (session_id, version + 1), (state, playback, fact)
-                assert _state(seeded, session_id)[:2] == expected, (state, playback, fact)
+                assert _completed(response) == (session_id, version + 1), (point, fact)
+                assert _point(seeded, session_id) == expected, (point, fact)
+                if expected[0] != "ended":  # the read Platform takes states the turn
+                    assert _read(seeded)["session"]["turn"] == expected[2], (point, fact)
             _end(seeded, session_id)
 
 
@@ -446,6 +471,66 @@ def test_a_waiting_transcript_can_be_discarded_or_read_beside(seeded: m1.Owned) 
     assert _state(seeded, session_id) == ("review", "speaking", version)
     _, version = _completed(_report(seeded, session_id, "transcript_discarded", version))
     assert _state(seeded, session_id) == ("ready", "speaking", version)
+
+
+def _count(holder: m1.Owned, table: str) -> int:
+    return int(holder.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+
+def test_a_press_while_a_reply_streams_captures_and_the_reply_settling_mid_capture_leaves_it_listening(
+    seeded: m1.Owned,
+) -> None:
+    """Owner decision B10 (c): Thinking takes a press, the reply's settle never ends or
+    disturbs the capture, and the dictated draft waits for an explicit Send."""
+    session_id, version = _drive(seeded, "thinking")
+    _, version = _completed(_report(seeded, session_id, "capture_started", version))
+    assert _point(seeded, session_id) == ("listening", "idle", "running")
+    _refused(_report(seeded, session_id, "turn_submitted", version), "conflict")  # a turn still runs
+    _, version = _completed(_report(seeded, session_id, "turn_settled", version))
+    # The reply settled mid-recording: the session records it and keeps capturing.
+    session = _read(seeded)["session"]
+    assert (session["state"], session["turn"], session["version"]) == ("listening", "idle", version)
+    save = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "commandId": _command_id("save"),
+        "workspaceId": WORKSPACE_ID,
+        "conversationId": CONVERSATION_ID,
+        "actorId": PRINCIPAL,
+        "mode": "normal",
+        "text": "the next message, dictated during the reply",
+        "attachmentReferences": [],
+        "contextReferences": [],
+    }
+    assert isinstance(_dispatch(seeded, "SaveDraft", save), SuccessResponseEnvelope)
+    messages = _count(seeded, "omnivia_chat_messages")
+    # Recording continues until the person stops it; then review waits for Send.
+    _, version = _completed(_report(seeded, session_id, "capture_stopped", version))
+    assert _point(seeded, session_id) == ("review", "idle", "idle")
+    assert _count(seeded, "omnivia_chat_messages") == messages  # no fact sends the draft
+    _, version = _completed(_report(seeded, session_id, "turn_submitted", version))
+    assert _point(seeded, session_id) == ("thinking", "idle", "running")
+
+
+def test_a_capture_stopped_before_the_reply_settles_waits_in_review_and_a_second_send_is_refused(
+    seeded: m1.Owned,
+) -> None:
+    """B10 (c): the review of a capture made during a turn holds while that turn runs."""
+    session_id, version = _drive(seeded, "thinking")
+    for fact in ("capture_started", "capture_stopped"):
+        _, version = _completed(_report(seeded, session_id, fact, version))
+    assert _point(seeded, session_id) == ("review", "idle", "running")
+    _refused(_report(seeded, session_id, "turn_submitted", version), "conflict")
+    assert _state(seeded, session_id) == ("review", "idle", version)
+    _, version = _completed(_report(seeded, session_id, "turn_settled", version))
+    assert _point(seeded, session_id) == ("review", "idle", "idle")  # the transcript still waits
+    _, version = _completed(_report(seeded, session_id, "turn_submitted", version))
+    assert _point(seeded, session_id) == ("thinking", "idle", "running")
+    # A discard while the turn runs shows Thinking again, never `ready` mid-turn.
+    for fact in ("capture_started", "capture_stopped", "transcript_discarded"):
+        _, version = _completed(_report(seeded, session_id, fact, version))
+    assert _point(seeded, session_id) == ("thinking", "idle", "running")
+    _, version = _completed(_report(seeded, session_id, "turn_settled", version))
+    assert _point(seeded, session_id) == ("ready", "idle", "idle")
 
 
 def test_a_stale_version_changes_nothing_and_a_replay_answers_from_the_settled_outcome(seeded: m1.Owned) -> None:
@@ -610,7 +695,7 @@ def test_a_session_never_moves_to_another_conversation_or_branch(seeded: m1.Owne
             "conflict",
         )
     assert _row(seeded, session_id) == (
-        "listening", "idle", None, None, version, CONVERSATION_ID, BRANCH_ID, PRINCIPAL,
+        "listening", "idle", None, None, version, CONVERSATION_ID, BRANCH_ID, PRINCIPAL, "idle",
     )
     assert _read(seeded, conversationId=OTHER_CONVERSATION) == {"found": False}
     for column, value in (("conversation_id", OTHER_CONVERSATION), ("branch_id", FORK_BRANCH), ("actor_id", "a-2")):
@@ -829,7 +914,7 @@ def test_0089_holds_identity_destination_and_lifecycle_and_no_audio(seeded: m1.O
     # transcript, device or path has a column to land in.
     assert columns == {
         "workspace_id", "voice_session_id", "conversation_id", "branch_id", "actor_id", "state",
-        "playback", "interruption", "failure", "version", "created_at_us", "updated_at_us",
+        "playback", "turn", "interruption", "failure", "version", "created_at_us", "updated_at_us",
     }
     triggers = {
         row[0]
@@ -841,12 +926,21 @@ def test_0089_holds_identity_destination_and_lifecycle_and_no_audio(seeded: m1.O
     for state, playback in (("listening", "idle"), ("connecting", "speaking")):
         with pytest.raises(sqlite3.IntegrityError, match="starts connecting"):
             _raw_session(seeded, "voice-born-wrong", state=state, playback=playback)
+    with _fenced(seeded), pytest.raises(sqlite3.IntegrityError, match="starts connecting"):
+        seeded.connection.execute(
+            _RAW_INSERT.replace("'idle', 1", "'running', 1"),
+            (WORKSPACE_ID, "voice-born-running", CONVERSATION_ID, BRANCH_ID, PRINCIPAL, "connecting", "idle",
+             BASE_US, BASE_US),
+        )
     _raw_session(seeded, "voice-raw")
     for statement, match in (
         ("UPDATE omnivia_chat_voice_sessions SET state = 'interrupted', version = 2", "CHECK"),
         ("UPDATE omnivia_chat_voice_sessions SET state = 'failed', failure = 'playback', version = 2", "CHECK"),
         ("UPDATE omnivia_chat_voice_sessions SET state = 'listening', playback = 'speaking', version = 2", "CHECK"),
         ("UPDATE omnivia_chat_voice_sessions SET state = 'ended', playback = 'paused', version = 2", "CHECK"),
+        ("UPDATE omnivia_chat_voice_sessions SET state = 'thinking', version = 2", "CHECK"),
+        ("UPDATE omnivia_chat_voice_sessions SET state = 'ready', turn = 'running', version = 2", "CHECK"),
+        ("UPDATE omnivia_chat_voice_sessions SET turn = 'streaming', version = 2", "CHECK"),
         ("UPDATE omnivia_chat_voice_sessions SET state = 'ready', version = 3", "advance by one"),
         ("DELETE FROM omnivia_chat_voice_sessions", "forbids DELETE"),
     ):
