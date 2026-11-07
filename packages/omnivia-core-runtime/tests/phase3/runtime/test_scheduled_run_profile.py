@@ -21,6 +21,7 @@ from omnivia_core_runtime.service.b2_pilot_budget import (
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
 from omnivia_core_runtime.service.b2_pilot_profile import b2_pilot_profile
 from omnivia_core_runtime.service.scheduled_run_profile import (
+    APPROVED_PROFILE_DIGESTS,
     DAY_US,
     REASON_ATTEMPTS_EXHAUSTED,
     REASON_CONCURRENCY,
@@ -30,11 +31,13 @@ from omnivia_core_runtime.service.scheduled_run_profile import (
     REASON_WINDOW_EXPIRED,
     SCHEDULED_RUN_PROFILE_ID,
     SCHEDULED_RUN_V1,
+    ProfileNotApproved,
     RunUsage,
     ScheduledRunProfile,
     admit_occurrence,
     catch_up_us,
     may_dispatch_attempt,
+    require_approved_profile,
 )
 
 COMPLETE = ScheduledRunProfile(runs_per_day=4, catch_up_window_ms=3_600_000)
@@ -93,6 +96,41 @@ def test_the_24_hour_window_the_daily_ceiling_counts_over_is_part_of_the_digest(
     monkeypatch.setattr(scheduled_run_profile, "DAY_US", DAY_US - 1)
     assert SCHEDULED_RUN_V1.digest() != proposal
     assert COMPLETE.digest() != complete
+
+
+def test_no_digest_is_approved_until_the_owner_sets_the_two_open_inputs() -> None:
+    # A12: the owner approves the ceilings before activation. With both inputs open there is no
+    # complete profile to approve, and Core invents no value for them to make one.
+    assert SCHEDULED_RUN_V1.open_owner_inputs() == ("runs_per_day", "catch_up_window_ms")
+    assert APPROVED_PROFILE_DIGESTS == frozenset()
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [SCHEDULED_RUN_V1, COMPLETE, replace(COMPLETE, run=replace(B2_PILOT_V1, generation_attempts=1))],
+    ids=["the-proposal", "a-complete-profile", "another-per-run-policy"],
+)
+def test_a_profile_whose_digest_is_not_approved_is_refused(profile: ScheduledRunProfile) -> None:
+    with pytest.raises(ProfileNotApproved, match=profile.digest()):
+        require_approved_profile(profile)
+
+
+def test_only_a_profile_with_an_approved_digest_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The approval is the literal digest, as the owner's will be, not one computed from the profile.
+    monkeypatch.setattr(scheduled_run_profile, "APPROVED_PROFILE_DIGESTS", frozenset({COMPLETE_DIGEST}))
+    require_approved_profile(COMPLETE)
+    require_approved_profile(ScheduledRunProfile(runs_per_day=4, catch_up_window_ms=3_600_000))
+    for changed in (
+        SCHEDULED_RUN_V1,
+        replace(COMPLETE, runs_per_day=5),
+        replace(COMPLETE, catch_up_window_ms=0),
+        replace(COMPLETE, run=replace(B2_PILOT_V1, generation_attempts=1)),
+    ):
+        with pytest.raises(ProfileNotApproved):
+            require_approved_profile(changed)
+    monkeypatch.setattr(scheduled_run_profile, "DAY_US", DAY_US - 1)  # the window was approved too
+    with pytest.raises(ProfileNotApproved):
+        require_approved_profile(COMPLETE)
 
 
 @pytest.mark.parametrize(

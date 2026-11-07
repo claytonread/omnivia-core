@@ -23,6 +23,12 @@ What happens at each limit is in the decision functions below, and stated in
 **Built, not switched on.** The dispatcher that calls :func:`admit_occurrence` is itself unwired
 (slice 8), and :func:`may_dispatch_attempt` has no caller until a run driver enforces B2's
 per-Run ceilings (B2 step 6).
+
+**Approved before it activates** (A12: "Clayton approves the proposed ceilings before
+activation"). An approval is a digest in :data:`APPROVED_PROFILE_DIGESTS`, and the dispatcher
+refuses to be built under a profile whose digest is not there (:func:`require_approved_profile`).
+The set is empty: with both owner inputs open there is no complete profile to approve, and none
+is invented here to fill it.
 """
 
 from __future__ import annotations
@@ -110,6 +116,27 @@ class ScheduledRunProfile:
 
 #: The proposal, as Core publishes it: B2's numbers, and both owner inputs open.
 SCHEDULED_RUN_V1: Final = ScheduledRunProfile()
+
+#: The profiles the owner has approved to activate, by digest. Empty: there is nothing complete
+#: to approve while both owner inputs are open, and Core invents no value for them. An approval
+#: is the owner's digest, added here as a literal in the change that records it. It is never
+#: computed from a profile, which would approve whatever profile it was given.
+APPROVED_PROFILE_DIGESTS: Final[frozenset[str]] = frozenset()
+
+
+class ProfileNotApproved(ValueError):
+    """A scheduled-run profile whose digest the owner has not approved, refused at activation."""
+
+
+def require_approved_profile(profile: ScheduledRunProfile) -> None:
+    """Refuse a profile whose digest is not in :data:`APPROVED_PROFILE_DIGESTS`.
+
+    R151.D15: "Unsupported profiles are refused". The digest names every ceiling, B2's per-Run
+    policy by its own digest, and the 24-hour window, so an approved digest approves exactly those.
+    """
+    digest = profile.digest()
+    if digest not in APPROVED_PROFILE_DIGESTS:
+        raise ProfileNotApproved(f"scheduled-run profile {digest} is not an approved digest")
 
 
 def catch_up_us(profile: ScheduledRunProfile, declared_us: int) -> int:

@@ -6,9 +6,10 @@ with `human` text provenance, into the Conversation chosen when the schedule was
 
 **Built, not switched on.** Nothing in production constructs a :class:`ScheduleDispatcher`
 or calls :meth:`ScheduleDispatcher.run_pass`: no poll, no `main.py` hook, no caller.
-Activation is slice 8, after B2 step 6 and the scheduled-run profile. `trigger.declare`
-imports only :func:`parse_schedule` and :func:`schedule_digest` from here, to refuse a
-schedule this dispatcher could not evaluate.
+Activation is slice 8, after B2 step 6 and the scheduled-run profile, and it is refused under a
+profile whose digest the owner has not approved (`ProfileNotApproved`, at construction): none is
+approved yet. `trigger.declare` imports only :func:`parse_schedule` and :func:`schedule_digest`
+from here, to refuse a schedule this dispatcher could not evaluate.
 
 **Choices A10 and A11 left to Core**, named here and in the trigger telemetry design note:
 
@@ -134,6 +135,7 @@ from omnivia_core_runtime.service.scheduled_run_profile import (
     ScheduledRunProfile,
     admit_occurrence,
     catch_up_us,
+    require_approved_profile,
 )
 from omnivia_core_runtime.storage.chat import (
     MAX_EDITABLE_PARTS_JSON_BYTES,
@@ -443,7 +445,8 @@ class ScheduleDispatcher:
     declaring principal's authority now, or `None` when it holds none. `on_time_us` is how
     late a pass may find an occurrence and still post it on time: the caller's own cadence,
     which slice 8 sets with the poll (1 Nov §13: no numeric limit is invented here).
-    `profile` is the scheduled-run profile every post is admitted under (A12).
+    `profile` is the scheduled-run profile every post is admitted under (A12). Building one
+    under a profile whose digest is not in `APPROVED_PROFILE_DIGESTS` raises `ProfileNotApproved`.
     """
 
     service: Any
@@ -453,6 +456,9 @@ class ScheduleDispatcher:
     current_session: Callable[[str], AuthenticatedSession | None]
     on_time_us: int
     profile: ScheduledRunProfile
+
+    def __post_init__(self) -> None:
+        require_approved_profile(self.profile)
 
     def run_pass(self) -> tuple[tuple[str, Exception], ...]:
         """Dispatch every current schedule once, and return each that failed, with its error.

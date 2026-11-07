@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import test_application_audit_idempotency_migration as m1
@@ -33,6 +34,7 @@ from omnivia_core_runtime.ownership.fencing import (
 )
 from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.ownership.lease import acquire_lease
+from omnivia_core_runtime.service import scheduled_run_profile
 from omnivia_core_runtime.service.application import (
     TRIGGER_FAMILY_PURPOSES,
     build_chat_application_dispatcher,
@@ -51,6 +53,7 @@ from omnivia_core_runtime.service.runtime_recovery import (
 from omnivia_core_runtime.service.runtime_scheduler import RuntimeScheduler
 from omnivia_core_runtime.service.scheduled_run_profile import (
     SCHEDULED_RUN_V1,
+    ProfileNotApproved,
     ScheduledRunProfile,
 )
 from omnivia_core_runtime.service.trigger_dispatch import (
@@ -385,20 +388,24 @@ class Workspace:
         chat: Callable[[Any], Any] | None = None,
         profile: ScheduledRunProfile = PROFILE,
     ) -> ScheduleDispatcher:
-        return ScheduleDispatcher(
-            service=holder or self.holder,
-            workspace_id=WS,
-            clock=self.clock,
-            chat=chat or (lambda resolve: self.chat(resolve, holder=holder)),
-            current_session=session
-            or (
-                lambda principal: chat_family_session(
-                    principal_id=principal, installation_id=INSTALLATION_ID, workspace_id=WS
-                )
-            ),
-            on_time_us=ON_TIME_US,
-            profile=profile,
-        )
+        # The owner has approved no profile (A12), so the test approves the one it builds under,
+        # for this construction only.
+        approved = frozenset({profile.digest()})
+        with patch.object(scheduled_run_profile, "APPROVED_PROFILE_DIGESTS", approved):
+            return ScheduleDispatcher(
+                service=holder or self.holder,
+                workspace_id=WS,
+                clock=self.clock,
+                chat=chat or (lambda resolve: self.chat(resolve, holder=holder)),
+                current_session=session
+                or (
+                    lambda principal: chat_family_session(
+                        principal_id=principal, installation_id=INSTALLATION_ID, workspace_id=WS
+                    )
+                ),
+                on_time_us=ON_TIME_US,
+                profile=profile,
+            )
 
     def at(self, moment: datetime) -> None:
         self.clock.set_wall_time(moment)
@@ -813,6 +820,31 @@ def test_a_schedule_s_catch_up_window_counts_only_up_to_the_profile_ceiling(ws: 
     ws.dispatcher(profile=replace(PROFILE, catch_up_window_ms=3_600_000)).run_pass()
     assert ws.posted() == []
     assert ws.records() == [("missed", us(D1), us(D1), 1, None)]
+
+
+def test_the_dispatcher_is_not_built_under_a_profile_whose_digest_is_not_approved() -> None:
+    """A12: the owner approves the ceilings before activation, and none is approved yet."""
+
+    def build(profile: ScheduledRunProfile) -> ScheduleDispatcher:
+        return ScheduleDispatcher(
+            service=None,
+            workspace_id=WS,
+            clock=FakeClock(),
+            chat=lambda _resolve: None,
+            current_session=lambda _principal: None,
+            on_time_us=ON_TIME_US,
+            profile=profile,
+        )
+
+    for profile in (SCHEDULED_RUN_V1, PROFILE):
+        with pytest.raises(ProfileNotApproved, match=profile.digest()):
+            build(profile)
+    # The same construction, with only the approval changed, is built; approving one digest
+    # approves no other.
+    with patch.object(scheduled_run_profile, "APPROVED_PROFILE_DIGESTS", frozenset({PROFILE.digest()})):
+        assert build(PROFILE).profile is PROFILE
+        with pytest.raises(ProfileNotApproved):
+            build(SCHEDULED_RUN_V1)
 
 
 # --- slice 6: cancellation ----------------------------------------------------------------
