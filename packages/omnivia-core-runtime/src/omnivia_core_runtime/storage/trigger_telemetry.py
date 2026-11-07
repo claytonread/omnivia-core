@@ -79,6 +79,7 @@ __all__ = [
     "TriggerTelemetryWriter",
     "WaitSignalObservation",
     "WaitSignalTelemetry",
+    "count_posted_occurrences",
     "list_current_schedules",
     "list_workflow_trigger_telemetry",
     "read_accepted_trigger_observation",
@@ -1117,6 +1118,24 @@ def read_schedule_progress(
         handled_through_us=max(handled) if handled else None,
         last_written_at_us=max(written) if written else None,
     )
+
+
+def count_posted_occurrences(
+    connection: sqlite3.Connection, *, workspace_id: str, since_us: int
+) -> int:
+    """How many occurrences the schedule dispatcher posted in this workspace after `since_us`."""
+    row = connection.execute(
+        f"SELECT COUNT(*) FROM {_OBSERVATIONS} WHERE workspace_id = ? "
+        "AND delivery_status = 'accepted' AND substr(idempotency_key, 1, ?) = ? "
+        "AND observed_at_us > ?",
+        (
+            workspace_id,
+            len(SCHEDULE_OCCURRENCE_KEY_PREFIX),
+            SCHEDULE_OCCURRENCE_KEY_PREFIX,
+            since_us,
+        ),
+    ).fetchone()
+    return int(row[0])
 
 
 def read_latest_accepted_view(

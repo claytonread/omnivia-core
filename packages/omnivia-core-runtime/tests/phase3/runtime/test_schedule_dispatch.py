@@ -49,6 +49,10 @@ from omnivia_core_runtime.service.runtime_recovery import (
     recover_runtime_startup,
 )
 from omnivia_core_runtime.service.runtime_scheduler import RuntimeScheduler
+from omnivia_core_runtime.service.scheduled_run_profile import (
+    SCHEDULED_RUN_V1,
+    ScheduledRunProfile,
+)
 from omnivia_core_runtime.service.trigger_dispatch import (
     ScheduleDispatcher,
     ScheduleInvalid,
@@ -92,6 +96,9 @@ SCHEDULES = "omnivia_runtime_trigger_schedules"
 RECORDS = "omnivia_runtime_trigger_dispatch_records"
 OBSERVATIONS = "omnivia_runtime_trigger_observations"
 ON_TIME_US = 60_000_000
+#: A complete profile for these tests only: its two owner inputs set wide enough to bound
+#: nothing here. The proposal itself leaves both open (`SCHEDULED_RUN_V1`).
+PROFILE = ScheduledRunProfile(runs_per_day=1_000, catch_up_window_ms=86_400_000)
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 #: Sydney is on AEDT (+11) in November: 09:00 local is 22:00 UTC the day before.
 DECLARED = datetime(2026, 11, 6, 12, 0, tzinfo=UTC)
@@ -376,6 +383,7 @@ class Workspace:
         holder: m1.Owned | None = None,
         session: Callable[[str], Any] | None = None,
         chat: Callable[[Any], Any] | None = None,
+        profile: ScheduledRunProfile = PROFILE,
     ) -> ScheduleDispatcher:
         return ScheduleDispatcher(
             service=holder or self.holder,
@@ -389,6 +397,7 @@ class Workspace:
                 )
             ),
             on_time_us=ON_TIME_US,
+            profile=profile,
         )
 
     def at(self, moment: datetime) -> None:
@@ -712,6 +721,76 @@ def test_a_catch_up_outside_its_window_is_missed(ws: Workspace) -> None:
     assert isinstance(ws.declare(spec(catch_up_window_ms=3_600_000)), SuccessResponseEnvelope)
     ws.at(D1 + timedelta(hours=2))
     ws.dispatcher().run_pass()
+    assert ws.posted() == []
+    assert ws.records() == [("missed", us(D1), us(D1), 1, None)]
+
+
+# --- A12: the scheduled-run profile at each of its limits -----------------------------------
+
+
+def _end_run(workspace: Workspace, due: datetime) -> None:
+    """The occurrence's turn is claimed and its Run ends: its exposure is over."""
+    (run,) = workspace.rows(
+        f"SELECT run_id FROM {OBSERVATIONS} WHERE occurred_at_us = ? AND run_id IS NOT NULL", us(due)
+    )[0]
+    _claim(workspace, workspace.holder, due)
+    with fenced_transaction(
+        workspace.connection, workspace.holder.identity, workspace_id=WS,
+        fencing_generation=workspace.holder.generation,
+    ):
+        assert record_run_terminal(
+            workspace.connection, workspace_id=WS, run_id=run, attempt_id=f"{_key(workspace, due)}.att1",
+            terminal_state="succeeded", now_us=us(workspace.clock.wall_time()),
+        )
+
+
+def test_an_incomplete_profile_posts_and_records_nothing_and_the_occurrence_is_missed(
+    declared: Workspace,
+) -> None:
+    declared.at(D1 + timedelta(seconds=5))
+    declared.dispatcher(profile=SCHEDULED_RUN_V1).run_pass()
+    assert declared.posted() == [] and declared.observations() == [] and declared.records() == []
+
+    declared.at(D1 + timedelta(hours=2))  # too late to post: the missed rule records it
+    declared.dispatcher(profile=SCHEDULED_RUN_V1).run_pass()
+    assert declared.posted() == []
+    assert declared.records() == [("missed", us(D1), us(D1), 1, None)]
+
+
+def test_the_daily_ceiling_withholds_the_next_post_until_24_hours_have_passed(ws: Workspace) -> None:
+    assert isinstance(ws.declare(spec(rrule="FREQ=DAILY;BYHOUR=9,10;BYMINUTE=0")), SuccessResponseEnvelope)
+    one_a_day = replace(PROFILE, runs_per_day=1)
+    ws.at(D1 + timedelta(seconds=5))
+    ws.dispatcher(profile=one_a_day).run_pass()
+    _end_run(ws, D1)  # so the slot is free and only the daily ceiling can hold the 10:00 post
+
+    ten = D1 + timedelta(hours=1)
+    ws.at(ten + timedelta(seconds=5))
+    ws.dispatcher(profile=one_a_day).run_pass()
+    assert len(ws.posted()) == 1 and ws.records() == []  # withheld, nothing recorded yet
+    ws.at(ten + timedelta(minutes=30))
+    ws.dispatcher(profile=one_a_day).run_pass()
+    assert ws.records() == [("missed", us(ten), us(ten), 1, None)]  # never caught up
+
+    ws.at(D1 + DAY + timedelta(seconds=6))  # the first post is now more than 24 hours old
+    ws.dispatcher(profile=one_a_day).run_pass()
+    assert len(ws.posted()) == 2
+    assert ws.observations()[-1] == (us(D1 + DAY), "accepted", None, 1, 1)
+
+
+def test_one_execution_slot_holds_another_schedule_s_occurrence(declared: Workspace) -> None:
+    assert isinstance(declared.declare(trigger_id="evening-brief"), SuccessResponseEnvelope)
+    declared.at(D1 + timedelta(seconds=5))
+    declared.dispatcher().run_pass()  # `evening-brief` sorts first, posts, and holds the slot
+
+    assert len(declared.posted()) == 1
+    assert declared.observations() == [(us(D1), "dead_lettered", "automation_concurrency", 0, 0)]
+
+
+def test_a_schedule_s_catch_up_window_counts_only_up_to_the_profile_ceiling(ws: Workspace) -> None:
+    assert isinstance(ws.declare(spec(catch_up_window_ms=3 * 3_600_000)), SuccessResponseEnvelope)
+    ws.at(D1 + timedelta(hours=2))  # inside the declared 3 hours, past the profile's 1 hour
+    ws.dispatcher(profile=replace(PROFILE, catch_up_window_ms=3_600_000)).run_pass()
     assert ws.posted() == []
     assert ws.records() == [("missed", us(D1), us(D1), 1, None)]
 
