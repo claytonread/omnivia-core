@@ -1448,6 +1448,9 @@ def validate_effect_intent(
     _validate_idempotency_key(intent.idempotency_key, f"{label}.idempotency_key")
     _validate_content_checksum(intent.request_digest, f"{label}.request_digest")
     _parse_timestamp(intent.declared_at, f"{label}.declared_at")
+    # A governed action's resolved target; a legacy or non-action intent states none.
+    if intent.target_key is not None:
+        _validate_identifier(intent.target_key, f"{label}.target_key")
 
     issued = _require_sequence(grants, "grants", _MAX_GRANTS)
     by_id: dict[str, CapabilityGrant] = {}

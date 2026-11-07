@@ -64,10 +64,16 @@ stored before it appends anything, so a decision that disagrees with its own req
 inserts nothing at all.
 
 An action approval (0092) is bound in its request to one declared intent, its exact
-request digest and its resolved target, and is decided only through
+request digest and the target that intent declared, and is decided only through
 :func:`record_broker_decision`: under B1 the native broker owns the decision, and a
 verifier the B1-0 gate builds proves the attestation. A new action approval is refused
-while an effect of the same kind on the same target is unresolved or branched.
+while any intent of the same kind on the same target is unresolved or branched.
+
+An action intent declares its resolved target (`EffectIntent.target_key`) in 0092's
+own table, not in a column of 0023's: a workspace stopped before 0092 declares and
+reads exactly as before, so every target read first asks `sqlite_master` whether the
+table is there -- the presence check `storage.governed` already makes for its later
+tables -- and an intent with no target row is a legacy one that states none.
 
 Two limits of accepted v1 are worth stating rather than papering over. It records no
 requester identity, so this module stores none. And it gives an `Approval` no field
@@ -170,6 +176,9 @@ _BUDGET_SNAPSHOT_COLUMNS: Final = (
     "budget_snapshot_id, run_id, revision, pinned_at_us, snapshot_json, "
     "snapshot_digest, snapshot_byte_length"
 )
+
+#: 0092's table of the resolved target an action intent declares. Absent before 0092.
+_INTENT_TARGETS: Final = "omnivia_runtime_effect_intent_targets"
 
 _CAPABILITY_GRANT_COLUMNS: Final = (
     "capability_grant_id, run_id, policy_snapshot_id, granted_at_us, grant_json, "
@@ -962,10 +971,24 @@ class RuntimeWriter:
 
         "A new approval alone does not resolve the duplicate-effect risk" (4 Nov D6), and
         a fresh model re-proposal carries no link to the one before it. So the rule is
-        keyed on what the effect *is* -- its `effect_kind` and its resolved target --
-        across the workspace: while any bound intent of that kind on that target has a
+        keyed on what the effect *is* -- its `effect_kind` and its declared target --
+        across the workspace: while any other intent of that kind on that target has a
         head that is not settled (still predeclared, issued `unknown`, or branched), no
-        new approval for it is admitted (packet N5; refuse rather than disclose).
+        new approval for it is admitted (packet N5; refuse rather than disclose). Every
+        such intent counts, bound or not: an intent issued without ever being bound is
+        the same effect in the world as one that was.
+
+        A denied approval leaves its intent predeclared, so it keeps blocking here until
+        that intent is settled; slice 5 appends its `not_committed`, not this slice.
+
+        The read and the binding insert after it share the request's one fenced
+        transaction (`BEGIN IMMEDIATE` on the service-owned connection, which holds
+        the database in exclusive locking mode), so no other writer can declare, issue
+        or bind between them; there is no second connection to race.
+
+        The approval must state the very target its intent declared, and an intent that
+        declared none (a legacy or non-action intent) is never bound; 0092's trigger
+        holds both again for any writer.
         """
         intent = read_effect_intent(
             self.connection,
@@ -977,15 +1000,31 @@ class RuntimeWriter:
                 f"effect intent {approval.effect_intent_id!r} is not declared in this "
                 "workspace; an approval is bound only to a declared intent"
             )
+        if intent.target_key is None:
+            raise StorageError(
+                f"effect intent {intent.effect_intent_id!r} declares no target; only an "
+                "action intent, which declares its resolved target, is bound"
+            )
+        if approval.target_key != intent.target_key:
+            raise StorageError(
+                f"approval {approval.approval_id!r} names a target other than the one "
+                f"effect intent {intent.effect_intent_id!r} declared"
+            )
         same_effect = [
             str(row[0])
             for row in self.connection.execute(
-                "SELECT b.effect_intent_id FROM omnivia_runtime_approval_intents b "
+                f"SELECT t.effect_intent_id FROM {_INTENT_TARGETS} t "
                 "JOIN omnivia_runtime_effect_intents i "
-                "ON i.workspace_id = b.workspace_id "
-                "AND i.effect_intent_id = b.effect_intent_id "
-                "WHERE b.workspace_id = ? AND b.target_key = ? AND i.effect_kind = ?",
-                (self.workspace_id, approval.target_key, intent.effect_kind),
+                "ON i.workspace_id = t.workspace_id "
+                "AND i.effect_intent_id = t.effect_intent_id "
+                "WHERE t.workspace_id = ? AND t.target_key = ? AND i.effect_kind = ? "
+                "AND t.effect_intent_id <> ?",
+                (
+                    self.workspace_id,
+                    intent.target_key,
+                    intent.effect_kind,
+                    intent.effect_intent_id,
+                ),
             )
         ]
         heads = read_effect_heads(
@@ -1205,7 +1244,8 @@ class RuntimeWriter:
         0023 refuses an intent unless its run is running, its attempt is open and
         its grant was issued to the same run. Whether that grant grants this
         capability is the contract validator's, checked here against the stored
-        grant before the statement is issued.
+        grant before the statement is issued. An action intent's resolved target lands
+        in 0092's table in the same transaction.
         """
         grant = read_capability_grant(
             self.connection,
@@ -1218,6 +1258,13 @@ class RuntimeWriter:
             workspace_id=self.workspace_id,
             grants=() if grant is None else (grant.grant,),
         )
+        if intent.target_key is not None and not _declares_intent_targets(
+            self.connection
+        ):
+            raise StorageError(
+                "this workspace predates 0092 and stores no intent target; an action "
+                "intent is declared only once it can be stored whole"
+            )
         self.connection.execute(
             "INSERT INTO omnivia_runtime_effect_intents "
             "(workspace_id, effect_intent_id, run_id, run_step_id, attempt_id, "
@@ -1237,6 +1284,12 @@ class RuntimeWriter:
                 _instant_us(intent.declared_at),
             ),
         )
+        if intent.target_key is not None:
+            self.connection.execute(
+                f"INSERT INTO {_INTENT_TARGETS} "
+                "(workspace_id, effect_intent_id, target_key) VALUES (?, ?, ?)",
+                (self.workspace_id, intent.effect_intent_id, intent.target_key),
+            )
 
     def _issue_effect(
         self,
@@ -2752,12 +2805,24 @@ def read_run_capability_grants(
 def read_effect_intent(
     connection: sqlite3.Connection, *, workspace_id: str, effect_intent_id: str
 ) -> EffectIntent | None:
-    """One declared effect intent, or `None` when this workspace declared no such one."""
+    """One declared effect intent, or `None` when this workspace declared no such one.
+
+    Its target is read from 0092's table when the workspace has it; before 0092, and
+    for an intent that declared none, `target_key` is `None`.
+    """
+    target = (
+        f"(SELECT t.target_key FROM {_INTENT_TARGETS} t "
+        "WHERE t.workspace_id = i.workspace_id "
+        "AND t.effect_intent_id = i.effect_intent_id)"
+        if _declares_intent_targets(connection)
+        else "NULL"
+    )
     row = connection.execute(
-        "SELECT effect_intent_id, run_id, run_step_id, attempt_id, capability_id, "
-        "capability_grant_id, effect_kind, idempotency_key, request_digest, "
-        "declared_at_us FROM omnivia_runtime_effect_intents "
-        "WHERE workspace_id = ? AND effect_intent_id = ?",
+        "SELECT i.effect_intent_id, i.run_id, i.run_step_id, i.attempt_id, "
+        "i.capability_id, i.capability_grant_id, i.effect_kind, i.idempotency_key, "
+        f"i.request_digest, i.declared_at_us, {target} "
+        "FROM omnivia_runtime_effect_intents i "
+        "WHERE i.workspace_id = ? AND i.effect_intent_id = ?",
         (workspace_id, effect_intent_id),
     ).fetchone()
     if row is None:
@@ -2774,6 +2839,18 @@ def read_effect_intent(
         idempotency_key=str(row[7]),
         request_digest=str(row[8]),
         declared_at=_timestamp(int(row[9])),
+        target_key=None if row[10] is None else str(row[10]),
+    )
+
+
+def _declares_intent_targets(connection: sqlite3.Connection) -> bool:
+    """Whether this workspace has 0092's intent-target table (one stopped before has not)."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (_INTENT_TARGETS,),
+        ).fetchone()
+        is not None
     )
 
 

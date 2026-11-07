@@ -6,7 +6,9 @@ its resolved target; one intent is bound at most once. Under B1 the native broke
 the decision: a bound approval is decided only through `record_broker_decision`, which
 records the broker-attested principal and refuses a decision about any other action.
 A new approval waits while an effect of the same kind on the same target is unresolved
-(N5). And the records, read back, drive the gateway: approved through the broker
+(N5): any intent of that kind declaring that target, bound or not. An action intent
+declares its resolved target, and an approval binds only that very target, so a legacy
+intent that declared none is never bound. And the records, read back, drive the gateway: approved through the broker
 authorizes, a denial authorizes nothing and leaves the intent predeclared.
 """
 
@@ -23,6 +25,7 @@ import pytest
 import test_application_audit_idempotency_migration as m1
 import test_rt102_agent_runtime_migration as m18
 import test_rt203_approval_capability_grant_repository as r203
+import test_rt203_effect_guards_migration as m90
 import test_rt203_effect_ledger_writer as l2a
 from omnivia_core_runtime.service.capability_gateway import (
     ActionProposal,
@@ -50,6 +53,10 @@ from omnivia_core_runtime.storage.migrations import (
     load_migrations,
     materialise_phase0_baseline,
 )
+from omnivia_core_runtime.storage.runtime_effect_head import (
+    EFFECT_HEAD_BRANCHED,
+    read_effect_head,
+)
 
 from omnivia_core.contracts.v1 import Approval
 
@@ -63,6 +70,8 @@ OTHER_DIGEST = "sha256:" + "e" * 64
 TARGET = "memory-store:local"
 BINDINGS = "omnivia_runtime_approval_intents"
 BROKER = "omnivia_runtime_approval_broker_decisions"
+TARGETS = "omnivia_runtime_effect_intent_targets"
+OTHER_TARGET = "memory-store:other"
 
 guarded = l2a.guarded
 iid = l2a.iid
@@ -80,10 +89,15 @@ def owned(tmp_path: Path) -> Iterator[m1.Owned]:
 
 @pytest.fixture
 def seeded(owned: m1.Owned) -> m1.Owned:
-    """A running run with an open attempt and a grant, and intent 1 declared."""
+    """A running run with an open attempt and a grant, and action intent 1 declared."""
     l2a.seed(owned)
-    l2a.declare(owned, 1)
+    declare(owned, 1)
     return owned
+
+
+def declare(holder: m1.Owned, n: int, target: str = TARGET) -> None:
+    """Declare action intent `n`, with the target Core resolved for it."""
+    l2a.declare(holder, n, target_key=target)
 
 
 def wait_id(n: int) -> str:
@@ -182,9 +196,9 @@ def test_0092_is_applied_and_recorded_exactly(owned: m1.Owned) -> None:
     assert applied_migrations(owned.connection)[MIGRATION_VERSION] == found[0].checksum
 
 
-@pytest.mark.parametrize("table", [BINDINGS, BROKER])
+@pytest.mark.parametrize("table", [TARGETS, BINDINGS, BROKER])
 @pytest.mark.parametrize("statement", ["UPDATE {} SET workspace_id = workspace_id", "DELETE FROM {}"])
-def test_both_tables_are_append_only_even_for_the_owner(
+def test_every_0092_table_is_append_only_even_for_the_owner(
     seeded: m1.Owned, table: str, statement: str
 ) -> None:
     ask(seeded)
@@ -221,7 +235,7 @@ def test_an_intent_is_bound_to_at_most_one_approval(seeded: m1.Owned) -> None:
 def test_a_binding_lands_only_before_its_approval_is_decided(seeded: m1.Owned) -> None:
     ask(seeded)
     broker_decides(seeded, broker_decision())
-    l2a.declare(seeded, 2)
+    declare(seeded, 2)
     with pytest.raises(sqlite3.IntegrityError, match="before it is decided"), guarded(seeded):
         l2a.insert(
             seeded,
@@ -363,8 +377,8 @@ def test_an_unverified_attestation_records_nothing(seeded: m1.Owned, answer: obj
 def test_one_broker_decision_decides_one_approval(seeded: m1.Owned) -> None:
     ask(seeded)
     broker_decides(seeded, broker_decision())
-    l2a.declare(seeded, 2)
-    ask(seeded, 2, target_key="memory-store:other")
+    declare(seeded, 2, OTHER_TARGET)
+    ask(seeded, 2, target_key=OTHER_TARGET)
     with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
         broker_decides(
             seeded,
@@ -377,7 +391,7 @@ def test_one_broker_decision_decides_one_approval(seeded: m1.Owned) -> None:
 
 
 def second_ask(holder: m1.Owned, **overrides: Any) -> None:
-    l2a.declare(holder, 2)
+    declare(holder, 2, overrides.get("target_key", TARGET))
     ask(holder, 2, **overrides)
 
 
@@ -416,8 +430,128 @@ def test_a_new_approval_is_admitted_once_the_same_effect_settles(
 
 def test_another_target_is_another_effect(seeded: m1.Owned) -> None:
     ask(seeded)
-    second_ask(seeded, target_key="memory-store:other")
-    assert stored(seeded, 2) == approval(2, target_key="memory-store:other")
+    second_ask(seeded, target_key=OTHER_TARGET)
+    assert stored(seeded, 2) == approval(2, target_key=OTHER_TARGET)
+
+
+@pytest.mark.parametrize("issued", [False, True], ids=["predeclared", "issued"])
+def test_an_intent_never_bound_to_an_approval_still_blocks_the_same_effect(
+    seeded: m1.Owned, issued: bool
+) -> None:
+    """Intent 1 was never approved, yet it is the same effect in the world as 2."""
+    if issued:
+        l2a.issue(seeded, 1)
+    assert count(seeded, BINDINGS) == 0
+    with pytest.raises(StorageError, match="unresolved or branched"):
+        second_ask(seeded)
+    assert stored(seeded, 2) is None
+
+
+def test_a_new_approval_waits_while_the_same_effect_is_branched(seeded: m1.Owned) -> None:
+    l2a.issue(seeded, 1)
+    m90.raw_settlement(seeded, 1, "stray-0001", "unknown")
+    head = read_effect_head(
+        seeded.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(1)
+    )
+    assert head.resolution == EFFECT_HEAD_BRANCHED
+    with pytest.raises(StorageError, match="unresolved or branched"):
+        second_ask(seeded)
+    assert stored(seeded, 2) is None
+
+
+# --- the declared target ---------------------------------------------------------------
+
+
+def plain_approval_bound_raw(holder: m1.Owned, n: int, target: str) -> None:
+    """Any writer's binding of a plain approval to intent `n`, around the writer."""
+    request_approval(
+        holder.connection,
+        holder.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=holder.generation,
+        approval=r203.approval(),
+    )
+    with guarded(holder):
+        l2a.insert(
+            holder,
+            BINDINGS,
+            {
+                "workspace_id": WORKSPACE_ID,
+                "approval_id": r203.APPROVAL_ID,
+                "effect_intent_id": iid(n),
+                "request_digest": DIGEST,
+                "target_key": target,
+            },
+        )
+
+
+def test_an_action_intent_reads_back_with_its_declared_target(seeded: m1.Owned) -> None:
+    l2a.declare(seeded, 2)
+    assert read_effect_intent(
+        seeded.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(1)
+    ) == l2a.intent(1, target_key=TARGET)
+    assert read_effect_intent(
+        seeded.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(2)
+    ) == l2a.intent(2)
+    assert count(seeded, TARGETS) == 1
+
+
+def test_an_intent_target_lands_only_in_the_fenced_owners_workspace(
+    seeded: m1.Owned,
+) -> None:
+    l2a.declare(seeded, 2)
+    row = {"workspace_id": WORKSPACE_ID, "effect_intent_id": iid(2), "target_key": TARGET}
+    with guarded(seeded), pytest.raises(sqlite3.IntegrityError, match="unguarded INSERT"):
+        l2a.insert(seeded, TARGETS, {**row, "workspace_id": "ws-another-0001"})
+    with guarded(seeded):
+        l2a.insert(seeded, TARGETS, row)
+    assert count(seeded, TARGETS) == 2
+
+
+def test_an_intent_that_declared_no_target_is_never_bound(seeded: m1.Owned) -> None:
+    """A legacy or non-action intent states no target, so no approval confirms one."""
+    l2a.declare(seeded, 2)
+    with pytest.raises(StorageError, match="declares no target"):
+        ask(seeded, 2)
+    assert stored(seeded, 2) is None
+    with pytest.raises(sqlite3.IntegrityError, match="declared target of its intent"):
+        plain_approval_bound_raw(seeded, 2, TARGET)
+
+
+def test_an_approval_binds_only_the_target_its_intent_declared(seeded: m1.Owned) -> None:
+    with pytest.raises(StorageError, match="names a target other than"):
+        ask(seeded, target_key=OTHER_TARGET)
+    assert stored(seeded) is None
+    with pytest.raises(sqlite3.IntegrityError, match="declared target of its intent"):
+        plain_approval_bound_raw(seeded, 1, OTHER_TARGET)
+    assert count(seeded, BINDINGS) == 0
+
+
+def test_a_workspace_stopped_before_0092_declares_and_reads_as_before(
+    tmp_path: Path,
+) -> None:
+    """Shared code over a 0091 workspace: a legacy intent works, a target is refused."""
+    path = tmp_path / "at-0091.sqlite"
+    materialise_phase0_baseline(path)
+    with m1.migration_catalogue_through(MIGRATION_VERSION - 1):
+        m1.bootstrap_and_migrate(path)
+        holder = m1.take_ownership(path)
+        try:
+            l2a.seed(holder)
+            l2a.declare(holder, 1)
+            assert read_effect_intent(
+                holder.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(1)
+            ) == l2a.intent(1)
+            with pytest.raises(StorageError, match="predates 0092"):
+                declare(holder, 2)
+            assert (
+                read_effect_intent(
+                    holder.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(2)
+                )
+                is None
+            )
+        finally:
+            holder.connection.close()
 
 
 # --- the stored records drive the gateway ----------------------------------------------

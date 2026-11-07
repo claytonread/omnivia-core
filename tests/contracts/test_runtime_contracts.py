@@ -26,6 +26,7 @@ from omnivia_core.contracts.v1.generated import (
     Approval,
     Attempt,
     BudgetSnapshot,
+    ContractDecodeError,
     ExternalReference,
     JobControl,
     PolicySnapshot,
@@ -686,6 +687,27 @@ def test_a_grants_context_may_not_carry_one_grant_id_twice() -> None:
     runtime.validate_effect_intent(run.effect_intents[0], **scope, grants=(grant,))
     with pytest.raises(ContractSemanticError, match="appears more than once"):
         runtime.validate_effect_intent(run.effect_intents[0], **scope, grants=(grant, grant))
+
+
+def test_an_effect_intent_carries_its_resolved_target_and_a_legacy_one_omits_it() -> None:
+    """A governed action's intent names the target Core resolved; older intents name none."""
+    run = _run()
+    grant = run.capability_grants[0]
+    scope: dict[str, Any] = {"run_id": RUN_ID, "workspace_id": WORKSPACE, "grants": (grant,)}
+    legacy = run.effect_intents[0]
+    assert legacy.target_key is None and "target_key" not in legacy.to_wire()
+    runtime.validate_effect_intent(legacy, **scope)
+
+    targeted = dataclasses.replace(legacy, target_key="task-list:local")
+    assert type(legacy).from_wire(targeted.to_wire()) == targeted
+    runtime.validate_effect_intent(targeted, **scope)
+
+    with pytest.raises(ContractSemanticError, match=r"effect_intent\.target_key"):
+        runtime.validate_effect_intent(
+            dataclasses.replace(legacy, target_key="not a target"), **scope
+        )
+    with pytest.raises(ContractDecodeError, match="null is not a valid value"):
+        type(legacy).from_wire({**legacy.to_wire(), "target_key": None})
 
 
 def test_an_effect_may_not_name_a_grant_this_run_never_held() -> None:

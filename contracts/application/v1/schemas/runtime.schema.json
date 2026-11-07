@@ -642,6 +642,10 @@
         "declared_at": {
           "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Timestamp",
           "description": "When this intent was declared. No receipt or settlement for this effect may precede it."
+        },
+        "target_key": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Identifier",
+          "description": "The resolved target for a governed action; existing non-action/legacy intents may omit it."
         }
       },
       "required": [

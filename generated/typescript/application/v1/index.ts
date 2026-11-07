@@ -6731,6 +6731,10 @@ export interface EffectIntent {
    * When this intent was declared. No receipt or settlement for this effect may precede it.
    */
   readonly declared_at: Timestamp;
+  /**
+   * The resolved target for a governed action; existing non-action/legacy intents may omit it.
+   */
+  readonly target_key?: Identifier;
 }
 
 /**

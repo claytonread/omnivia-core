@@ -11483,6 +11483,7 @@ class EffectIntent:
     idempotency_key: IdempotencyKey
     request_digest: ContentChecksum
     declared_at: Timestamp
+    target_key: Identifier | None = None
 
     def to_wire(self) -> dict[str, Any]:
         """Render this value as a JSON-compatible mapping.
@@ -11502,6 +11503,8 @@ class EffectIntent:
         wire["idempotency_key"] = self.idempotency_key
         wire["request_digest"] = self.request_digest
         wire["declared_at"] = self.declared_at
+        if self.target_key is not None:
+            wire["target_key"] = self.target_key
         return wire
 
     @classmethod
@@ -11553,6 +11556,14 @@ class EffectIntent:
             _require_field(mapping, "declared_at", path),
             f"{path}.declared_at",
         )
+        field_target_key: Identifier | None = None
+        if "target_key" in mapping:
+            raw_target_key = mapping["target_key"]
+            if raw_target_key is None:
+                raise ContractDecodeError(
+                    f"{path}.target_key: null is not a valid value"
+                )
+            field_target_key = _decode_str(raw_target_key, f"{path}.target_key")
         return cls(
             workspace_id=field_workspace_id,
             effect_intent_id=field_effect_intent_id,
@@ -11565,6 +11576,7 @@ class EffectIntent:
             idempotency_key=field_idempotency_key,
             request_digest=field_request_digest,
             declared_at=field_declared_at,
+            target_key=field_target_key,
         )
 
 
