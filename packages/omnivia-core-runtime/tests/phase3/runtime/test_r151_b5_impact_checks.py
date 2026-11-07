@@ -128,6 +128,48 @@ def test_b5_1_a_result_arriving_after_a_stop_changes_nothing_the_stop_settled(
     assert remaining_tokens(B2_PILOT_V1, state) is None
 
 
+@pytest.mark.parametrize(
+    "late",
+    [
+        {"eventType": "finish", "finishReason": "stop"},
+        {
+            "eventType": "error", "errorCode": "timeout", "retryable": False,
+            "statusClass": "timeout", "safeMessage": "provider timed out safely",
+        },
+    ],
+    ids=["finish", "error"],
+)
+def test_b5_1_a_terminal_event_after_a_stop_does_not_deny_the_outstanding_call(
+    seeded: Any, late: dict[str, Any]  # noqa: F811
+) -> None:
+    """A buffered `finish` or `error` behind the stop: the terminal boundary must not run.
+
+    Its denial of unsettled calls ran before the job-terminal refusal, so the stopped call
+    moved from `proposed` to `denied`, with its step and ledger, under the cancelled turn.
+    """
+    at_stop: dict[str, Any] = {}
+
+    def script(request: Any) -> Iterator[dict[str, Any]]:
+        yield wire(request, 0, "stream-start")
+        yield wire(request, 1, "text-delta", delta="working", partId="part-1", stepId="step-0")
+        yield _call(request, 2)
+        stop_generation(seeded)
+        at_stop.update(_settled_rows(seeded))
+        fields = dict(late)
+        yield wire(request, 3, str(fields.pop("eventType")), **fields)
+
+    try:
+        run(seeded, Scripted(script))
+    except GenerationTerminal:
+        pass
+
+    assert at_stop["calls"] == [("proposed", None)], "the premise: the call was outstanding"
+    assert _settled_rows(seeded) == at_stop
+    assert [e.event_type for e in events(seeded) if e.event_type in _TERMINAL_EVENTS] == [
+        "chat.generation.cancelled"
+    ]
+
+
 def test_b5_1_a_call_proposed_after_a_stop_is_never_recorded(seeded: Any) -> None:  # noqa: F811
     def script(request: Any) -> Iterator[dict[str, Any]]:
         yield wire(request, 0, "stream-start")

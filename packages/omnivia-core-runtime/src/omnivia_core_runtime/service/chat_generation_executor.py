@@ -3420,7 +3420,20 @@ class ChatGenerationExecutor:
             raise GenerationExecutorError("a provider tool result is unmatched or unsafe") from error
 
     def _deny_unsettled_provider_calls(self, generation_job_id: str, attempt_id: str) -> None:
-        """Close every call that reached a terminal stream without a result."""
+        """Close every call that reached a terminal stream without a result.
+
+        B5 (1): not once the attempt's turn has ended. A `finish` or `error` still buffered
+        behind a stop reaches this before its own append refuses it, and the stop leaves
+        its outstanding call as it was; denying it here would rewrite the settled turn.
+        """
+        turn = chat.read_chat_turn_by_attempt(
+            self.connection,
+            workspace_id=self.workspace_id,
+            generation_job_id=generation_job_id,
+            generation_attempt_id=attempt_id,
+        )
+        if turn is not None and turn.state not in {"running", "waiting"}:
+            return
         for call in self._attempt_tool_calls(generation_job_id, attempt_id):
             if call.state == "proposed":
                 deny_tool_call(
