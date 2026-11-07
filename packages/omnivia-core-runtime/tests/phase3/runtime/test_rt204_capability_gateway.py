@@ -20,12 +20,14 @@ as ambiguous rather than resolved by position.
 gateway re-applies the eligibility rules to whatever comes back: a rogue resolver
 returning an unapproved, discovered, misplaced or more consequential binding is refused.
 
-*The ambiguities the accepted contract leaves open are asserted as open.* No accepted
-contract says which effect classes require an approval, gives an `Approval` a field
-naming a grant, or makes evidence mandatory for a class of action. The gateway therefore
-requires an approval to *authorize* when one is supplied and requires the evidence a
-proposal *names* to be the runtime's own retained record -- and asserts, rather than
-assumes, that it invents neither requirement where the contract is silent.
+*Every action needs an approval bound to its intent* (governed actions slice 4). Whatever
+the effect class, the gateway refuses without the declared `EffectIntent` and an
+`Approval` decided for it through the native broker, bound to that intent's id, its
+`request_digest` and its resolved target, and in force at the issue instant -- from its
+`decided_at` up to, not including, the `expires_at` deadline the owner set -- so an
+edit to the request or the target needs a fresh approval. No accepted contract makes
+evidence mandatory for a class of action, so the evidence a proposal *names* must be the
+runtime's own retained record, and the gateway asserts it invents no more than that.
 
 No public wire surface is touched: `ActionProposal` has no schema and no codec, and the
 refusal codes are the application contract's existing error vocabulary.
@@ -58,16 +60,19 @@ from omnivia_core.contracts.v1 import (
     ERROR_CODE_INVALID_REQUEST,
     Approval,
     CapabilityGrant,
+    EffectIntent,
     EvidenceItem,
     ExternalReference,
     PolicySnapshot,
 )
+from omnivia_core.host_contract.v1 import HOST_OPERATION_EFFECT_CLASSES
 
 WORKSPACE = "ws-rt204"
 RUN = "run-rt204"
 INSTALLATION = "install-rt204"
 CAPABILITY = "mail.send"
 DIGEST = "sha256:" + "a" * 64
+TARGET = "mailbox:operations"
 NOW = datetime(2026, 8, 23, 12, 0, 0, tzinfo=UTC)
 
 
@@ -124,6 +129,23 @@ def _evidence(**overrides: object) -> EvidenceItem:
     return replace(item, **overrides)  # type: ignore[arg-type]
 
 
+def _intent(**overrides: object) -> EffectIntent:
+    intent = EffectIntent(
+        workspace_id=WORKSPACE,
+        effect_intent_id="intent-1",
+        run_id=RUN,
+        run_step_id="step-1",
+        attempt_id="attempt-1",
+        capability_id=CAPABILITY,
+        capability_grant_id="grant-1",
+        effect_kind="mail.send",
+        idempotency_key="idem-1",
+        request_digest=DIGEST,
+        declared_at=_stamp(-25),
+    )
+    return replace(intent, **overrides)  # type: ignore[arg-type]
+
+
 def _approval(**overrides: object) -> Approval:
     approval = Approval(
         workspace_id=WORKSPACE,
@@ -133,10 +155,14 @@ def _approval(**overrides: object) -> Approval:
         requested_at=_stamp(-20),
         approver_role="operator",
         expires_at=_stamp(20),
+        effect_intent_id="intent-1",
+        request_digest=DIGEST,
+        target_key=TARGET,
         decision=APPROVAL_DECISION_APPROVED,
-        decided_at=_stamp(-15),
+        decided_at=_stamp(-1),
         decided_by="person-1",
         audit_reference="audit-approval-1",
+        broker_decision_id="broker-1",
     )
     return replace(approval, **overrides)  # type: ignore[arg-type]
 
@@ -150,6 +176,8 @@ def _authority(**overrides: object) -> RuntimeAuthority:
         policy=_policy(),
         grant=_grant(),
         permitted_effect_classes=frozenset({"consequential_external", "read"}),
+        effect_intent=_intent(),
+        approval=_approval(),
     )
     return replace(authority, **overrides)  # type: ignore[arg-type]
 
@@ -165,6 +193,7 @@ def _proposal(**overrides: object) -> ActionProposal:
         requested_scopes=("mail:send",),
         idempotency_key="idem-1",
         request_digest=DIGEST,
+        target_key=TARGET,
     )
     return replace(proposal, **overrides)  # type: ignore[arg-type]
 
@@ -364,6 +393,7 @@ def test_authorizes_and_states_exactly_what_may_be_invoked() -> None:
         policy_snapshot_id="policy-1",
         idempotency_key="idem-1",
         request_digest=DIGEST,
+        effect_intent_id="intent-1",
         evidence_item_ids=("evidence-1",),
         authorized_at=NOW,
         approval_id="approval-1",
@@ -395,6 +425,7 @@ def test_a_proposal_of_the_wrong_type_is_refused_as_malformed() -> None:
         pytest.param({"requested_scopes": ()}, id="no_scope_requested"),
         pytest.param({"requested_scopes": "mail:send"}, id="scopes_not_a_tuple"),
         pytest.param({"request_digest": "sha256:beef"}, id="malformed_digest"),
+        pytest.param({"target_key": "mailbox operations"}, id="malformed_target"),
         pytest.param({"idempotency_key": "idem 1"}, id="malformed_idempotency_key"),
         pytest.param({"run_id": "a" * 129}, id="unbounded_value"),
         pytest.param(
@@ -584,8 +615,13 @@ def test_a_grant_outside_its_window_does_not_authorize(instant: datetime) -> Non
 
 def test_a_grant_with_no_expiry_stays_in_force() -> None:
     """`expires_at` is optional in the accepted contract, and absence is not expiry."""
-    authority = _authority(grant=_grant(expires_at=None))
-    invocation = _authorize(authority=authority, now=NOW + timedelta(days=365))
+    later = NOW + timedelta(days=365)
+    authority = _authority(
+        grant=_grant(expires_at=None),
+        # An approval whose owner deadline outlasts the year: it is the grant under test.
+        approval=_approval(expires_at=_stamp(365 * 24 * 60 + 1)),
+    )
+    invocation = _authorize(authority=authority, now=later)
     assert invocation.capability_grant_id == "grant-1"
 
 
@@ -680,6 +716,23 @@ def test_a_purpose_the_grant_was_not_issued_for_is_refused() -> None:
         pytest.param(_approval(run_id="run-other"), id="for_another_run"),
         pytest.param(_approval(workspace_id="ws-other"), id="for_another_workspace"),
         pytest.param(_approval(decided_by="person 1"), id="malformed_decider"),
+        pytest.param(_approval(broker_decision_id=None), id="not_decided_by_the_broker"),
+        pytest.param(
+            _approval(effect_intent_id="intent-2"), id="bound_to_another_intent"
+        ),
+        pytest.param(
+            _approval(request_digest="sha256:" + "f" * 64), id="bound_to_other_bytes"
+        ),
+        pytest.param(_approval(target_key="mailbox:other"), id="bound_to_another_target"),
+        pytest.param(
+            _approval(
+                effect_intent_id=None,
+                request_digest=None,
+                target_key=None,
+                broker_decision_id=None,
+            ),
+            id="bound_to_no_intent",
+        ),
     ],
 )
 def test_an_approval_that_does_not_authorize_denies_the_action(
@@ -690,22 +743,119 @@ def test_an_approval_that_does_not_authorize_denies_the_action(
 
 
 def test_an_approved_decision_is_carried_into_the_invocation() -> None:
-    invocation = _authorize(authority=_authority(approval=_approval()))
+    invocation = _authorize()
     assert invocation.approval_id == "approval-1"
+    assert invocation.effect_intent_id == "intent-1"
 
 
-def test_no_effect_class_requires_an_approval_this_contract_does_not_state() -> None:
-    """The ambiguity, asserted as an ambiguity rather than closed by invention.
+def test_an_approved_read_authorizes_when_all_its_authority_is_present() -> None:
+    """A read is not exempt, and with its bound approval in force it is not refused either."""
+    invocation = _authorize(
+        proposal=_proposal(effect_class="read"),
+        resolver=_resolver(_candidate(effect_class="read")),
+    )
+    assert invocation.effect_class == "read"
+    assert invocation.approval_id == "approval-1"
+    assert invocation.effect_intent_id == "intent-1"
 
-    No accepted contract says which effect classes require an approval, and an
-    `Approval` has no field naming a grant or an action. So a consequential action with
-    no approval supplied is authorized on the grant, the binding and the scopes alone,
-    and `approval_id` is `None` -- the gateway states what it checked rather than
-    implying an approval it never saw.
-    """
-    invocation = _authorize(proposal=_proposal(effect_class="consequential_external"))
-    assert invocation.approval_id is None
-    assert invocation.effect_class == "consequential_external"
+
+@pytest.mark.parametrize("effect_class", HOST_OPERATION_EFFECT_CLASSES)
+@pytest.mark.parametrize(
+    "missing",
+    [
+        pytest.param({"approval": None}, id="no_approval"),
+        pytest.param({"effect_intent": None}, id="no_declared_intent"),
+    ],
+)
+def test_every_action_needs_an_approval_for_its_intent_whatever_its_effect_class(
+    effect_class: str, missing: dict[str, object]
+) -> None:
+    """There is no effect-class approval map, because no class is exempt (CB30.A1, H3)."""
+    authority = _authority(
+        permitted_effect_classes=frozenset(HOST_OPERATION_EFFECT_CLASSES), **missing
+    )
+    refusal = _refused(
+        proposal=_proposal(effect_class=effect_class),
+        authority=authority,
+        resolver=_resolver(_candidate(effect_class=effect_class)),
+    )
+    assert refusal.code == ERROR_CODE_AUTHORIZATION_DENIED
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [
+        pytest.param({"request_digest": "sha256:" + "e" * 64}, id="edited_request"),
+        pytest.param({"target_key": "mailbox:elsewhere"}, id="target_moved"),
+        pytest.param({"idempotency_key": "idem-2"}, id="another_effect"),
+    ],
+)
+def test_an_edit_to_an_approved_action_needs_a_fresh_approval(
+    edited: dict[str, object],
+) -> None:
+    """The approval names one intent, its bytes and its target; nothing else is approved."""
+    refusal = _refused(proposal=_proposal(**edited))
+    assert refusal.code == ERROR_CODE_AUTHORIZATION_DENIED
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        pytest.param(_intent(capability_grant_id="grant-2"), id="another_grant"),
+        pytest.param(_intent(run_id="run-other"), id="another_run"),
+        pytest.param(_intent(declared_at="yesterday"), id="malformed"),
+    ],
+)
+def test_the_declared_intent_must_be_the_action_proposed(intent: EffectIntent) -> None:
+    refusal = _refused(authority=_authority(effect_intent=intent))
+    assert refusal.code == ERROR_CODE_AUTHORIZATION_DENIED
+
+
+@pytest.mark.parametrize(
+    "issued_at",
+    [
+        pytest.param(NOW - timedelta(minutes=2), id="before_the_decision"),
+        pytest.param(NOW + timedelta(minutes=20), id="at_the_owner_deadline"),
+        pytest.param(NOW + timedelta(minutes=21), id="after_the_owner_deadline"),
+    ],
+)
+def test_an_approval_must_still_be_in_force_when_the_effect_is_issued(
+    issued_at: datetime,
+) -> None:
+    """In force at issue, not only when decided (N6): the instant judged is the issue's."""
+    refusal = _refused(
+        authority=_authority(grant=_grant(expires_at=_stamp(60))), now=issued_at
+    )
+    assert refusal.code == ERROR_CODE_AUTHORIZATION_DENIED
+
+
+@pytest.mark.parametrize(
+    "issued_at",
+    [
+        pytest.param(NOW - timedelta(minutes=1), id="at_the_decision"),
+        pytest.param(
+            NOW + timedelta(minutes=20) - timedelta.resolution,
+            id="immediately_before_the_owner_deadline",
+        ),
+    ],
+)
+def test_an_approval_authorizes_from_its_decision_up_to_the_owner_deadline(
+    issued_at: datetime,
+) -> None:
+    """The owner's `expires_at` is the only bound: the gateway adds no age limit of its own."""
+    invocation = _authorize(now=issued_at)
+    assert invocation.authorized_at == issued_at
+
+
+@pytest.mark.parametrize(
+    "expires_at",
+    [pytest.param(None, id="no_deadline"), pytest.param("tomorrow", id="malformed")],
+)
+def test_an_action_approval_without_a_usable_owner_deadline_authorizes_nothing(
+    expires_at: object,
+) -> None:
+    refusal = _refused(authority=_authority(approval=_approval(expires_at=expires_at)))
+    assert refusal.code == ERROR_CODE_AUTHORIZATION_DENIED
 
 
 # --- evidence -------------------------------------------------------------------

@@ -370,7 +370,7 @@ def test_a_populated_0088_workspace_reaches_0090_with_every_prior_fact_intact(
             holder.connection.close()
 
     # The catalogue stops at 0090 so this upgrade proves 0090 alone; later
-    # migrations (0091 trigger schedules) add tables of their own.
+    # migrations (0091 trigger schedules, 0092 action approvals) add tables of their own.
     with m1.migration_catalogue_through(MIGRATION_VERSION):
         applied = [m.version for m in t34.apply_remaining_migrations(path)]
     assert applied == [MIGRATION_VERSION]

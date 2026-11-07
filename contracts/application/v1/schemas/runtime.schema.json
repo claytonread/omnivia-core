@@ -544,7 +544,19 @@
         },
         "expires_at": {
           "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Timestamp",
-          "description": "When the request stops being decidable, when it is time-bounded."
+          "description": "When the request stops being decidable, when it is time-bounded. Required on an action approval (one bound to an effect intent): it is the owner's deadline, and the approval authorizes issuing its effect only from `decided_at` up to, not including, this instant. Optional on any other approval."
+        },
+        "effect_intent_id": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Identifier",
+          "description": "The declared effect intent this approval confirms, when it confirms an action. Present exactly when `request_digest` and `target_key` are: an action approval is bound to one intent, its exact request and its resolved target, and authorizes nothing else. An action approval also states `expires_at`."
+        },
+        "request_digest": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/jobs.schema.json#/$defs/ContentChecksum",
+          "description": "The request digest of the bound intent, as that intent states it. A changed request is a new intent and needs a new approval."
+        },
+        "target_key": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Identifier",
+          "description": "The bound action's target, as Core resolved it. A different target at issue time needs a new approval."
         },
         "decision": {
           "$ref": "https://contracts.omnivia.dev/application/v1/runtime.schema.json#/$defs/ApprovalDecision",
@@ -561,6 +573,10 @@
         "audit_reference": {
           "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/AuditReference",
           "description": "Immutable reference to the audit record for the decision. Present exactly when `decision` is."
+        },
+        "broker_decision_id": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Identifier",
+          "description": "The native broker decision this decision was recorded from. Present exactly when an approval bound to an effect intent is decided: the broker owns an action's permission prompt and its decision, and `decided_by` is the principal the broker attested."
         },
         "comment": {
           "type": "string",
@@ -626,6 +642,10 @@
         "declared_at": {
           "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Timestamp",
           "description": "When this intent was declared. No receipt or settlement for this effect may precede it."
+        },
+        "target_key": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Identifier",
+          "description": "The resolved target for a governed action; existing non-action/legacy intents may omit it."
         }
       },
       "required": [

@@ -6623,9 +6623,29 @@ export interface Approval {
    */
   readonly escalated_to?: Identifier;
   /**
-   * When the request stops being decidable, when it is time-bounded.
+   * When the request stops being decidable, when it is time-bounded. Required on an action
+   * approval (one bound to an effect intent): it is the owner's deadline, and the approval
+   * authorizes issuing its effect only from `decided_at` up to, not including, this instant.
+   * Optional on any other approval.
    */
   readonly expires_at?: Timestamp;
+  /**
+   * The declared effect intent this approval confirms, when it confirms an action. Present
+   * exactly when `request_digest` and `target_key` are: an action approval is bound to one
+   * intent, its exact request and its resolved target, and authorizes nothing else. An action
+   * approval also states `expires_at`.
+   */
+  readonly effect_intent_id?: Identifier;
+  /**
+   * The request digest of the bound intent, as that intent states it. A changed request is a
+   * new intent and needs a new approval.
+   */
+  readonly request_digest?: ContentChecksum;
+  /**
+   * The bound action's target, as Core resolved it. A different target at issue time needs a
+   * new approval.
+   */
+  readonly target_key?: Identifier;
   /**
    * What was decided. Absent while the request is pending.
    */
@@ -6643,6 +6663,12 @@ export interface Approval {
    * is.
    */
   readonly audit_reference?: AuditReference;
+  /**
+   * The native broker decision this decision was recorded from. Present exactly when an
+   * approval bound to an effect intent is decided: the broker owns an action's permission
+   * prompt and its decision, and `decided_by` is the principal the broker attested.
+   */
+  readonly broker_decision_id?: Identifier;
   /**
    * Human-readable note the decider left. Not a stable interface.
    */
@@ -6705,6 +6731,10 @@ export interface EffectIntent {
    * When this intent was declared. No receipt or settlement for this effect may precede it.
    */
   readonly declared_at: Timestamp;
+  /**
+   * The resolved target for a governed action; existing non-action/legacy intents may omit it.
+   */
+  readonly target_key?: Identifier;
 }
 
 /**

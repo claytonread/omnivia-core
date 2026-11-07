@@ -203,6 +203,7 @@ EXPECTED_ALLOCATION = (
     (89, "0089_chat_voice_sessions.sql", "Chat", "candidate"),
     (90, "0090_runtime_effect_guards_and_attempt_latches.sql", "Agent Runtime", "candidate"),
     (91, "0091_runtime_trigger_schedules.sql", "Workflow Runtime", "candidate"),
+    (92, "0092_runtime_action_approvals.sql", "Agent Runtime", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")

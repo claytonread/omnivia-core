@@ -63,6 +63,8 @@ from urllib.parse import urlsplit
 from .capability_gateway import (
     _CAPABILITY_ID_MIN_LENGTH,
     _CAPABILITY_ID_RE,
+    _CONTENT_CHECKSUM_LENGTH,
+    _CONTENT_CHECKSUM_RE,
     _IDENTIFIER_RE,
     AuthorizedInvocation,
     _instant,
@@ -180,6 +182,10 @@ class DispatchPermit:
     Its identity *is* the decision's -- one permit for one current decision, so the
     permit and the audit record and the decision are all the same event under one id.
 
+    It names the one declared intent it permits and that intent's `request_digest`
+    (governed actions slice 4): a permit for an action is a permit for exactly the bytes
+    the owner approved, and whatever performs it can refuse any other.
+
     There is deliberately no adapter, endpoint, credential, database handle, secret or
     request body on this value, and none may be added: it is returned, logged and
     correlated, so a field here is a field published wherever it travels.
@@ -194,6 +200,8 @@ class DispatchPermit:
     attempt_id: str
     capability_id: str
     binding_id: str
+    effect_intent_id: str
+    request_digest: str
     destination_origin: str
     permission_revision: str
     authorized_at: datetime
@@ -337,7 +345,15 @@ def _well_formed_invocation(invocation: object) -> bool:
                 invocation.binding_id,
                 invocation.capability_grant_id,
                 invocation.policy_snapshot_id,
+                invocation.effect_intent_id,
+                invocation.approval_id,
             )
+        )
+        and _usable(
+            invocation.request_digest,
+            _CONTENT_CHECKSUM_RE,
+            minimum_length=_CONTENT_CHECKSUM_LENGTH,
+            maximum_length=_CONTENT_CHECKSUM_LENGTH,
         )
     )
 
@@ -564,6 +580,8 @@ def authorize_dispatch(
         attempt_id=context.attempt_id,
         capability_id=invocation.capability_id,
         binding_id=invocation.binding_id,
+        effect_intent_id=invocation.effect_intent_id,
+        request_digest=invocation.request_digest,
         destination_origin=origin,
         permission_revision=permission.permission_revision,
         authorized_at=now,

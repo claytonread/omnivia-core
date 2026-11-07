@@ -11264,10 +11264,14 @@ class Approval:
     assigned_to: Identifier | None = None
     escalated_to: Identifier | None = None
     expires_at: Timestamp | None = None
+    effect_intent_id: Identifier | None = None
+    request_digest: ContentChecksum | None = None
+    target_key: Identifier | None = None
     decision: ApprovalDecision | None = None
     decided_at: Timestamp | None = None
     decided_by: Identifier | None = None
     audit_reference: AuditReference | None = None
+    broker_decision_id: Identifier | None = None
     comment: str | None = None
 
     def to_wire(self) -> dict[str, Any]:
@@ -11289,6 +11293,12 @@ class Approval:
             wire["escalated_to"] = self.escalated_to
         if self.expires_at is not None:
             wire["expires_at"] = self.expires_at
+        if self.effect_intent_id is not None:
+            wire["effect_intent_id"] = self.effect_intent_id
+        if self.request_digest is not None:
+            wire["request_digest"] = self.request_digest
+        if self.target_key is not None:
+            wire["target_key"] = self.target_key
         if self.decision is not None:
             wire["decision"] = self.decision
         if self.decided_at is not None:
@@ -11297,6 +11307,8 @@ class Approval:
             wire["decided_by"] = self.decided_by
         if self.audit_reference is not None:
             wire["audit_reference"] = self.audit_reference
+        if self.broker_decision_id is not None:
+            wire["broker_decision_id"] = self.broker_decision_id
         if self.comment is not None:
             wire["comment"] = self.comment
         return wire
@@ -11351,6 +11363,30 @@ class Approval:
                     f"{path}.expires_at: null is not a valid value"
                 )
             field_expires_at = _decode_str(raw_expires_at, f"{path}.expires_at")
+        field_effect_intent_id: Identifier | None = None
+        if "effect_intent_id" in mapping:
+            raw_effect_intent_id = mapping["effect_intent_id"]
+            if raw_effect_intent_id is None:
+                raise ContractDecodeError(
+                    f"{path}.effect_intent_id: null is not a valid value"
+                )
+            field_effect_intent_id = _decode_str(raw_effect_intent_id, f"{path}.effect_intent_id")
+        field_request_digest: ContentChecksum | None = None
+        if "request_digest" in mapping:
+            raw_request_digest = mapping["request_digest"]
+            if raw_request_digest is None:
+                raise ContractDecodeError(
+                    f"{path}.request_digest: null is not a valid value"
+                )
+            field_request_digest = _decode_str(raw_request_digest, f"{path}.request_digest")
+        field_target_key: Identifier | None = None
+        if "target_key" in mapping:
+            raw_target_key = mapping["target_key"]
+            if raw_target_key is None:
+                raise ContractDecodeError(
+                    f"{path}.target_key: null is not a valid value"
+                )
+            field_target_key = _decode_str(raw_target_key, f"{path}.target_key")
         field_decision: ApprovalDecision | None = None
         if "decision" in mapping:
             raw_decision = mapping["decision"]
@@ -11383,6 +11419,17 @@ class Approval:
                     f"{path}.audit_reference: null is not a valid value"
                 )
             field_audit_reference = _decode_str(raw_audit_reference, f"{path}.audit_reference")
+        field_broker_decision_id: Identifier | None = None
+        if "broker_decision_id" in mapping:
+            raw_broker_decision_id = mapping["broker_decision_id"]
+            if raw_broker_decision_id is None:
+                raise ContractDecodeError(
+                    f"{path}.broker_decision_id: null is not a valid value"
+                )
+            field_broker_decision_id = _decode_str(
+                raw_broker_decision_id,
+                f"{path}.broker_decision_id",
+            )
         field_comment: str | None = None
         if "comment" in mapping:
             raw_comment = mapping["comment"]
@@ -11401,10 +11448,14 @@ class Approval:
             assigned_to=field_assigned_to,
             escalated_to=field_escalated_to,
             expires_at=field_expires_at,
+            effect_intent_id=field_effect_intent_id,
+            request_digest=field_request_digest,
+            target_key=field_target_key,
             decision=field_decision,
             decided_at=field_decided_at,
             decided_by=field_decided_by,
             audit_reference=field_audit_reference,
+            broker_decision_id=field_broker_decision_id,
             comment=field_comment,
         )
 
@@ -11432,6 +11483,7 @@ class EffectIntent:
     idempotency_key: IdempotencyKey
     request_digest: ContentChecksum
     declared_at: Timestamp
+    target_key: Identifier | None = None
 
     def to_wire(self) -> dict[str, Any]:
         """Render this value as a JSON-compatible mapping.
@@ -11451,6 +11503,8 @@ class EffectIntent:
         wire["idempotency_key"] = self.idempotency_key
         wire["request_digest"] = self.request_digest
         wire["declared_at"] = self.declared_at
+        if self.target_key is not None:
+            wire["target_key"] = self.target_key
         return wire
 
     @classmethod
@@ -11502,6 +11556,14 @@ class EffectIntent:
             _require_field(mapping, "declared_at", path),
             f"{path}.declared_at",
         )
+        field_target_key: Identifier | None = None
+        if "target_key" in mapping:
+            raw_target_key = mapping["target_key"]
+            if raw_target_key is None:
+                raise ContractDecodeError(
+                    f"{path}.target_key: null is not a valid value"
+                )
+            field_target_key = _decode_str(raw_target_key, f"{path}.target_key")
         return cls(
             workspace_id=field_workspace_id,
             effect_intent_id=field_effect_intent_id,
@@ -11514,6 +11576,7 @@ class EffectIntent:
             idempotency_key=field_idempotency_key,
             request_digest=field_request_digest,
             declared_at=field_declared_at,
+            target_key=field_target_key,
         )
 
 

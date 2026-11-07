@@ -432,7 +432,13 @@ def test_the_canonical_schema_carries_every_object_this_slice_adds(
         }
     finally:
         connection.close()
-    assert triggers == TRIGGERS
+    # 0092 adds two guards of its own on the decisions table: an approval bound to an
+    # effect intent is decided only through the native broker, and a decision is never
+    # replaced (a REPLACE would skip the DELETE guard above).
+    assert triggers == TRIGGERS | {
+        "omnivia_guard_runtime_approval_decisions_through_broker",
+        "omnivia_guard_runtime_approval_decisions_never_replaced",
+    }
     assert columns["workspace_id"] == ("TEXT", 1)
     assert columns["capability_grant_id"] == ("TEXT", 1)
     assert columns["run_id"] == ("TEXT", 1)

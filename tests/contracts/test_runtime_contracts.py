@@ -26,6 +26,7 @@ from omnivia_core.contracts.v1.generated import (
     Approval,
     Attempt,
     BudgetSnapshot,
+    ContractDecodeError,
     ExternalReference,
     JobControl,
     PolicySnapshot,
@@ -686,6 +687,27 @@ def test_a_grants_context_may_not_carry_one_grant_id_twice() -> None:
     runtime.validate_effect_intent(run.effect_intents[0], **scope, grants=(grant,))
     with pytest.raises(ContractSemanticError, match="appears more than once"):
         runtime.validate_effect_intent(run.effect_intents[0], **scope, grants=(grant, grant))
+
+
+def test_an_effect_intent_carries_its_resolved_target_and_a_legacy_one_omits_it() -> None:
+    """A governed action's intent names the target Core resolved; older intents name none."""
+    run = _run()
+    grant = run.capability_grants[0]
+    scope: dict[str, Any] = {"run_id": RUN_ID, "workspace_id": WORKSPACE, "grants": (grant,)}
+    legacy = run.effect_intents[0]
+    assert legacy.target_key is None and "target_key" not in legacy.to_wire()
+    runtime.validate_effect_intent(legacy, **scope)
+
+    targeted = dataclasses.replace(legacy, target_key="task-list:local")
+    assert type(legacy).from_wire(targeted.to_wire()) == targeted
+    runtime.validate_effect_intent(targeted, **scope)
+
+    with pytest.raises(ContractSemanticError, match=r"effect_intent\.target_key"):
+        runtime.validate_effect_intent(
+            dataclasses.replace(legacy, target_key="not a target"), **scope
+        )
+    with pytest.raises(ContractDecodeError, match="null is not a valid value"):
+        type(legacy).from_wire({**legacy.to_wire(), "target_key": None})
 
 
 def test_an_effect_may_not_name_a_grant_this_run_never_held() -> None:
@@ -1446,6 +1468,70 @@ def test_a_decision_never_predates_its_own_request() -> None:
             run_id=RUN_ID,
             workspace_id=WORKSPACE,
         )
+
+
+_ACTION_BINDING: dict[str, Any] = {
+    "effect_intent_id": "effect-intent-0001",
+    "request_digest": "sha256:" + "a" * 64,
+    "target_key": "task-list:local",
+}
+_OWNER_DEADLINE = "2026-08-22T09:30:00Z"
+
+
+def test_an_action_approval_states_the_owner_deadline() -> None:
+    """The owner's `expires_at` is the only bound on issue, so an action approval has one."""
+    for refused in (
+        _approval(**_ACTION_BINDING),
+        _decided_approval(**_ACTION_BINDING, broker_decision_id="broker-0001"),
+    ):
+        with pytest.raises(
+            ContractSemanticError, match="an action approval states expires_at"
+        ):
+            runtime.validate_approval(refused, run_id=RUN_ID, workspace_id=WORKSPACE)
+    # An approval bound to no intent keeps the deadline optional.
+    runtime.validate_approval(_approval(), run_id=RUN_ID, workspace_id=WORKSPACE)
+    runtime.validate_approval(
+        _decided_approval(), run_id=RUN_ID, workspace_id=WORKSPACE
+    )
+
+
+def test_an_action_approval_is_bound_to_its_intent_request_and_target_together() -> None:
+    """A binding with a part missing would authorize a request or target nobody approved."""
+    runtime.validate_approval(
+        _approval(**_ACTION_BINDING, expires_at=_OWNER_DEADLINE),
+        run_id=RUN_ID,
+        workspace_id=WORKSPACE,
+    )
+    for omitted in _ACTION_BINDING:
+        partial = {k: v for k, v in _ACTION_BINDING.items() if k != omitted}
+        with pytest.raises(ContractSemanticError, match="an action approval states all"):
+            runtime.validate_approval(
+                _approval(**partial), run_id=RUN_ID, workspace_id=WORKSPACE
+            )
+    with pytest.raises(ContractSemanticError, match="request_digest"):
+        runtime.validate_approval(
+            _approval(
+                **{**_ACTION_BINDING, "request_digest": "sha256:short"},
+                expires_at=_OWNER_DEADLINE,
+            ),
+            run_id=RUN_ID,
+            workspace_id=WORKSPACE,
+        )
+
+
+def test_a_decided_action_approval_names_its_broker_decision_and_nothing_else_does() -> None:
+    """B1: the native broker owns an action's decision, so only one it decided is decided."""
+    bound = {**_ACTION_BINDING, "expires_at": _OWNER_DEADLINE}
+    decided = _decided_approval(**bound, broker_decision_id="broker-0001")
+    runtime.validate_approval(decided, run_id=RUN_ID, workspace_id=WORKSPACE)
+    assert Approval.from_wire(decided.to_wire()) == decided
+    for refused in (
+        _decided_approval(**bound),
+        _approval(**bound, broker_decision_id="broker-0001"),
+        _decided_approval(broker_decision_id="broker-0001"),
+    ):
+        with pytest.raises(ContractSemanticError, match="broker_decision_id is present"):
+            runtime.validate_approval(refused, run_id=RUN_ID, workspace_id=WORKSPACE)
 
 
 # --------------------------------------------------------------------------
