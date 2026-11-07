@@ -15,6 +15,7 @@ fails. One section per check:
 from __future__ import annotations
 
 import json
+import unicodedata
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -25,10 +26,16 @@ from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service.b2_pilot_budget import remaining_tokens
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
 from omnivia_core_runtime.service.chat_generation import GenerationTerminal
+from omnivia_core_runtime.service.chat_part_registry import (
+    TOOL_NAME_MAX_UTF8_BYTES,
+    PartPayloadInvalid,
+    validate_registered_payload,
+)
 from omnivia_core_runtime.service.chat_provider_usage import read_budget_state
 from omnivia_core_runtime.service.chat_snapshot import _tool_call
 from omnivia_core_runtime.service.chat_tool_lifecycle import (
     PROVIDER_REPORTED_REGISTRY_REF,
+    is_publishable_tool_name,
 )
 from omnivia_core_runtime.service.handlers.chat import _event
 from omnivia_core_runtime.storage import chat
@@ -408,23 +415,73 @@ def test_b5_3_the_raw_name_reaches_conversation_readers_only_and_alone(seeded: A
 
 @pytest.mark.parametrize(
     ("name", "accepted"),
-    [("n" * 128, True), ("é" * 64, True), ("n" * 129, False), ("é" * 65, False), ("", False), ("\ud800", False)],
-    ids=["128-bytes", "128-bytes-of-two-byte", "129-bytes", "130-bytes-of-two-byte", "empty", "lone-surrogate"],
+    [
+        ("n" * 128, True), ("é" * 64, True), ("n" * 129, False), ("é" * 65, False), ("", False),
+        ("\ud800", False), ("read\nfile", False), ("\N{RIGHT-TO-LEFT OVERRIDE}txt.exe", False),
+    ],
+    ids=[
+        "128-bytes", "128-bytes-of-two-byte", "129-bytes", "130-bytes-of-two-byte", "empty",
+        "lone-surrogate", "control", "bidirectional-override",
+    ],
 )
-def test_b5_3_a_name_past_the_published_bound_is_refused_where_it_arrives(
+def test_b5_3_a_name_past_the_published_rule_is_refused_where_it_arrives(
     seeded: Any, name: str, accepted: bool  # noqa: F811
 ) -> None:
     """Both places publish at most 128 UTF-8 bytes (the registry's `name`, the projection's
-    `toolName`), so a longer name is refused at the event and never stored or published."""
+    `toolName`), and a name is shown as given, so a longer one, or one with a control or
+    bidirectional character, ends the Generation `malformed-response` and is never stored."""
     run(seeded, Scripted(_one_call_stream(name)))
 
     if accepted:
         assert status(seeded).state == "succeeded"
         assert [call["toolName"] for call in _projection(seeded)] == [name]
     else:
-        assert status(seeded).state == "failed"
+        assert (status(seeded).state, status(seeded).sanitized_error_code) == ("failed", "malformed-response")
         assert count(seeded, "omnivia_chat_tool_calls") == 0
+        assert count(seeded, "omnivia_chat_turn_steps") == 0
         assert _projection(seeded) == []
+
+
+def test_b5_3_the_name_rule_counts_bytes_and_wants_a_string() -> None:
+    for name, accepted in [
+        ("n", True), ("n" * 128, True), ("é" * 64, True), ("🔧" * 32, True),
+        ("n" * 129, False), ("é" * 65, False), ("🔧" * 33, False), ("", False), ("\ud800", False),
+    ]:
+        assert is_publishable_tool_name(name) is accepted, len(name.encode("utf-8", "replace"))
+    for not_a_string in (None, 7, b"tool", ["tool"]):
+        assert is_publishable_tool_name(not_a_string) is False
+
+
+def test_b5_3_the_name_rule_refuses_every_control_and_bidirectional_formatting_character() -> None:
+    """Wherever it sits in the name. The embeddings, overrides and isolates have bidirectional
+    classes of their own; the three marks share the classes of ordinary letters, so are named."""
+    characters = [chr(code) for code in range(0x110000)]
+    controls = [c for c in characters if unicodedata.category(c) == "Cc"]
+    formatting = [
+        c for c in characters
+        if unicodedata.bidirectional(c) in {"LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"}
+    ]
+    marks = ["\N{ARABIC LETTER MARK}", "\N{LEFT-TO-RIGHT MARK}", "\N{RIGHT-TO-LEFT MARK}"]
+    assert [ord(c) for c in marks] == [0x061C, 0x200E, 0x200F]
+    assert (len(controls), len(formatting)) == (65, 9), "C0, DEL and C1; five embeddings, four isolates"
+    for character in controls + formatting + marks:
+        for name in (character + "tool", "to" + character + "ol", "tool" + character):
+            assert is_publishable_tool_name(name) is False, hex(ord(character))
+    for name in (
+        "mcp.notes/search:v2", "read file", "~", "\xa0tool", "tool\N{NARROW NO-BREAK SPACE}", "é", "工具", "🔧",
+    ):
+        assert is_publishable_tool_name(name) is True, name
+
+
+def test_b5_3_the_stored_bound_and_the_part_registry_bound_are_one() -> None:
+    assert TOOL_NAME_MAX_UTF8_BYTES == 128
+    for name in ("n" * 127, "n" * 128, "n" * 129, "é" * 64, "é" * 65):
+        try:
+            validate_registered_payload("tool.call", {"name": name})
+            published = True
+        except PartPayloadInvalid:
+            published = False
+        assert published is is_publishable_tool_name(name), len(name.encode("utf-8"))
 
 
 def test_b5_3_the_contract_text_states_the_audience_the_bound_and_the_marker() -> None:
@@ -436,6 +493,15 @@ def test_b5_3_the_contract_text_states_the_audience_the_bound_and_the_marker() -
     assert "128 UTF-8 bytes" in name and "every reader of the conversation" in name
     assert "never with the call's arguments or result" in name
     assert PROVIDER_REPORTED_REGISTRY_REF in properties["registryRef"]["description"]
+
+
+def test_b5_3_each_place_the_contract_carries_the_name_states_the_bytes_and_the_character_rule() -> None:
+    """A JSON Schema `maxLength` counts code points, so the text says what holds: the bytes."""
+    schemas = Path(__file__).resolve().parents[5] / "contracts/chat/v1/schemas"
+    for file, definition in (("queries.schema.json", "ToolCallProjection"), ("provider.schema.json", "ToolCallEvent")):
+        text = json.loads((schemas / file).read_text())["$defs"][definition]["properties"]["toolName"]["description"]
+        assert "128 UTF-8 bytes" in text and "code points" in text, definition
+        assert "no control or bidirectional formatting character" in text, definition
 
 
 # ---------------------------------------------------------------------------

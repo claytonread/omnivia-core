@@ -60,7 +60,9 @@ def _open_turn(holder: manifest.m1.Owned) -> chat.ChatTurn:
     )
 
 
-def _propose(holder: manifest.m1.Owned, arguments: Mapping[str, Any]) -> chat.ChatToolCall:
+def _propose(
+    holder: manifest.m1.Owned, arguments: Mapping[str, Any], *, tool_name: str = TOOL_NAME
+) -> chat.ChatToolCall:
     _open_turn(holder)
     return record_tool_proposal(
         holder.connection,
@@ -71,7 +73,7 @@ def _propose(holder: manifest.m1.Owned, arguments: Mapping[str, Any]) -> chat.Ch
         step_id=STEP_ID,
         step_ordinal=0,
         tool_call_id=TOOL_CALL_ID,
-        tool_name=TOOL_NAME,
+        tool_name=tool_name,
         tool_version=TOOL_VERSION,
         registry_ref=REGISTRY_REF,
         proposed_arguments=arguments,
@@ -334,6 +336,38 @@ def test_sensitive_or_malformed_tool_arguments_are_refused_before_write(
         (manifest.WORKSPACE_ID,),
     ).fetchone()[0]
     assert after == before
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "n" * 129, "é" * 65, "", "\ud800", "tool\nname", "tool\x00", "\x1ftool", "tool\x7f", "tool\x85",
+        "\N{RIGHT-TO-LEFT OVERRIDE}tool", "tool\N{LEFT-TO-RIGHT EMBEDDING}", "tool\N{LEFT-TO-RIGHT ISOLATE}",
+        "tool\N{POP DIRECTIONAL ISOLATE}", "tool\N{LEFT-TO-RIGHT MARK}", "tool\N{RIGHT-TO-LEFT MARK}",
+        "tool\N{ARABIC LETTER MARK}",
+    ],
+    ids=[
+        "129-bytes", "130-bytes-of-two-byte", "empty", "lone-surrogate", "newline", "nul", "unit-separator",
+        "delete", "next-line", "right-to-left-override", "left-to-right-embedding", "left-to-right-isolate",
+        "pop-directional-isolate", "left-to-right-mark", "right-to-left-mark", "arabic-letter-mark",
+    ],
+)
+def test_a_tool_name_outside_the_published_rule_is_refused_before_write(
+    owned: manifest.m1.Owned, name: str
+) -> None:
+    """The rule is held where a proposal is persisted, not only where one provider path reads it."""
+    with pytest.raises(MalformedToolProposal, match="tool name must be 1 to 128 UTF-8 bytes"):
+        _propose(owned, {}, tool_name=name)
+
+    for table in ("omnivia_chat_tool_calls", "omnivia_chat_turn_steps", "omnivia_chat_tool_lifecycle_events"):
+        assert owned.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0, table
+
+
+@pytest.mark.parametrize("name", ["n" * 128, "é" * 64, "工具.search/v2"])
+def test_a_tool_name_inside_the_published_rule_is_stored_as_given(
+    owned: manifest.m1.Owned, name: str
+) -> None:
+    assert _propose(owned, {}, tool_name=name).tool_name == name
 
 
 def test_stored_tool_rows_do_not_contain_obvious_secret_transport_terms(

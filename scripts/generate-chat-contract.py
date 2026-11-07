@@ -616,6 +616,11 @@
 #     (2), description only: the calls are ordered as the work was done (job in
 #     `generationJobs` order, then attempt, then step), never by the clock, whose
 #     ties a `toolCallId` hash broke. Nothing moves.
+#   provider.schema.json#/$defs/ToolCallEvent `toolName` and queries.schema.json#/$defs/
+#     ToolCallProjection `toolName` -- R151 B5 (3) follow-up, description only: the name
+#     is at most 128 UTF-8 bytes (`maxLength` counts code points) with no control or
+#     bidirectional formatting character, held where a proposal is persisted as well as
+#     where the provider event arrives. Nothing moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -720,7 +725,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "4ca98d648d84a41f484934bf80d53a742f33c2ffb49730eb9e239c139855e3d3"
+    "d50e66032ae7779818a97db3c908094f70d6801019173e899b1bbf1427bae1a2"
 )
 
 

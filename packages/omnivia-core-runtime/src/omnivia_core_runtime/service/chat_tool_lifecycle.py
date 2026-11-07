@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from typing import Any, Final
 
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError, to_canonical_json
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
+from omnivia_core_runtime.service.chat_part_registry import TOOL_NAME_MAX_UTF8_BYTES
 from omnivia_core_runtime.service.chat_tool_ledger import record_tool_lifecycle_state
 from omnivia_core_runtime.service.chat_turn_run_admission import (
     link_attempt_to_run_once,
@@ -41,6 +43,7 @@ __all__ = [
     "deny_tool_call",
     "derive_action_summary",
     "execute_governed_tool_once",
+    "is_publishable_tool_name",
     "open_chat_turn",
     "record_provider_tool_result",
     "record_tool_proposal",
@@ -60,6 +63,15 @@ _SENSITIVE_MARKERS: Final = (
     "header",
     "secret",
     "token",
+)
+#: A tool name is published as given, to every reader of the conversation, so no character that
+#: could reorder or hide what they are shown may be in one: the C0 and C1 controls (Unicode Cc)
+#: and the twelve bidirectional formatting characters (Unicode Bidi_Control: the Arabic letter
+#: mark, the left-to-right and right-to-left marks, the embeddings and overrides, the isolates).
+_UNSAFE_TOOL_NAME_CHARACTER: Final = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\N{ARABIC LETTER MARK}\N{LEFT-TO-RIGHT MARK}\N{RIGHT-TO-LEFT MARK}"
+    r"\N{LEFT-TO-RIGHT EMBEDDING}-\N{RIGHT-TO-LEFT OVERRIDE}"
+    r"\N{LEFT-TO-RIGHT ISOLATE}-\N{POP DIRECTIONAL ISOLATE}]"
 )
 
 ToolHandler = Callable[[Mapping[str, Any]], Mapping[str, Any]]
@@ -370,6 +382,23 @@ def open_chat_turn(
     return opened
 
 
+def is_publishable_tool_name(name: object) -> bool:
+    """Whether `name` may be stored and published as a tool's name.
+
+    One rule for every place a name arrives: 1 to `TOOL_NAME_MAX_UTF8_BYTES` UTF-8 bytes (what
+    the `tool.call` part and `ToolCallProjection.toolName` publish, counted in bytes because a
+    code-point count would admit a name the part registry refuses) and none of the controls
+    or bidirectional formatting characters in `_UNSAFE_TOOL_NAME_CHARACTER`. A lone surrogate
+    has no UTF-8 form, so it is no name.
+    """
+    if not isinstance(name, str) or _UNSAFE_TOOL_NAME_CHARACTER.search(name) is not None:
+        return False
+    try:
+        return 1 <= len(name.encode("utf-8")) <= TOOL_NAME_MAX_UTF8_BYTES
+    except UnicodeEncodeError:
+        return False
+
+
 def record_tool_proposal(
     connection: sqlite3.Connection,
     identity: ServiceInstanceIdentity,
@@ -387,8 +416,16 @@ def record_tool_proposal(
     now_us: int,
 ) -> chat.ChatToolCall:
     """Persist the raw governed proposal before any policy approval or execution."""
-    if not tool_name or not tool_version or not registry_ref:
+    if not tool_version or not registry_ref:
         raise MalformedToolProposal("chat tool proposal is missing tool identity")
+    # R151 B5 (3): storage has no CHECK on the name and the part registry fails the commit on a
+    # name it refuses, so the rule is held here, where the name is first persisted, and not only
+    # where the one provider path happens to read it.
+    if not is_publishable_tool_name(tool_name):
+        raise MalformedToolProposal(
+            f"chat tool name must be 1 to {TOOL_NAME_MAX_UTF8_BYTES} UTF-8 bytes "
+            "with no control or bidirectional character"
+        )
     _assert_safe_json(proposed_arguments, label="chat tool proposal")
 
     existing = chat.read_chat_tool_call(

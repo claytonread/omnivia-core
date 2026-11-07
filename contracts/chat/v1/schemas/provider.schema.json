@@ -534,7 +534,7 @@
         "eventType": { "const": "tool-call" },
         "toolCallId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ProviderPartId" },
         "stepId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ProviderStepId" },
-        "toolName": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "toolName": { "type": "string", "minLength": 1, "maxLength": 128, "description": "The provider's own name for the call: at least 1 and at most 128 UTF-8 bytes (`maxLength` counts code points, so a name inside it can still be over the bound in bytes), with no control or bidirectional formatting character. Core fails the generation as malformed on a call that states any other, before anything is stored." },
         "input": { "type": "object", "additionalProperties": true, "maxProperties": 1024 },
         "schemaVersion": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/SchemaVersion" },
         "occurredAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
