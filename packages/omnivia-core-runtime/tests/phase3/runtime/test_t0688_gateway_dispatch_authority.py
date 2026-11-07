@@ -81,8 +81,10 @@ def _invocation(**overrides: object) -> AuthorizedInvocation:
         policy_snapshot_id="policy-1",
         idempotency_key="idem-1",
         request_digest="sha256:" + "a" * 64,
+        effect_intent_id="intent-1",
         evidence_item_ids=("evidence-1",),
         authorized_at=NOW - timedelta(minutes=1),
+        approval_id="approval-1",
     )
     return replace(invocation, **overrides)  # type: ignore[arg-type]
 
@@ -210,6 +212,8 @@ def test_authenticated_transports_permit_dispatch(transport: str) -> None:
     assert permit.attempt_id == "attempt-1"
     assert permit.capability_id == CAPABILITY
     assert permit.binding_id == "binding-1"
+    assert permit.effect_intent_id == "intent-1"
+    assert permit.request_digest == "sha256:" + "a" * 64
     assert permit.destination_origin == ORIGIN
     assert permit.permission_revision == "revision-1"
     assert permit.authorized_at == NOW
@@ -643,6 +647,10 @@ def test_non_context_refuses_and_records_nothing_of_it(context: object) -> None:
         {"capability_grant_id": None},
         {"policy_snapshot_id": "policy\n1"},
         {"binding_id": SECRET},
+        {"effect_intent_id": "intent 1"},
+        {"effect_intent_id": SECRET},
+        {"approval_id": None},
+        {"request_digest": "sha256:beef"},
     ],
     ids=[
         "capability-without-namespace",
@@ -653,6 +661,10 @@ def test_non_context_refuses_and_records_nothing_of_it(context: object) -> None:
         "none-grant",
         "newline-in-policy",
         "credential-shaped-binding",
+        "space-in-intent",
+        "credential-shaped-intent",
+        "no-approval",
+        "malformed-digest",
     ],
 )
 def test_malformed_invocation_refuses(overrides: dict[str, object]) -> None:
@@ -857,6 +869,8 @@ def test_permit_carries_only_bounded_non_secret_facts() -> None:
         "attempt_id",
         "capability_id",
         "binding_id",
+        "effect_intent_id",
+        "request_digest",
         "destination_origin",
         "permission_revision",
         "authorized_at",
@@ -866,8 +880,8 @@ def test_permit_carries_only_bounded_non_secret_facts() -> None:
     invocation = _invocation()
     permit, _, _ = _dispatch(invocation=invocation)
     rendered = repr(permit)
+    # The digest names the approved bytes (slice 4); the bytes never travel here.
     for leak in (
-        invocation.request_digest,
         invocation.idempotency_key,
         invocation.scopes[0],
         invocation.purpose,

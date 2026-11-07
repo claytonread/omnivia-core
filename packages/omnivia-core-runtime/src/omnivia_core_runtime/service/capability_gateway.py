@@ -21,13 +21,14 @@ What it deliberately does **not** decide, because no accepted contract states it
 * *There is no capability catalogue here.* The set of capabilities that exist is the
   pinned policy's `granted_capabilities`, read through
   :func:`validate_capability_grant`; this module publishes no capability list of its own.
-* *There is no approval-to-grant relationship, and no effect-class approval map.* The
-  accepted contract gives an `Approval` no field naming a grant it authorised, and it
-  nowhere states which effect classes require one. So the gateway neither invents a
-  requirement nor waives one: an approval that is *supplied* must actually authorize --
-  decided, approved, in-window, for this run -- and a caller that supplies none is
-  making a claim this module cannot check, which is stated here and asserted in the
-  RT-204 tests rather than silently assumed either way.
+* *There is no approval-to-grant relationship and no effect-class approval map,
+  because every action needs an approval* (governed actions slice 4: "All confirmation
+  requirements apply from action 1", CB30.A1, UI29.Q23). The approval is bound to the
+  action's declared `EffectIntent` -- its id, its `request_digest` and its resolved
+  target -- and, under B1, decided through the native broker. An approval for another
+  intent, other bytes or another target authorizes nothing: an edit needs a fresh
+  approval. It must also still be fresh when the effect is issued, not only when it was
+  decided (:data:`MAX_APPROVAL_AGE_AT_ISSUE`).
 * *There is no capability-version pinning and no cross-domain version mapping.* A
   proposal states a `ContractVersion` floor and a candidate states the `ContractVersion`
   it implements; both are compared with :func:`compare_contract_versions`, in that one
@@ -49,7 +50,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final, Protocol
 
 from omnivia_core.contracts.v1 import (
@@ -74,6 +75,7 @@ from omnivia_core.contracts.v1 import (
     Approval,
     CapabilityGrant,
     ContractSemanticError,
+    EffectIntent,
     EvidenceItem,
     PolicySnapshot,
     compare_contract_versions,
@@ -81,6 +83,7 @@ from omnivia_core.contracts.v1 import (
     permits_new_effect,
     validate_approval,
     validate_capability_grant,
+    validate_effect_intent,
     validate_evidence_item,
 )
 from omnivia_core.host_contract.v1 import HOST_OPERATION_EFFECT_CLASSES
@@ -168,6 +171,12 @@ _MESSAGE_PURPOSE_NOT_GRANTED: Final = (
 _MESSAGE_APPROVAL_DOES_NOT_AUTHORIZE: Final = (
     "the recorded approval does not authorize this action"
 )
+_MESSAGE_APPROVAL_REQUIRED: Final = (
+    "every action needs a declared intent and an approval decided for it"
+)
+_MESSAGE_INTENT_NOT_PROPOSED: Final = (
+    "the declared intent is not the action proposed"
+)
 _MESSAGE_EVIDENCE_NOT_AUTHORITATIVE: Final = (
     "evidence this action requires is missing, unretained or subordinate"
 )
@@ -194,6 +203,16 @@ _CONTENT_CHECKSUM_LENGTH: Final = 71
 
 _MAX_LIST_ITEMS: Final = 64
 """The schema `maxItems` shared by the scope and identifier lists read here."""
+
+# ponytail: no record states a number; five minutes matches MAX_PERMISSION_VALIDITY.
+# Revisit when the slice 5 run lifecycle measures the wait from decision to issue.
+MAX_APPROVAL_AGE_AT_ISSUE: Final = timedelta(minutes=5)
+"""How long after its decision an approval may still authorize issuing the effect.
+
+"Changed inputs, expired offers and changed authority require fresh validation" (1 Nov
+B2 handoff §5): an approval is checked against the instant the effect is issued, not
+only against the instant it was decided.
+"""
 
 _IDENTIFIER_RE: Final = re.compile(IDENTIFIER_PATTERN)
 _WORKSPACE_ID_RE: Final = re.compile(WORKSPACE_ID_PATTERN)
@@ -304,6 +323,10 @@ class ActionProposal:
     action must already be grounded in; the accepted contract states no rule making
     evidence mandatory for any particular effect class, so an empty tuple requires
     nothing and states nothing.
+
+    `target_key` is the action's target as Core resolves it *now*, at issue time. It
+    must equal the target the approval was decided for, so a target that has moved
+    since the owner confirmed needs a fresh confirmation.
     """
 
     workspace_id: str
@@ -315,6 +338,7 @@ class ActionProposal:
     requested_scopes: tuple[str, ...]
     idempotency_key: str
     request_digest: str
+    target_key: str
     required_evidence_ids: tuple[str, ...] = ()
 
 
@@ -353,8 +377,8 @@ class RuntimeAuthority:
 
     Every field is a server-side fact read from a persisted record: the run's status,
     the `PolicySnapshot` it is pinned to, the `CapabilityGrant` that policy backs, the
-    `Approval` recorded for a wait, and the evidence the runtime retained. Nothing a
-    proposal says can add to any of it.
+    `EffectIntent` declared for the action, the `Approval` recorded for it, and the
+    evidence the runtime retained. Nothing a proposal says can add to any of it.
 
     `permitted_effect_classes` defaults to empty, so an under-specified authority
     refuses every action rather than permitting a read. It is an explicit allowlist the
@@ -369,6 +393,7 @@ class RuntimeAuthority:
     policy: PolicySnapshot
     grant: CapabilityGrant
     permitted_effect_classes: frozenset[str] = frozenset()
+    effect_intent: EffectIntent | None = None
     approval: Approval | None = None
     evidence: tuple[EvidenceItem, ...] = ()
 
@@ -400,9 +425,10 @@ class AuthorizedInvocation:
     policy_snapshot_id: str
     idempotency_key: str
     request_digest: str
+    effect_intent_id: str
     evidence_item_ids: tuple[str, ...]
     authorized_at: datetime
-    approval_id: str | None = None
+    approval_id: str
 
 
 class BindingResolver(Protocol):
@@ -572,6 +598,7 @@ def _require_well_formed_proposal(proposal: object) -> ActionProposal:
             minimum_length=_CONTENT_CHECKSUM_LENGTH,
             maximum_length=_CONTENT_CHECKSUM_LENGTH,
         )
+        and _usable(proposal.target_key, _IDENTIFIER_RE)
         and _usable_list(proposal.required_evidence_ids, _IDENTIFIER_RE)
     )
     if not canonical:
@@ -599,6 +626,10 @@ def _require_usable_authority(authority: object) -> RuntimeAuthority:
         and type(authority.permitted_effect_classes) is frozenset
         and authority.permitted_effect_classes
         <= frozenset(HOST_OPERATION_EFFECT_CLASSES)
+        and (
+            authority.effect_intent is None
+            or type(authority.effect_intent) is EffectIntent
+        )
         and (authority.approval is None or type(authority.approval) is Approval)
         and type(authority.evidence) is tuple
         and all(type(item) is EvidenceItem for item in authority.evidence)
@@ -694,24 +725,46 @@ def _require_matching_binding(
     return binding
 
 
-def _require_approval_authorizes(
-    approval: Approval | None, authority: RuntimeAuthority
-) -> str | None:
-    """The id of an approval that authorizes, `None` when none was supplied, or a refusal.
+def _require_approved_intent(
+    proposal: ActionProposal, authority: RuntimeAuthority, now: datetime
+) -> tuple[str, str]:
+    """The approval id and the intent id this action is authorized under, or a refusal.
 
-    The accepted contract records an approval against a `Wait` and gives it no field
-    naming a grant or an effect class, and it nowhere states which actions require one.
-    So this decides only what the contract does state: an approval that exists must be
-    for this run, well formed, actually decided, decided *approved*, and decided before
-    the deadline the request set. A rejected, pending, expired or foreign approval
-    authorizes nothing.
+    Every action, whatever its effect class: there is no effect-class approval map,
+    because none is exempt. So both records must be there -- the declared
+    `EffectIntent`, and an `Approval` decided for it -- and neither is a claim the
+    caller makes; both are server facts on the authority.
 
-    A caller supplying no approval is making a claim this module cannot check. It is
-    neither treated as an approval nor as a refusal, and the ambiguity is deliberately
-    left visible here rather than closed by an invented effect-class rule.
+    The intent must be this action: declared through this grant, for this capability,
+    under this idempotency key, over exactly these request bytes. The approval must be
+    for this run, decided *approved* through the native broker (B1; `validate_approval`
+    requires the broker decision on a decided action approval), and bound to that
+    intent, its digest and the target as resolved now -- so an edit to the request or
+    the target needs a fresh approval. And it must still be fresh at `now`, the issue
+    instant: decided no later than now, no longer ago than
+    :data:`MAX_APPROVAL_AGE_AT_ISSUE`, inside the deadline the request set, and that
+    deadline not yet passed.
     """
-    if approval is None:
-        return None
+    approval, intent = authority.approval, authority.effect_intent
+    if approval is None or intent is None:
+        raise _denied(_MESSAGE_APPROVAL_REQUIRED)
+    declared = True
+    try:
+        validate_effect_intent(
+            intent,
+            run_id=authority.run_id,
+            workspace_id=authority.workspace_id,
+            grants=(authority.grant,),
+        )
+    except ContractSemanticError:
+        declared = False
+    if (
+        not declared
+        or intent.capability_id != proposal.capability_id
+        or intent.idempotency_key != proposal.idempotency_key
+        or intent.request_digest != proposal.request_digest
+    ):
+        raise _denied(_MESSAGE_INTENT_NOT_PROPOSED)
     well_formed = True
     try:
         validate_approval(
@@ -719,16 +772,24 @@ def _require_approval_authorizes(
         )
     except ContractSemanticError:
         well_formed = False
-    if not well_formed or approval.decision != APPROVAL_DECISION_APPROVED:
+    if (
+        not well_formed
+        or approval.decision != APPROVAL_DECISION_APPROVED
+        or approval.effect_intent_id != intent.effect_intent_id
+        or approval.request_digest != intent.request_digest
+        or approval.target_key != proposal.target_key
+    ):
         raise _denied(_MESSAGE_APPROVAL_DOES_NOT_AUTHORIZE)
     decided_at = _instant(approval.decided_at)
-    if decided_at is None:
+    if decided_at is None or not decided_at <= now <= (
+        decided_at + MAX_APPROVAL_AGE_AT_ISSUE
+    ):
         raise _denied(_MESSAGE_APPROVAL_DOES_NOT_AUTHORIZE)
     if approval.expires_at is not None:
         expires_at = _instant(approval.expires_at)
-        if expires_at is None or decided_at > expires_at:
+        if expires_at is None or decided_at > expires_at or now >= expires_at:
             raise _denied(_MESSAGE_APPROVAL_DOES_NOT_AUTHORIZE)
-    return approval.approval_id
+    return approval.approval_id, intent.effect_intent_id
 
 
 def _require_retained_evidence(
@@ -800,7 +861,9 @@ def authorize_invocation(
        the proposal -- and that what came back really is that binding;
     10. that every requested scope is carried by both the grant and the binding;
     11. that the purpose is the one the grant was issued for;
-    12. that a supplied approval actually authorizes; and
+    12. that the action's declared intent is this action, and an approval decided
+        through the broker is bound to that intent, its digest and its target, and is
+        still fresh now -- every action, whatever its effect class; and
     13. that every piece of evidence the action requires was recorded by the runtime and
         is retained.
 
@@ -867,8 +930,8 @@ def authorize_invocation(
     if proposal.purpose != authority.grant.purpose:
         raise _refusal(ERROR_CODE_INVALID_PURPOSE, _MESSAGE_PURPOSE_NOT_GRANTED)
 
-    # 12/13. Approval and evidence.
-    approval_id = _require_approval_authorizes(authority.approval, authority)
+    # 12/13. The approved intent, and evidence.
+    approval_id, effect_intent_id = _require_approved_intent(proposal, authority, now)
     evidence_item_ids = _require_retained_evidence(proposal, authority)
 
     return AuthorizedInvocation(
@@ -885,6 +948,7 @@ def authorize_invocation(
         policy_snapshot_id=authority.grant.policy_snapshot_id,
         idempotency_key=proposal.idempotency_key,
         request_digest=proposal.request_digest,
+        effect_intent_id=effect_intent_id,
         evidence_item_ids=evidence_item_ids,
         authorized_at=now,
         approval_id=approval_id,
@@ -892,6 +956,7 @@ def authorize_invocation(
 
 
 __all__ = [
+    "MAX_APPROVAL_AGE_AT_ISSUE",
     "ActionProposal",
     "AuthorizedInvocation",
     "BindingCandidate",
