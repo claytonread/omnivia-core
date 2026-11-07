@@ -63,6 +63,12 @@ key is what makes a second decision structurally impossible rather than merely r
 stored before it appends anything, so a decision that disagrees with its own request
 inserts nothing at all.
 
+An action approval (0092) is bound in its request to one declared intent, its exact
+request digest and its resolved target, and is decided only through
+:func:`record_broker_decision`: under B1 the native broker owns the decision, and a
+verifier the B1-0 gate builds proves the attestation. A new action approval is refused
+while an effect of the same kind on the same target is unresolved or branched.
+
 Two limits of accepted v1 are worth stating rather than papering over. It records no
 requester identity, so this module stores none. And it gives an `Approval` no field
 naming a grant it authorised, so no such edge is stored either -- inventing either
@@ -92,7 +98,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from omnivia_core.contracts.v1 import (
     ATTEMPT_STATUS_RUNNING,
@@ -133,7 +139,10 @@ from omnivia_core.contracts.v1 import (
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.storage.connection import StorageError
-from omnivia_core_runtime.storage.runtime_effect_head import read_effect_head
+from omnivia_core_runtime.storage.runtime_effect_head import (
+    read_effect_head,
+    read_effect_heads,
+)
 
 _STEP_STATUS_WAITING: Final = "waiting"
 
@@ -167,20 +176,26 @@ _CAPABILITY_GRANT_COLUMNS: Final = (
     "grant_digest, grant_byte_length"
 )
 
-#: One `Approval`, joined from the request 0022 stores and the decision and comment it
-#: may later receive. `LEFT JOIN` twice rather than three reads, because pending and
-#: decided are the same record read at two instants and one query says so.
+#: One `Approval`, joined from the request 0022 stores, the intent binding 0092 stores
+#: with it, and the decision, broker decision and comment it may later receive. One
+#: query of `LEFT JOIN`s rather than five reads, because pending and decided are the
+#: same record read at two instants and one query says so.
 _APPROVAL_COLUMNS: Final = (
     "a.approval_id, a.run_id, a.wait_id, a.requested_at_us, a.approver_role, "
     "a.assigned_to, a.escalated_to, a.expires_at_us, d.decision, d.decided_at_us, "
-    "d.decided_by, d.audit_ref, c.comment"
+    "d.decided_by, d.audit_ref, c.comment, b.effect_intent_id, b.request_digest, "
+    "b.target_key, k.broker_decision_id"
 )
 _APPROVAL_SOURCE: Final = (
     "omnivia_runtime_approvals a "
     "LEFT JOIN omnivia_runtime_approval_decisions d "
     "ON d.workspace_id = a.workspace_id AND d.approval_id = a.approval_id "
     "LEFT JOIN omnivia_runtime_approval_comments c "
-    "ON c.workspace_id = a.workspace_id AND c.approval_id = a.approval_id"
+    "ON c.workspace_id = a.workspace_id AND c.approval_id = a.approval_id "
+    "LEFT JOIN omnivia_runtime_approval_intents b "
+    "ON b.workspace_id = a.workspace_id AND b.approval_id = a.approval_id "
+    "LEFT JOIN omnivia_runtime_approval_broker_decisions k "
+    "ON k.workspace_id = a.workspace_id AND k.approval_id = a.approval_id"
 )
 
 
@@ -906,6 +921,8 @@ class RuntimeWriter:
                 "a requested approval carries no decision; record_approval_decision is "
                 "what records one"
             )
+        if approval.effect_intent_id is not None:
+            self._refuse_while_the_same_effect_is_unresolved(approval)
         self.connection.execute(
             "INSERT INTO omnivia_runtime_approvals "
             "(workspace_id, approval_id, run_id, wait_id, requested_at_us, "
@@ -923,7 +940,64 @@ class RuntimeWriter:
                 None if approval.expires_at is None else _instant_us(approval.expires_at),
             ),
         )
+        if approval.effect_intent_id is not None:
+            # 0092 holds the binding to the intent of this run and its exact digest,
+            # and refuses one written after the decision.
+            self.connection.execute(
+                "INSERT INTO omnivia_runtime_approval_intents "
+                "(workspace_id, approval_id, effect_intent_id, request_digest, "
+                "target_key) VALUES (?, ?, ?, ?, ?)",
+                (
+                    self.workspace_id,
+                    approval.approval_id,
+                    approval.effect_intent_id,
+                    approval.request_digest,
+                    approval.target_key,
+                ),
+            )
         self._append_approval_comment(approval)
+
+    def _refuse_while_the_same_effect_is_unresolved(self, approval: Approval) -> None:
+        """Refuse a new action approval while the same effect may already be in the world.
+
+        "A new approval alone does not resolve the duplicate-effect risk" (4 Nov D6), and
+        a fresh model re-proposal carries no link to the one before it. So the rule is
+        keyed on what the effect *is* -- its `effect_kind` and its resolved target --
+        across the workspace: while any bound intent of that kind on that target has a
+        head that is not settled (still predeclared, issued `unknown`, or branched), no
+        new approval for it is admitted (packet N5; refuse rather than disclose).
+        """
+        intent = read_effect_intent(
+            self.connection,
+            workspace_id=self.workspace_id,
+            effect_intent_id=str(approval.effect_intent_id),
+        )
+        if intent is None:
+            raise StorageError(
+                f"effect intent {approval.effect_intent_id!r} is not declared in this "
+                "workspace; an approval is bound only to a declared intent"
+            )
+        same_effect = [
+            str(row[0])
+            for row in self.connection.execute(
+                "SELECT b.effect_intent_id FROM omnivia_runtime_approval_intents b "
+                "JOIN omnivia_runtime_effect_intents i "
+                "ON i.workspace_id = b.workspace_id "
+                "AND i.effect_intent_id = b.effect_intent_id "
+                "WHERE b.workspace_id = ? AND b.target_key = ? AND i.effect_kind = ?",
+                (self.workspace_id, approval.target_key, intent.effect_kind),
+            )
+        ]
+        heads = read_effect_heads(
+            self.connection,
+            workspace_id=self.workspace_id,
+            effect_intent_ids=same_effect,
+        )
+        if any(not head.settled for head in heads.values()):
+            raise StorageError(
+                f"an effect of kind {intent.effect_kind!r} on this target is unresolved "
+                "or branched; a new approval for it waits until that effect settles"
+            )
 
     def record_approval_decision(self, approval: Approval) -> None:
         """Record the one decision an already-requested approval ever receives.
@@ -940,7 +1014,21 @@ class RuntimeWriter:
         the request did not already carry. A comment already recorded is never replaced,
         and a second decision is refused here and then refused again by 0022's primary
         key, which is what makes it structurally impossible rather than merely policed.
+
+        Not an action approval: one bound to an effect intent is decided by the native
+        broker, and :func:`record_broker_decision` is its only path (B1).
         """
+        if (
+            approval.effect_intent_id is not None
+            or approval.broker_decision_id is not None
+        ):
+            raise StorageError(
+                "an approval bound to an effect intent is decided only through the "
+                "native broker; record_broker_decision records one"
+            )
+        self._record_approval_decision(approval)
+
+    def _record_approval_decision(self, approval: Approval) -> None:
         validate_approval(
             approval, run_id=approval.run_id, workspace_id=self.workspace_id
         )
@@ -984,6 +1072,7 @@ class RuntimeWriter:
             decided_at=None,
             decided_by=None,
             audit_reference=None,
+            broker_decision_id=None,
             comment=stored.comment,
         )
         if requested != stored:
@@ -998,6 +1087,13 @@ class RuntimeWriter:
             )
         if stored.comment is None:
             self._append_approval_comment(approval)
+        if approval.broker_decision_id is not None:
+            # Before the decision: 0092 decides a bound approval only behind one.
+            self.connection.execute(
+                "INSERT INTO omnivia_runtime_approval_broker_decisions "
+                "(workspace_id, approval_id, broker_decision_id) VALUES (?, ?, ?)",
+                (self.workspace_id, approval.approval_id, approval.broker_decision_id),
+            )
         self.connection.execute(
             "INSERT INTO omnivia_runtime_approval_decisions "
             "(workspace_id, approval_id, decision, decided_at_us, decided_by, audit_ref) "
@@ -1010,6 +1106,46 @@ class RuntimeWriter:
                 decided_by,
                 audit_reference,
             ),
+        )
+
+    def _record_broker_decision(self, decision: BrokerDecision) -> None:
+        """Record what the native broker decided for one action approval (B1).
+
+        The decision is taken whole from the broker: who decided (`decided_by`, the
+        principal the broker attested), what, when, and its audit reference. Only the
+        approval it answers is read from here, and the broker must have decided exactly
+        the action that approval is bound to -- the same intent, the same request
+        digest and the same target -- or nothing is recorded: Chat showed that action,
+        and an edit to it needs a fresh approval.
+        """
+        stored = read_approval(
+            self.connection,
+            workspace_id=self.workspace_id,
+            approval_id=decision.approval_id,
+        )
+        if stored is None or stored.effect_intent_id is None:
+            raise StorageError(
+                f"approval {decision.approval_id!r} is not an action approval in this "
+                "workspace; the broker decides only an approval bound to an intent"
+            )
+        if (
+            decision.effect_intent_id,
+            decision.request_digest,
+            decision.target_key,
+        ) != (stored.effect_intent_id, stored.request_digest, stored.target_key):
+            raise StorageError(
+                f"the broker decided an action other than the one approval "
+                f"{decision.approval_id!r} is bound to; an edit needs a fresh approval"
+            )
+        self._record_approval_decision(
+            replace(
+                stored,
+                decision=decision.decision,
+                decided_at=decision.decided_at,
+                decided_by=decision.decided_by,
+                audit_reference=decision.audit_reference,
+                broker_decision_id=decision.broker_decision_id,
+            )
         )
 
     def issue_capability_grant(self, grant: CapabilityGrant) -> None:
@@ -1847,6 +1983,65 @@ def request_approval(
         writer.request_approval(approval)
 
 
+@dataclass(frozen=True, slots=True)
+class BrokerDecision:
+    """What the native broker attests it decided for one action approval (B1).
+
+    The broker owns an action's permission prompt and its decision; this is the
+    decision as Core receives it, after the broker's attestation was verified. It names
+    the exact action decided -- intent, request digest, resolved target -- so Core can
+    refuse a decision about anything other than what the approval is bound to.
+    """
+
+    broker_decision_id: str
+    approval_id: str
+    effect_intent_id: str
+    request_digest: str
+    target_key: str
+    decision: str
+    decided_by: str
+    decided_at: str
+    audit_reference: str
+
+
+class BrokerDecisionVerifier(Protocol):
+    """Turns one broker attestation into the decision it attests, or raises.
+
+    The seam the B1-0 gate fills: whatever proves an attestation came from the
+    qualified native broker (its signing identity and entitlement) lives behind it. No
+    production implementation exists, so no broker decision is recorded in production.
+    """
+
+    def verify(self, attestation: bytes) -> BrokerDecision: ...
+
+
+def record_broker_decision(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    attestation: bytes,
+    verifier: BrokerDecisionVerifier,
+) -> None:
+    """Verify one broker attestation and record its decision, in its own transaction.
+
+    The only path an action approval is decided by. Verification comes first and
+    writes nothing; a verifier that raises, or answers with anything but a
+    `BrokerDecision`, records nothing at all.
+    """
+    decision = verifier.verify(attestation)
+    if type(decision) is not BrokerDecision:
+        raise StorageError("a broker verifier answers with a BrokerDecision or raises")
+    with runtime_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        writer._record_broker_decision(decision)
+
+
 def record_approval_decision(
     connection: sqlite3.Connection,
     identity: ServiceInstanceIdentity,
@@ -2436,6 +2631,10 @@ def _approval_from_row(workspace_id: str, row: tuple[Any, ...]) -> Approval:
         decided_by=None if row[10] is None else str(row[10]),
         audit_reference=None if row[11] is None else str(row[11]),
         comment=None if row[12] is None else str(row[12]),
+        effect_intent_id=None if row[13] is None else str(row[13]),
+        request_digest=None if row[14] is None else str(row[14]),
+        target_key=None if row[15] is None else str(row[15]),
+        broker_decision_id=None if row[16] is None else str(row[16]),
     )
 
 
@@ -2801,6 +3000,8 @@ def read_workspace_run_ids(
 
 __all__ = [
     "BlobAvailability",
+    "BrokerDecision",
+    "BrokerDecisionVerifier",
     "RunAdmission",
     "RunSnapshot",
     "RuntimeWriter",
@@ -2845,6 +3046,7 @@ __all__ = [
     "read_run_waits",
     "read_workspace_run_ids",
     "record_approval_decision",
+    "record_broker_decision",
     "record_local_effect",
     "record_step_status",
     "request_approval",

@@ -581,7 +581,7 @@ def test_0091_upgrades_a_0088_workspace_and_its_trigger_then_takes_a_schedule(tm
         finally:
             holder.connection.close()
 
-    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [91]
+    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [91, 92]
     upgraded = m1.take_ownership(path, workspace_id=WS)
     try:
         after = Workspace(upgraded)
