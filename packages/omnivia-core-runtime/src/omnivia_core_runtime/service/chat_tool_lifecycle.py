@@ -734,6 +734,16 @@ def record_provider_tool_result(
         raise ChatToolLifecycleConflict("provider-reported tool result conflicts with the durable result")
     if call.state in _TERMINAL_TOOL_STATES:
         raise ChatToolLifecycleConflict("terminal tool call has no matching provider result")
+    # B5 (1): a result that arrives after its turn settled -- a stop committed while the
+    # call was outstanding -- changes nothing. A stop leaves the call as it was (settlement
+    # rewrites no call), so without this a late result would run the call to `succeeded`
+    # under a turn that already ended. One check suffices: the worker holds the SQLite
+    # gate for the whole of this function, and a stop can commit only between events.
+    if _require_turn(connection, workspace_id=workspace_id, turn_id=call.turn_id).state not in {
+        "running",
+        "waiting",
+    }:
+        raise ChatToolLifecycleConflict("the call's turn already ended; a late result changes nothing")
 
     if call.state == "proposed":
         call = approve_tool_call(
