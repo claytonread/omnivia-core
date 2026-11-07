@@ -3333,6 +3333,7 @@ class ChatGenerationExecutor:
             or not _PROVIDER_ID.fullmatch(provider_call_id)
             or not isinstance(provider_step_id, str)
             or not _PROVIDER_ID.fullmatch(provider_step_id)
+            or not isinstance(tool_name, str)
             or not 1 <= name_bytes <= 128
             or not isinstance(arguments, Mapping)
         ):
