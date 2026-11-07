@@ -256,6 +256,7 @@ CHAT_QUERIES = {
                 "actorId": "actor-1",
                 "state": "listening",
                 "playback": "idle",
+                "turn": "running",
                 "version": 3,
                 "createdAt": "2026-11-06T00:00:00Z",
                 "updatedAt": "2026-11-06T00:00:01Z",

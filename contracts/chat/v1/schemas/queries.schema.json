@@ -356,7 +356,7 @@
     },
     "VoiceSessionState": {
       "title": "VoiceSessionState",
-      "description": "R151.D14 (V1-3c): a voice session's capture and turn state, which only Platform's acknowledged facts move (`commands.schema.json#/$defs/VoiceSessionFact`). `connecting` until readiness is confirmed; `ready` between turns; `listening` while capture is acknowledged; `review` once capture has stopped and the transcript is in the pinned draft, waiting for an explicit Send or a discard; `thinking` while the submitted turn runs; `interrupted` after an owner, device, permission, lock or sleep loss during capture (spec §5.1; push-to-talk has no paused capture); `failed` after a readiness or transcriber failure; `ended`, terminal, which `ArchiveConversation` and `DeleteConversation` also write for the Conversation's live sessions, and the Conversation's first `SubmitMessage` for its branch-less ones, so a session never outlives its destination or keeps counting as its actor's capture owner. Read-aloud is the separate `VoiceSessionPlayback` (spec §1 item 2, §5.2).",
+      "description": "R151.D14 (V1-3c): a voice session's capture state, which only Platform's acknowledged facts move (`commands.schema.json#/$defs/VoiceSessionFact`); the turn is the separate `VoiceSessionTurn`. `connecting` until readiness is confirmed; `ready` between turns; `listening` while capture is acknowledged, whether or not a turn runs; `review` once capture has stopped and the transcript is in the pinned draft, waiting for an explicit Send or a discard; `thinking` while the submitted turn runs with nothing captured or waiting -- exactly `ready` with the turn running, from which a press captures (owner decision B10 (c)); `interrupted` after an owner, device, permission, lock or sleep loss during capture (spec §5.1; push-to-talk has no paused capture); `failed` after a readiness or transcriber failure; `ended`, terminal, which `ArchiveConversation` and `DeleteConversation` also write for the Conversation's live sessions, and the Conversation's first `SubmitMessage` for its branch-less ones, so a session never outlives its destination or keeps counting as its actor's capture owner. Read-aloud is the separate `VoiceSessionPlayback` (spec §1 item 2, §5.2).",
       "enum": ["connecting", "ready", "listening", "review", "thinking", "interrupted", "failed", "ended"]
     },
     "VoiceSessionPlayback": {
@@ -364,12 +364,17 @@
       "description": "R151.D14 (V1-3c): read-aloud, separate from the session's capture and turn state, so a turn settles while read-aloud plays and stopping read-aloud stops nothing else. `idle`, `speaking`, `paused`, or `failed` (the last read-aloud failed). Never `speaking` or `paused` while `listening`: the microphone does not record OmniVia's own speech; `idle` once `ended`.",
       "enum": ["idle", "speaking", "paused", "failed"]
     },
+    "VoiceSessionTurn": {
+      "title": "VoiceSessionTurn",
+      "description": "R151.D14 (V1-3c), owner decision B10 (c): the turn Platform last reported, separate from the session's capture state so the reply's facts never touch a capture. `running` from `turn_submitted` until `turn_settled`, `idle` otherwise; `running` in `thinking`, `idle` in `ready`, either in the other states. A session starts `idle`, and `ended` keeps the last one reported.",
+      "enum": ["idle", "running"]
+    },
     "VoiceSession": {
       "title": "VoiceSession",
-      "description": "R151.D14 (V1-3c): Core's voice session record. Identity (server-issued), the pinned destination (the Conversation and branch it started on -- no `branchId` for a session started in a new chat before its first branch -- and the actor whose `normal` draft there receives its transcripts), state, playback, version and times; never audio, transcript text or device detail. `interruption` is stated exactly when the state is `interrupted`, and `failure` exactly when it is `failed`.",
+      "description": "R151.D14 (V1-3c): Core's voice session record. Identity (server-issued), the pinned destination (the Conversation and branch it started on -- no `branchId` for a session started in a new chat before its first branch -- and the actor whose `normal` draft there receives its transcripts), state, turn, playback, version and times; never audio, transcript text or device detail. `interruption` is stated exactly when the state is `interrupted`, and `failure` exactly when it is `failed`. `turn` is the turn Platform reported on this session, not Chat's turn itself (named limit, `commands.schema.json#/$defs/VoiceSessionFact`): a session started while Chat's turn runs starts `idle` until Platform reports `turn_submitted` on it, Core never clears a running turn on its own, and Chat's own turn admission, not this record, refuses a second Send.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["actorId", "conversationId", "createdAt", "playback", "state", "updatedAt", "version", "voiceSessionId"],
+      "required": ["actorId", "conversationId", "createdAt", "playback", "state", "turn", "updatedAt", "version", "voiceSessionId"],
       "properties": {
         "voiceSessionId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/VoiceSessionId" },
         "conversationId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ConversationId" },
@@ -377,6 +382,7 @@
         "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
         "state": { "$ref": "#/$defs/VoiceSessionState" },
         "playback": { "$ref": "#/$defs/VoiceSessionPlayback" },
+        "turn": { "$ref": "#/$defs/VoiceSessionTurn" },
         "interruption": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/VoiceSessionInterruption" },
         "failure": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/VoiceSessionFailure" },
         "version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },

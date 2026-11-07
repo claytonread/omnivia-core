@@ -18,12 +18,21 @@ transaction of the command that causes it and each only ever an end or a stop: a
 or deleting its Conversation ends it; a branch-less one's first send ends it; and an
 accepted `capture_started` of another of the actor's sessions interrupts it (`owner`) if
 it was still `listening`. `ReportVoiceSessionFact` states one
-fact Platform observed, at the version it last saw. The session's capture and turn state
-and its read-aloud playback are separate (spec §1 item 2, §5.2): :data:`_TRANSITIONS`
-moves the state and :data:`_PLAYBACK` moves playback, so a turn settles while read-aloud
-plays and stopping read-aloud stops only read-aloud. A fact either table refuses is a
-conflict that changes nothing, and nothing here moves a session on its own -- no timer,
-retry or resume. No fact reaches `listening` from `interrupted` or `failed`: an
+fact Platform observed, at the version it last saw. The session's capture state, its
+turn and its read-aloud playback are separate (spec §1 item 2, §5.2): :data:`_TRANSITIONS`
+moves the state, :data:`_TURN` the turn and :data:`_PLAYBACK` playback, so a turn settles
+while read-aloud plays and stopping read-aloud stops only read-aloud. A fact either table
+refuses is a conflict that changes nothing, and nothing here moves a session on its own --
+no timer, retry or resume.
+
+A press while a reply streams (owner decision B10 (c)): `capture_started` is taken from
+`thinking`, and the turn is its own field, so the reply's `turn_settled` -- in any live
+state -- moves only the turn: a capture it lands in stays `listening` until Platform
+reports its stop, and the review that follows holds its transcript for an explicit Send.
+One state machine: `thinking` is exactly `ready` while a turn runs, so a fact that would
+enter `ready` then enters `thinking`, and `turn_settled` takes `thinking` to `ready`;
+`turn_submitted` needs the turn idle, so a second Send's report while one runs -- from
+`thinking` or from the review of a capture made during it -- is a conflict. No fact reaches `listening` from `interrupted` or `failed`: an
 interruption (the spec's "recording/paused -> interrupted", owner/device/permission/
 lock/sleep loss, §5.1) goes to review (`recovered`) or to a fresh readiness check
 (`reconnecting`), and capture needs a new acknowledged source start ("never automatic
@@ -31,9 +40,13 @@ microphone restart"), with read-aloud stopped; the capture start then interrupts
 other `listening` session of the actor (one capture owner, spec §1 item 4). `turn_submitted` records an explicit Send Platform
 already made; it submits nothing.
 
-Named limits: a press while a turn runs is refused (no record requires it); the session
-records Platform's turn facts but is not linked to the Chat turn itself, so Chat's own
-turn admission, not this record, refuses a second Send;
+Named limits: the session records Platform's turn facts but is not linked to the Chat turn
+itself. A session started while Chat's turn runs (the successor of a new chat's first send,
+or a new session after an explicit `ended` mid-turn) starts with its turn idle, and Platform
+reports `turn_submitted` on it right after `readiness_confirmed` (`ready`/idle ->
+`thinking`/running); Core never clears a running turn on its own, so after a reload
+Platform reconciles with Chat's turn and reports `turn_settled` if that turn no longer runs;
+and Chat's own turn admission, not this record, refuses a second Send;
 `INSERT/UPDATE OR REPLACE` bypass 0089's DELETE guard, and its two partial unique indexes
 widen that (a fenced `UPDATE OR REPLACE ... SET state = 'listening'` on one session
 deletes the actor's other, capturing one); the service issues neither. The
@@ -78,20 +91,27 @@ _STATES: Final = frozenset(
     {"connecting", "ready", "listening", "review", "thinking", "interrupted", "failed", "ended"}
 )
 
-#: State facts: fact -> (the states it leaves, the state it enters, the failure it records).
-_TRANSITIONS: Final[Mapping[str, tuple[frozenset[str], str, str | None]]] = {
+#: State facts: fact -> (the states it leaves, the state it enters -- `None` for the state it
+#: was in -- and the failure it records).
+_TRANSITIONS: Final[Mapping[str, tuple[frozenset[str], str | None, str | None]]] = {
     "readiness_confirmed": (frozenset({"connecting"}), "ready", None),
-    "capture_started": (frozenset({"ready", "review"}), "listening", None),
+    "capture_started": (frozenset({"ready", "review", "thinking"}), "listening", None),
     "capture_stopped": (frozenset({"listening"}), "review", None),
     "transcript_discarded": (frozenset({"review"}), "ready", None),
     "turn_submitted": (frozenset({"ready", "review"}), "thinking", None),
-    "turn_settled": (frozenset({"thinking"}), "ready", None),
+    "turn_settled": (_STATES - {"ended"}, None, None),
     "capture_interrupted": (frozenset({"listening"}), "interrupted", None),
     "recovered": (frozenset({"interrupted"}), "review", None),
     "readiness_failed": (frozenset({"connecting", "ready", "review", "thinking"}), "failed", "readiness"),
     "transcriber_failed": (frozenset({"listening", "review"}), "failed", "transcriber"),
     "reconnecting": (frozenset({"interrupted", "failed"}), "connecting", None),
     "ended": (_STATES - {"ended"}, "ended", None),
+}
+
+#: Turn facts also move the separate turn: fact -> (the turn it leaves, the turn it enters).
+_TURN: Final[Mapping[str, tuple[str, str]]] = {
+    "turn_submitted": ("idle", "running"),
+    "turn_settled": ("running", "idle"),
 }
 
 #: Playback facts, which leave the state as it is: fact -> (the playback it leaves, the
@@ -115,7 +135,7 @@ _MESSAGE_TRANSITION: Final = "the voice session's current state does not take th
 
 _COLUMNS: Final = (
     "voice_session_id, conversation_id, branch_id, actor_id, state, playback, interruption, "
-    "failure, version, created_at_us, updated_at_us"
+    "failure, version, created_at_us, updated_at_us, turn"
 )
 
 
@@ -131,6 +151,7 @@ def _session(row: tuple[Any, ...]) -> dict[str, Any]:
         "actorId": row[3],
         "state": row[4],
         "playback": row[5],
+        "turn": row[11],
         "version": row[8],
         "createdAt": timestamp(row[9]),
         "updatedAt": timestamp(row[10]),
@@ -232,8 +253,8 @@ def _start(request: Mapping[str, Any]) -> ChatCommand:
         session_id = f"voice-{settlement.outcome_id}"
         connection.execute(
             "INSERT INTO omnivia_chat_voice_sessions (workspace_id, voice_session_id, conversation_id, "
-            "branch_id, actor_id, state, playback, version, created_at_us, updated_at_us) "
-            "VALUES (?, ?, ?, ?, ?, 'connecting', 'idle', 1, ?, ?)",
+            "branch_id, actor_id, state, playback, turn, version, created_at_us, updated_at_us) "
+            "VALUES (?, ?, ?, ?, ?, 'connecting', 'idle', 'idle', 1, ?, ?)",
             (
                 workspace_id,
                 session_id,
@@ -249,14 +270,14 @@ def _start(request: Mapping[str, Any]) -> ChatCommand:
     return command
 
 
-def _next(request: Mapping[str, Any], row: tuple[Any, ...]) -> tuple[str, str, str | None, str | None]:
-    """The (state, playback, interruption, failure) one fact takes the session to, or a conflict."""
-    state, playback, fact = row[0], row[1], request["fact"]
+def _next(request: Mapping[str, Any], row: tuple[Any, ...]) -> tuple[str, str, str | None, str | None, str]:
+    """The (state, playback, interruption, failure, turn) one fact takes the session to, or a conflict."""
+    state, playback, turn, fact = row[0], row[1], row[5], request["fact"]
     if fact in _PLAYBACK:
         sources, target, states = _PLAYBACK[fact]
         if playback not in sources or (states is not None and state not in states):
             raise ChatAggregateConflict(_MESSAGE_TRANSITION)
-        return state, target, row[2], row[3]
+        return state, target, row[2], row[3], turn
     sources, target_state, target_failure = _TRANSITIONS[fact]
     if state not in sources:
         raise ChatAggregateConflict(_MESSAGE_TRANSITION)
@@ -264,7 +285,19 @@ def _next(request: Mapping[str, Any], row: tuple[Any, ...]) -> tuple[str, str, s
         # The microphone never records OmniVia's own speech: a press stops read-aloud
         # first, and Platform acknowledges that before the capture start.
         raise ChatAggregateConflict(_MESSAGE_TRANSITION)
-    return target_state, "idle" if fact == "ended" else playback, request.get("interruption"), target_failure
+    interruption = request.get("interruption")
+    if fact in _TURN:
+        if turn != _TURN[fact][0]:
+            raise ChatAggregateConflict(_MESSAGE_TRANSITION)
+        turn = _TURN[fact][1]
+    if target_state is None:
+        # `turn_settled` (B10 (c)): the reply settled, so only the turn moves -- a capture,
+        # review, interruption or failure it lands in stays exactly as it was.
+        target_state, interruption, target_failure = state, row[2], row[3]
+    if target_state in ("ready", "thinking"):
+        # One state machine: `thinking` is `ready` while a turn runs.
+        target_state = "thinking" if turn == "running" else "ready"
+    return target_state, "idle" if fact == "ended" else playback, interruption, target_failure, turn
 
 
 def _report(request: Mapping[str, Any]) -> ChatCommand:
@@ -274,7 +307,7 @@ def _report(request: Mapping[str, Any]) -> ChatCommand:
             connection, workspace_id=workspace_id, conversation_id=request["conversationId"]
         )
         row = connection.execute(
-            "SELECT state, playback, interruption, failure, version FROM omnivia_chat_voice_sessions "
+            "SELECT state, playback, interruption, failure, version, turn FROM omnivia_chat_voice_sessions "
             "WHERE workspace_id = ? AND voice_session_id = ? AND actor_id = ? "
             "AND conversation_id = ? AND branch_id IS ?",
             (
@@ -293,7 +326,7 @@ def _report(request: Mapping[str, Any]) -> ChatCommand:
         version = row[4]
         if version != request["expectedVersion"]:
             raise ChatAggregateConflict(_MESSAGE_VERSION)
-        state, playback, interruption, failure = _next(request, tuple(row))
+        state, playback, interruption, failure, turn = _next(request, tuple(row))
         if request["fact"] == "capture_started":
             # One capture owner (spec §1 item 4). Platform acknowledged this source start,
             # so any other session of the actor still recorded `listening` -- its stop lost
@@ -308,13 +341,14 @@ def _report(request: Mapping[str, Any]) -> ChatCommand:
             )
         connection.execute(
             "UPDATE omnivia_chat_voice_sessions SET state = ?, playback = ?, interruption = ?, "
-            "failure = ?, version = ?, updated_at_us = max(updated_at_us, ?) "
+            "failure = ?, turn = ?, version = ?, updated_at_us = max(updated_at_us, ?) "
             "WHERE workspace_id = ? AND voice_session_id = ?",
             (
                 state,
                 playback,
                 interruption,
                 failure,
+                turn,
                 version + 1,
                 settlement.settled_at_us,
                 workspace_id,
