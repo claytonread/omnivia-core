@@ -821,6 +821,17 @@
       "sha256": "baa3b14e8f6c4fada666d2e370241e47c3f675163743ec315da8252dd573eb52",
       "introduced_commit": "098907b32e792c94ee3caf3cbf7b1731aa9263fd",
       "accepted_commit": null
+    },
+    {
+      "number": 92,
+      "filename": "0092_runtime_action_approvals.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 91,
+      "sha256": "8a87519a3d443ffab8def27d036f420331235b6924a048800e1f88eb9d39e1f8",
+      "introduced_commit": "88b7ab1956721286e04424645a7ad367c975eea0",
+      "accepted_commit": null
     }
   ]
 }
