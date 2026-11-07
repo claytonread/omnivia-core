@@ -612,6 +612,10 @@
 #     scope is the reply's own `chat.turn` Workflow Run, which Agent Status labels as
 #     this reply's Run; it names no Agent, and a Run of any other Workflow bound to
 #     the job is never projected, linked or dispatched under. Nothing moves.
+#   queries.schema.json#/$defs/ConversationSnapshotResult `toolCalls` -- R151 B5
+#     (2), description only: the calls are ordered as the work was done (job in
+#     `generationJobs` order, then attempt, then step), never by the clock, whose
+#     ties a `toolCallId` hash broke. Nothing moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -716,7 +720,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "b6bcd291f7d644c7c68a0c80506e6c55bb347e84533471d706c2b1abd5b201e0"
+    "4ca98d648d84a41f484934bf80d53a742f33c2ffb49730eb9e239c139855e3d3"
 )
 
 

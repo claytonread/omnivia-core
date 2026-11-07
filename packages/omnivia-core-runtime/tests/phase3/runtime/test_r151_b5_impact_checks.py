@@ -315,6 +315,36 @@ def test_b5_2_same_millisecond_events_keep_canonical_order(seeded: Any) -> None:
         assert [step["state"] for step in steps] == ["prepared", "policy_checking", "running", "succeeded"]
 
 
+def test_b5_2_a_clock_that_does_not_move_cannot_reorder_the_snapshot_tool_calls(
+    seeded: Any,  # noqa: F811
+) -> None:
+    """Eight calls in one tick: the clock ties them all, and the order must not come from it."""
+    names = [f"tool_{index}" for index in range(8)]
+
+    def script(request: Any) -> Iterator[dict[str, Any]]:
+        yield wire(request, 0, "stream-start")
+        for ordinal, name in enumerate(names, start=1):
+            yield wire(
+                request, ordinal, "tool-call",
+                toolCallId=f"call-{ordinal}", stepId="step-1", toolName=name, input={},
+            )
+        yield wire(request, 9, "finish", finishReason="tool-calls")
+
+    run(seeded, Scripted(script))  # the default test clock never moves
+
+    inputs = chat.read_conversation_snapshot_inputs(
+        seeded.connection, workspace_id=WORKSPACE_ID, conversation_id=CONVERSATION_ID, actor_id=ACTOR_ID
+    )
+    assert inputs is not None
+    assert len({call.created_at_us for call in inputs.tool_calls}) == 1, "the premise: one tick"
+    assert [call.tool_name for call in inputs.tool_calls] == names
+    [turn_id] = {call.turn_id for call in inputs.tool_calls}
+    assert [
+        call.tool_name
+        for call in chat.read_chat_tool_calls(seeded.connection, workspace_id=WORKSPACE_ID, turn_id=turn_id)
+    ] == names
+
+
 # ---------------------------------------------------------------------------
 # B5 (3): the raw provider name in `tool.call`
 # ---------------------------------------------------------------------------
