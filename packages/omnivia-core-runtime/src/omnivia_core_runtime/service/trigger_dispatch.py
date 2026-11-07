@@ -151,6 +151,7 @@ from omnivia_core_runtime.storage.trigger_telemetry import (
     count_posted_occurrences,
     list_current_schedules,
     read_latest_accepted_view,
+    read_latest_scheduled_views,
     read_schedule_progress,
     read_trigger_telemetry,
     transaction_local_telemetry_writer,
@@ -564,19 +565,17 @@ class ScheduleDispatcher:
         # occurrence becomes missed once it is too late to post.
 
     def _unresolved_runs(self) -> int:
-        """The workspace's scheduled runs whose exposure has not ended: one per schedule at most.
+        """The workspace's scheduled runs whose exposure has not ended: one per trigger at most.
 
-        Each schedule's latest accepted run is the only one that can be unresolved, because an
-        unresolved run holds its schedule's next occurrence (step 5).
+        Every trigger that ever posted, not only the current schedules: a trigger re-declared
+        without a schedule still has the run its last post started. That latest post is the
+        only one that can be unresolved, because an unresolved run holds its trigger's next
+        occurrence (step 5).
         """
-        # ponytail: one read per schedule per post; a count query if schedules grow past dozens.
+        # ponytail: one view read per posting trigger per post; a count query if that grows.
         return sum(
-            holds_next_occurrence(
-                read_latest_accepted_view(
-                    self.service.connection, workspace_id=self.workspace_id, declaration=declaration
-                )
-            )
-            for declaration, _record in list_current_schedules(
+            holds_next_occurrence(view)
+            for view in read_latest_scheduled_views(
                 self.service.connection, workspace_id=self.workspace_id
             )
         )

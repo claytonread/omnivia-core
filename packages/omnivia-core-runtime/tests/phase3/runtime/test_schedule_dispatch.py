@@ -787,6 +787,26 @@ def test_one_execution_slot_holds_another_schedule_s_occurrence(declared: Worksp
     assert declared.observations() == [(us(D1), "dead_lettered", "automation_concurrency", 0, 0)]
 
 
+def test_a_trigger_re_declared_without_its_schedule_still_holds_the_slot(declared: Workspace) -> None:
+    """Its last post's run is still unresolved, so another schedule's occurrence waits."""
+    declared.at(D1 + timedelta(seconds=5))
+    declared.dispatcher().run_pass()  # `morning-brief` posts; its run stays `admitted`
+    assert isinstance(
+        declared.declare(carried=False, configuration_digest="sha256:" + "d" * 64), SuccessResponseEnvelope
+    )
+    assert [declaration.trigger_id for declaration, _ in list_current_schedules(
+        declared.connection, workspace_id=WS
+    )] == [], "the premise: no current schedule names morning-brief"
+    assert isinstance(declared.declare(trigger_id="evening-brief"), SuccessResponseEnvelope)
+
+    declared.at(D1 + DAY + timedelta(seconds=5))
+    declared.dispatcher().run_pass()
+    assert len(declared.posted()) == 1
+    assert declared.rows(
+        f"SELECT delivery_status, delivery_reason FROM {OBSERVATIONS} WHERE trigger_id = 'evening-brief'"
+    ) == [("dead_lettered", "automation_concurrency")]
+
+
 def test_a_schedule_s_catch_up_window_counts_only_up_to_the_profile_ceiling(ws: Workspace) -> None:
     assert isinstance(ws.declare(spec(catch_up_window_ms=3 * 3_600_000)), SuccessResponseEnvelope)
     ws.at(D1 + timedelta(hours=2))  # inside the declared 3 hours, past the profile's 1 hour
