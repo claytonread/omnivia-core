@@ -188,24 +188,40 @@ _CAPABILITY_GRANT_COLUMNS: Final = (
 #: One `Approval`, joined from the request 0022 stores, the intent binding 0092 stores
 #: with it, and the decision, broker decision and comment it may later receive. One
 #: query of `LEFT JOIN`s rather than five reads, because pending and decided are the
-#: same record read at two instants and one query says so.
-_APPROVAL_COLUMNS: Final = (
+#: same record read at two instants and one query says so. A workspace stopped before
+#: 0092 has no binding or broker table, so there every approval reads unbound.
+_APPROVAL_COLUMNS_0022: Final = (
     "a.approval_id, a.run_id, a.wait_id, a.requested_at_us, a.approver_role, "
     "a.assigned_to, a.escalated_to, a.expires_at_us, d.decision, d.decided_at_us, "
-    "d.decided_by, d.audit_ref, c.comment, b.effect_intent_id, b.request_digest, "
-    "b.target_key, k.broker_decision_id"
+    "d.decided_by, d.audit_ref, c.comment"
 )
-_APPROVAL_SOURCE: Final = (
+_APPROVAL_SOURCE_0022: Final = (
     "omnivia_runtime_approvals a "
     "LEFT JOIN omnivia_runtime_approval_decisions d "
     "ON d.workspace_id = a.workspace_id AND d.approval_id = a.approval_id "
     "LEFT JOIN omnivia_runtime_approval_comments c "
-    "ON c.workspace_id = a.workspace_id AND c.approval_id = a.approval_id "
+    "ON c.workspace_id = a.workspace_id AND c.approval_id = a.approval_id"
+)
+_APPROVAL_SELECT: Final = (
+    f"SELECT {_APPROVAL_COLUMNS_0022}, b.effect_intent_id, b.request_digest, "
+    f"b.target_key, k.broker_decision_id FROM {_APPROVAL_SOURCE_0022} "
     "LEFT JOIN omnivia_runtime_approval_intents b "
     "ON b.workspace_id = a.workspace_id AND b.approval_id = a.approval_id "
     "LEFT JOIN omnivia_runtime_approval_broker_decisions k "
-    "ON k.workspace_id = a.workspace_id AND k.approval_id = a.approval_id"
+    "ON k.workspace_id = a.workspace_id AND k.approval_id = a.approval_id "
 )
+_APPROVAL_SELECT_PRE_0092: Final = (
+    f"SELECT {_APPROVAL_COLUMNS_0022}, NULL, NULL, NULL, NULL "
+    f"FROM {_APPROVAL_SOURCE_0022} "
+)
+
+
+def _approval_select(connection: sqlite3.Connection) -> str:
+    return (
+        _APPROVAL_SELECT
+        if _declares_intent_targets(connection)
+        else _APPROVAL_SELECT_PRE_0092
+    )
 
 
 def _timestamp(value: int) -> str:
@@ -987,8 +1003,9 @@ class RuntimeWriter:
         or bind between them; there is no second connection to race.
 
         The approval must state the very target its intent declared, and an intent that
-        declared none (a legacy or non-action intent) is never bound; 0092's trigger
-        holds both again for any writer.
+        declared none (a legacy or non-action intent) is never bound; and the intent is
+        bound only while it is still predeclared, never once it carries any settlement.
+        0092's trigger holds all three again for any writer.
         """
         intent = read_effect_intent(
             self.connection,
@@ -1009,6 +1026,15 @@ class RuntimeWriter:
             raise StorageError(
                 f"approval {approval.approval_id!r} names a target other than the one "
                 f"effect intent {intent.effect_intent_id!r} declared"
+            )
+        if self._exists(
+            "SELECT 1 FROM omnivia_runtime_effect_settlements "
+            "WHERE workspace_id = ? AND effect_intent_id = ?",
+            (self.workspace_id, intent.effect_intent_id),
+        ):
+            raise StorageError(
+                f"effect intent {intent.effect_intent_id!r} is already issued or "
+                "settled; an approval is bound to its intent only while it is predeclared"
             )
         same_effect = [
             str(row[0])
@@ -2696,8 +2722,7 @@ def read_approval(
 ) -> Approval | None:
     """One approval by identifier, or `None` when this workspace holds no such request."""
     row = connection.execute(
-        f"SELECT {_APPROVAL_COLUMNS} FROM {_APPROVAL_SOURCE} "
-        "WHERE a.workspace_id = ? AND a.approval_id = ?",
+        _approval_select(connection) + "WHERE a.workspace_id = ? AND a.approval_id = ?",
         (workspace_id, approval_id),
     ).fetchone()
     if row is None:
@@ -2710,8 +2735,7 @@ def read_run_approvals(
 ) -> tuple[Approval, ...]:
     """Every approval this run asked for, in request order then identifier order."""
     rows = connection.execute(
-        f"SELECT {_APPROVAL_COLUMNS} FROM {_APPROVAL_SOURCE} "
-        "WHERE a.workspace_id = ? AND a.run_id = ? "
+        _approval_select(connection) + "WHERE a.workspace_id = ? AND a.run_id = ? "
         "ORDER BY a.requested_at_us, a.approval_id",
         (workspace_id, run_id),
     ).fetchall()

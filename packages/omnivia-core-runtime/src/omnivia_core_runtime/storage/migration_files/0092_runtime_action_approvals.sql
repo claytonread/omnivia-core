@@ -1,7 +1,7 @@
 -- An action approval's binding to its intent, and its broker decision (governed actions 4).
 --
--- Additive only. Three append-only tables with their statement triggers, and one further
--- BEFORE INSERT trigger on 0022's decisions table. No table, index or column of 0022 or
+-- Additive only. Three append-only tables with their statement triggers, and two further
+-- BEFORE INSERT triggers on 0022's decisions table. No table, index or column of 0022 or
 -- 0023 is altered, none of their triggers is replaced, and this migration performs no
 -- DML: no existing approval is honestly an action approval, so none is made one, and no
 -- existing intent is given a target.
@@ -37,9 +37,17 @@
 -- kind declaring that target, bound or not; that check reads settlement heads and stays
 -- the writer's.
 --
+-- A binding is recorded while its intent is still only predeclared: once the intent has
+-- any settlement (issue appends `unknown`; every later outcome counts too), an approval
+-- bound to it would confirm an effect already in the world, so none is bound after.
+--
 -- UPDATE and DELETE abort unconditionally on all three tables, for the current fenced
--- owner too. Every comment in this file sits between statements and never inside one,
--- for the fingerprint-loader reason 0018 states.
+-- owner too. With recursive_triggers off, INSERT OR REPLACE / REPLACE INTO deletes a
+-- conflicting row without running a DELETE trigger (0011 states the same), so each
+-- insert guard also refuses an identity that already exists -- every primary and
+-- unique key of the three tables, and 0022's decision key -- before conflict handling
+-- runs. Every comment in this file sits between statements and never inside one, for
+-- the fingerprint-loader reason 0018 states.
 
 CREATE TABLE IF NOT EXISTS omnivia_runtime_effect_intent_targets (
     workspace_id      TEXT NOT NULL,
@@ -82,6 +90,10 @@ BEGIN
               AND l.lifecycle IN ('acquiring', 'held', 'draining'))
        OR NEW.workspace_id IS NOT (
             SELECT workspace_id FROM omnivia_workspace_state WHERE singleton = 1);
+    SELECT RAISE(ABORT, 'omnivia: an effect intent declares its target once; it is never replaced')
+    WHERE EXISTS (
+        SELECT 1 FROM omnivia_runtime_effect_intent_targets
+        WHERE workspace_id = NEW.workspace_id AND effect_intent_id = NEW.effect_intent_id);
 END;
 
 CREATE TRIGGER IF NOT EXISTS omnivia_guard_runtime_effect_intent_targets_update
@@ -178,6 +190,14 @@ BEGIN
               AND l.lifecycle IN ('acquiring', 'held', 'draining'))
        OR NEW.workspace_id IS NOT (
             SELECT workspace_id FROM omnivia_workspace_state WHERE singleton = 1);
+    SELECT RAISE(ABORT, 'omnivia: an approval is bound once; its binding is never replaced')
+    WHERE EXISTS (
+        SELECT 1 FROM omnivia_runtime_approval_intents
+        WHERE workspace_id = NEW.workspace_id AND approval_id = NEW.approval_id);
+    SELECT RAISE(ABORT, 'omnivia: an effect intent is bound to at most one approval; its binding is never taken')
+    WHERE EXISTS (
+        SELECT 1 FROM omnivia_runtime_approval_intents
+        WHERE workspace_id = NEW.workspace_id AND effect_intent_id = NEW.effect_intent_id);
     SELECT RAISE(ABORT, 'omnivia: an approval is bound only to an effect intent of its own run')
     WHERE NOT EXISTS (
         SELECT 1 FROM omnivia_runtime_approvals a
@@ -197,6 +217,10 @@ BEGIN
     WHERE EXISTS (
         SELECT 1 FROM omnivia_runtime_approval_decisions
         WHERE workspace_id = NEW.workspace_id AND approval_id = NEW.approval_id);
+    SELECT RAISE(ABORT, 'omnivia: an approval is bound to its intent while the intent is only predeclared')
+    WHERE EXISTS (
+        SELECT 1 FROM omnivia_runtime_effect_settlements
+        WHERE workspace_id = NEW.workspace_id AND effect_intent_id = NEW.effect_intent_id);
 END;
 
 CREATE TRIGGER IF NOT EXISTS omnivia_guard_runtime_approval_intents_update
@@ -228,6 +252,15 @@ BEGIN
               AND l.lifecycle IN ('acquiring', 'held', 'draining'))
        OR NEW.workspace_id IS NOT (
             SELECT workspace_id FROM omnivia_workspace_state WHERE singleton = 1);
+    SELECT RAISE(ABORT, 'omnivia: an approval has one broker decision; it is never replaced')
+    WHERE EXISTS (
+        SELECT 1 FROM omnivia_runtime_approval_broker_decisions
+        WHERE workspace_id = NEW.workspace_id AND approval_id = NEW.approval_id);
+    SELECT RAISE(ABORT, 'omnivia: a broker decision decides one approval; it is never taken')
+    WHERE EXISTS (
+        SELECT 1 FROM omnivia_runtime_approval_broker_decisions
+        WHERE workspace_id = NEW.workspace_id
+          AND broker_decision_id = NEW.broker_decision_id);
     SELECT RAISE(ABORT, 'omnivia: a broker decision lands only on an undecided approval')
     WHERE EXISTS (
         SELECT 1 FROM omnivia_runtime_approval_decisions
@@ -255,5 +288,17 @@ BEGIN
         WHERE workspace_id = NEW.workspace_id AND approval_id = NEW.approval_id)
       AND NOT EXISTS (
         SELECT 1 FROM omnivia_runtime_approval_broker_decisions
+        WHERE workspace_id = NEW.workspace_id AND approval_id = NEW.approval_id);
+END;
+
+-- 0022 keys a decision by its approval so a second one has nowhere to live, and its
+-- DELETE guard refuses removing one; a REPLACE skips that guard, so a rejected approval
+-- could otherwise be re-answered approved. 0022's triggers are left exactly as they are.
+CREATE TRIGGER IF NOT EXISTS omnivia_guard_runtime_approval_decisions_never_replaced
+BEFORE INSERT ON omnivia_runtime_approval_decisions
+BEGIN
+    SELECT RAISE(ABORT, 'omnivia: an approval receives one decision; it is never replaced')
+    WHERE EXISTS (
+        SELECT 1 FROM omnivia_runtime_approval_decisions
         WHERE workspace_id = NEW.workspace_id AND approval_id = NEW.approval_id);
 END;

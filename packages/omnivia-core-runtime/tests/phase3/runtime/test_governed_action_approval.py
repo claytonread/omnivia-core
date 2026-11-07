@@ -14,8 +14,11 @@ authorizes, a denial authorizes nothing and leaves the intent predeclared.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,6 +26,7 @@ from typing import Any
 
 import pytest
 import test_application_audit_idempotency_migration as m1
+import test_chat_text_transport_migration as t34
 import test_rt102_agent_runtime_migration as m18
 import test_rt203_approval_capability_grant_repository as r203
 import test_rt203_effect_guards_migration as m90
@@ -47,9 +51,18 @@ from omnivia_core_runtime.storage.agent_runtime import (
     record_broker_decision,
     request_approval,
 )
-from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.connection import (
+    OpenMode,
+    StorageError,
+    fingerprint_schema,
+    foreign_key_check,
+    integrity_check,
+    open_database,
+)
+from omnivia_core_runtime.storage.inventory import capture_inventory
 from omnivia_core_runtime.storage.migrations import (
     applied_migrations,
+    canonical_schema_fingerprint,
     load_migrations,
     materialise_phase0_baseline,
 )
@@ -226,28 +239,74 @@ def test_a_binding_must_carry_its_intents_exact_digest(seeded: m1.Owned) -> None
 def test_an_intent_is_bound_to_at_most_one_approval(seeded: m1.Owned) -> None:
     """One approval confirms one intent; a changed request is a new intent."""
     ask(seeded)
-    l2a.decline(seeded, 1)  # settled, so N5 is not what refuses the second one
-    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+    with pytest.raises(sqlite3.IntegrityError, match="at most one approval"):
         ask(seeded, 2, effect_intent_id=iid(1))
     assert stored(seeded, 2) is None
 
 
+@pytest.mark.parametrize("settled", ["issued", "declined", "committed"])
+def test_an_approval_is_never_bound_to_an_intent_already_issued_or_settled(
+    seeded: m1.Owned, settled: str
+) -> None:
+    """Bound while predeclared or never: after any settlement it confirms nothing."""
+    if settled == "declined":
+        l2a.decline(seeded, 1)
+    else:
+        l2a.issue(seeded, 1)
+        if settled == "committed":
+            l2a.retain(seeded, 1)
+            l2a.link(seeded, 1)
+    with pytest.raises(StorageError, match="only while it is predeclared"):
+        ask(seeded)
+    assert stored(seeded) is None
+    assert count(seeded, BINDINGS) == 0
+
+
+def test_the_schema_refuses_binding_an_issued_intent_for_any_writer(
+    seeded: m1.Owned,
+) -> None:
+    """A raw fenced binding of an issued, unbound intent aborts; and it still blocks N5."""
+    l2a.issue(seeded, 1)
+    with pytest.raises(sqlite3.IntegrityError, match="only predeclared"):
+        plain_approval_bound_raw(seeded, 1, TARGET)
+    assert count(seeded, BINDINGS) == 0
+    with pytest.raises(StorageError, match="unresolved or branched"):
+        second_ask(seeded)
+    assert stored(seeded, 2) is None
+
+
 def test_a_binding_lands_only_before_its_approval_is_decided(seeded: m1.Owned) -> None:
-    ask(seeded)
-    broker_decides(seeded, broker_decision())
-    declare(seeded, 2)
-    with pytest.raises(sqlite3.IntegrityError, match="before it is decided"), guarded(seeded):
+    """An approval decided unbound is never made an action approval afterwards."""
+    request_approval(
+        seeded.connection,
+        seeded.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+        approval=r203.approval(),
+    )
+    record_approval_decision(
+        seeded.connection,
+        seeded.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+        approval=r203.decided(),
+    )
+    with (
+        pytest.raises(sqlite3.IntegrityError, match="before it is decided"),
+        guarded(seeded),
+    ):
         l2a.insert(
             seeded,
             BINDINGS,
             {
                 "workspace_id": WORKSPACE_ID,
-                "approval_id": "apr-0001",
-                "effect_intent_id": iid(2),
+                "approval_id": r203.APPROVAL_ID,
+                "effect_intent_id": iid(1),
                 "request_digest": DIGEST,
                 "target_key": TARGET,
             },
         )
+    assert count(seeded, BINDINGS) == 0
 
 
 def test_an_approval_is_bound_only_to_a_declared_intent_of_its_own_run(
@@ -379,7 +438,7 @@ def test_one_broker_decision_decides_one_approval(seeded: m1.Owned) -> None:
     broker_decides(seeded, broker_decision())
     declare(seeded, 2, OTHER_TARGET)
     ask(seeded, 2, target_key=OTHER_TARGET)
-    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+    with pytest.raises(sqlite3.IntegrityError, match="decides one approval"):
         broker_decides(
             seeded,
             broker_decision(2, broker_decision_id="broker-0001", target_key="memory-store:other"),
@@ -642,3 +701,368 @@ def test_a_denial_authorizes_nothing_and_leaves_the_intent_untouched(
         )
         == EFFECT_PREDECLARED
     )
+
+
+# --- REPLACE never rewrites an immutable identity --------------------------------------
+#
+# recursive_triggers is off, so INSERT OR REPLACE / REPLACE INTO deletes the conflicting
+# row without running its DELETE guard. Each insert guard refuses an existing identity
+# before conflict handling, and the row it would have replaced is still there.
+
+REPLACE_VERBS = pytest.mark.parametrize(
+    "verb", ["INSERT OR REPLACE INTO", "REPLACE INTO"]
+)
+
+
+def replace_row(
+    holder: m1.Owned, verb: str, table: str, values: dict[str, object]
+) -> None:
+    holder.connection.execute(
+        f"{verb} {table} ({', '.join(values)}) VALUES ({', '.join('?' for _ in values)})",
+        tuple(values.values()),
+    )
+
+
+def rows(holder: m1.Owned, table: str) -> list[tuple[object, ...]]:
+    return holder.connection.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+
+
+def binding_row(n: int, **overrides: object) -> dict[str, object]:
+    values: dict[str, object] = {
+        "workspace_id": WORKSPACE_ID,
+        "approval_id": f"apr-{n:04d}",
+        "effect_intent_id": iid(n),
+        "request_digest": DIGEST,
+        "target_key": TARGET,
+    }
+    values.update(overrides)
+    return values
+
+
+def broker_row(n: int, broker_id: str) -> dict[str, object]:
+    return {
+        "workspace_id": WORKSPACE_ID,
+        "approval_id": f"apr-{n:04d}",
+        "broker_decision_id": broker_id,
+    }
+
+
+@REPLACE_VERBS
+def test_a_declared_target_is_never_replaced(seeded: m1.Owned, verb: str) -> None:
+    before = rows(seeded, TARGETS)
+    moved = {
+        "workspace_id": WORKSPACE_ID,
+        "effect_intent_id": iid(1),
+        "target_key": OTHER_TARGET,
+    }
+    with (
+        pytest.raises(sqlite3.IntegrityError, match="declares its target once"),
+        guarded(seeded),
+    ):
+        replace_row(seeded, verb, TARGETS, moved)
+    assert rows(seeded, TARGETS) == before == [(WORKSPACE_ID, iid(1), TARGET)]
+    intent = read_effect_intent(
+        seeded.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(1)
+    )
+    assert intent is not None and intent.target_key == TARGET
+
+
+@REPLACE_VERBS
+def test_an_approvals_binding_is_never_replaced(seeded: m1.Owned, verb: str) -> None:
+    """Primary key: apr-0001 cannot be re-pointed at another intent."""
+    ask(seeded)
+    declare(seeded, 2)
+    before = rows(seeded, BINDINGS)
+    with pytest.raises(sqlite3.IntegrityError, match="bound once"), guarded(seeded):
+        replace_row(seeded, verb, BINDINGS, binding_row(1, effect_intent_id=iid(2)))
+    assert rows(seeded, BINDINGS) == before
+    assert stored(seeded) == approval()
+
+
+@REPLACE_VERBS
+def test_an_intents_binding_is_never_taken_by_another_approval(
+    seeded: m1.Owned, verb: str
+) -> None:
+    """Unique key: apr-0002 cannot steal intent 1 from apr-0001."""
+    ask(seeded)
+    ask(seeded, 2, effect_intent_id=None, request_digest=None, target_key=None)
+    before = rows(seeded, BINDINGS)
+    with (
+        pytest.raises(sqlite3.IntegrityError, match="at most one approval"),
+        guarded(seeded),
+    ):
+        replace_row(seeded, verb, BINDINGS, binding_row(2, effect_intent_id=iid(1)))
+    assert rows(seeded, BINDINGS) == before
+    assert stored(seeded) == approval()
+
+
+@REPLACE_VERBS
+def test_an_approvals_broker_decision_is_never_replaced(
+    seeded: m1.Owned, verb: str
+) -> None:
+    """Primary key: a broker row on an undecided approval is not swapped for another."""
+    ask(seeded)
+    with guarded(seeded):
+        l2a.insert(seeded, BROKER, broker_row(1, "broker-0001"))
+    with (
+        pytest.raises(sqlite3.IntegrityError, match="one broker decision"),
+        guarded(seeded),
+    ):
+        replace_row(seeded, verb, BROKER, broker_row(1, "broker-0009"))
+    assert rows(seeded, BROKER) == [(WORKSPACE_ID, "apr-0001", "broker-0001")]
+
+
+@REPLACE_VERBS
+def test_a_broker_decision_is_never_taken_by_another_approval(
+    seeded: m1.Owned, verb: str
+) -> None:
+    """Unique key: apr-0002 cannot take broker-0001 from apr-0001."""
+    ask(seeded)
+    declare(seeded, 2, OTHER_TARGET)
+    ask(seeded, 2, target_key=OTHER_TARGET)
+    with guarded(seeded):
+        l2a.insert(seeded, BROKER, broker_row(1, "broker-0001"))
+    with (
+        pytest.raises(sqlite3.IntegrityError, match="decides one approval"),
+        guarded(seeded),
+    ):
+        replace_row(seeded, verb, BROKER, broker_row(2, "broker-0001"))
+    assert rows(seeded, BROKER) == [(WORKSPACE_ID, "apr-0001", "broker-0001")]
+
+
+@REPLACE_VERBS
+@pytest.mark.parametrize("kind", ["action", "plain"])
+def test_a_rejected_approval_never_flips_to_approved(
+    seeded: m1.Owned, verb: str, kind: str
+) -> None:
+    """0022's decision key: a REPLACE cannot re-answer a rejection."""
+    if kind == "action":
+        ask(seeded)
+        broker_decides(seeded, broker_decision(decision="rejected"))
+    else:
+        request_approval(
+            seeded.connection,
+            seeded.identity,
+            workspace_id=WORKSPACE_ID,
+            fencing_generation=seeded.generation,
+            approval=r203.approval(),
+        )
+        record_approval_decision(
+            seeded.connection,
+            seeded.identity,
+            workspace_id=WORKSPACE_ID,
+            fencing_generation=seeded.generation,
+            approval=r203.decided(decision="rejected"),
+        )
+    before = rows(seeded, r203.DECISIONS)
+    flipped = {
+        "workspace_id": WORKSPACE_ID,
+        "approval_id": "apr-0001",
+        "decision": "approved",
+        "decided_at_us": BASE_US + 2000,
+        "decided_by": "renderer-click",
+        "audit_ref": m18.audit_ref_for(m18.JOB_ID),
+    }
+    with pytest.raises(sqlite3.IntegrityError, match="one decision"), guarded(seeded):
+        replace_row(seeded, verb, r203.DECISIONS, flipped)
+    assert rows(seeded, r203.DECISIONS) == before
+    approval_now = stored(seeded)
+    assert approval_now is not None and approval_now.decision == "rejected"
+
+
+# --- a populated 0091 workspace reaches 0092 -------------------------------------------
+
+#: Every object 0092 creates, by sqlite_master type and name.
+OBJECTS_0092 = {
+    ("table", TARGETS),
+    ("table", BINDINGS),
+    ("table", BROKER),
+    # WITHOUT ROWID: the primary key is the table; only each UNIQUE gets an index.
+    ("index", f"sqlite_autoindex_{BINDINGS}_2"),
+    ("index", f"sqlite_autoindex_{BROKER}_2"),
+    *(
+        ("trigger", f"omnivia_guard_runtime_{name}_{verb}")
+        for name in (
+            "effect_intent_targets",
+            "approval_intents",
+            "approval_broker_decisions",
+        )
+        for verb in ("insert", "update", "delete")
+    ),
+    ("trigger", "omnivia_guard_runtime_approval_decisions_through_broker"),
+    ("trigger", "omnivia_guard_runtime_approval_decisions_never_replaced"),
+}
+
+
+def schema_objects(connection: sqlite3.Connection) -> dict[tuple[str, str], str | None]:
+    return {
+        (str(kind), str(name)): sql
+        for kind, name, sql in connection.execute(
+            "SELECT type, name, sql FROM sqlite_master"
+        )
+    }
+
+
+def test_a_populated_0091_workspace_reaches_0092_with_every_prior_fact_intact(
+    tmp_path: Path,
+) -> None:
+    """Legacy intents keep no target, legacy decisions keep their answer, nothing backfills.
+
+    Before 0092: intent 1 declared and 3 issued, neither stating a target, and a plain
+    approval rejected through the writer. 0092 adds only its own objects; afterwards the
+    legacy rows read exactly as before, and the new guards hold for new rows and old.
+    """
+    path = tmp_path / "at-0091.sqlite"
+    materialise_phase0_baseline(path)
+    with m1.migration_catalogue_through(MIGRATION_VERSION - 1):
+        m1.bootstrap_and_migrate(path)
+        holder = m1.take_ownership(path)
+        try:
+            l2a.seed(holder)
+            l2a.declare(holder, 1)
+            l2a.declare(holder, 3)
+            l2a.issue(holder, 3)
+            request_approval(
+                holder.connection,
+                holder.identity,
+                workspace_id=WORKSPACE_ID,
+                fencing_generation=holder.generation,
+                approval=r203.approval(),
+            )
+            record_approval_decision(
+                holder.connection,
+                holder.identity,
+                workspace_id=WORKSPACE_ID,
+                fencing_generation=holder.generation,
+                approval=r203.decided(decision="rejected"),
+            )
+            legacy_intents = {
+                n: read_effect_intent(
+                    holder.connection,
+                    workspace_id=WORKSPACE_ID,
+                    effect_intent_id=iid(n),
+                )
+                for n in (1, 3)
+            }
+            legacy_approval = stored(holder)
+            legacy_head = read_effect_head(
+                holder.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(3)
+            )
+            before = capture_inventory(holder.connection)
+            objects_before = schema_objects(holder.connection)
+        finally:
+            holder.connection.close()
+    assert legacy_intents == {1: l2a.intent(1), 3: l2a.intent(3)}
+    assert legacy_approval == r203.decided(decision="rejected")
+
+    applied = [m.version for m in t34.apply_remaining_migrations(path)]
+    assert applied == [MIGRATION_VERSION]
+
+    (migration,) = [m for m in load_migrations() if m.version == MIGRATION_VERSION]
+    assert migration.name == MIGRATION_NAME
+    assert (
+        hashlib.sha256(migration.sql.encode("utf-8")).hexdigest() == migration.checksum
+    )
+    authority = json.loads(
+        (
+            Path(__file__).resolve().parents[5]
+            / "contracts"
+            / "migrations"
+            / "v1"
+            / "allocations.json"
+        ).read_text(encoding="utf-8")
+    )
+    (entry,) = [e for e in authority["allocations"] if e["number"] == MIGRATION_VERSION]
+    assert (entry["filename"], entry["state"], entry["predecessor"]) == (
+        MIGRATION_NAME,
+        "candidate",
+        MIGRATION_VERSION - 1,
+    )
+    assert entry["sha256"] == migration.checksum
+
+    with closing(open_database(path, OpenMode.EPHEMERAL)) as upgraded:
+        assert applied_migrations(upgraded)[MIGRATION_VERSION] == migration.checksum
+        after = capture_inventory(upgraded)
+        ledger = {"omnivia_migration_attempts", "omnivia_schema_migrations"}
+        for table in before.tables:
+            if table.name not in ledger:
+                assert after.table(table.name) == table, table.name
+        objects_after = schema_objects(upgraded)
+        # No prior object changed, and 0092 created exactly its own.
+        assert {k: objects_after.get(k) for k in objects_before} == objects_before
+        assert set(objects_after) - set(objects_before) == OBJECTS_0092
+        for table in (TARGETS, BINDINGS, BROKER):
+            assert after.table(table) is not None and after.table(table).row_count == 0  # type: ignore[union-attr]
+        assert integrity_check(upgraded) == []
+        assert foreign_key_check(upgraded) == []
+        assert fingerprint_schema(upgraded).matches(canonical_schema_fingerprint())
+
+    holder = m1.take_ownership(path)
+    try:
+        # Pre-0092 paths read as they did: no target, the same answer, the same head.
+        for n in (1, 3):
+            assert (
+                read_effect_intent(
+                    holder.connection,
+                    workspace_id=WORKSPACE_ID,
+                    effect_intent_id=iid(n),
+                )
+                == legacy_intents[n]
+            )
+        assert stored(holder) == legacy_approval
+        assert (
+            read_effect_head(
+                holder.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(3)
+            )
+            == legacy_head
+        )
+        # The new guards hold, for new rows and old.
+        declare(holder, 2)
+        with (
+            pytest.raises(sqlite3.IntegrityError, match="declares its target once"),
+            guarded(holder),
+        ):
+            replace_row(
+                holder,
+                "REPLACE INTO",
+                TARGETS,
+                {
+                    "workspace_id": WORKSPACE_ID,
+                    "effect_intent_id": iid(2),
+                    "target_key": OTHER_TARGET,
+                },
+            )
+        ask(holder, 2)
+        with pytest.raises(sqlite3.IntegrityError, match="bound once"), guarded(holder):
+            replace_row(
+                holder,
+                "REPLACE INTO",
+                BINDINGS,
+                binding_row(2, effect_intent_id=iid(1)),
+            )
+        broker_decides(holder, broker_decision(2))
+        with (
+            pytest.raises(sqlite3.IntegrityError, match="one broker decision"),
+            guarded(holder),
+        ):
+            replace_row(holder, "REPLACE INTO", BROKER, broker_row(2, "broker-0009"))
+        legacy_flip = {
+            "workspace_id": WORKSPACE_ID,
+            "approval_id": r203.APPROVAL_ID,
+            "decision": "approved",
+            "decided_at_us": BASE_US + 2000,
+            "decided_by": "renderer-click",
+            "audit_ref": m18.audit_ref_for(m18.JOB_ID),
+        }
+        with (
+            pytest.raises(sqlite3.IntegrityError, match="one decision"),
+            guarded(holder),
+        ):
+            replace_row(holder, "INSERT OR REPLACE INTO", r203.DECISIONS, legacy_flip)
+        assert stored(holder) == legacy_approval
+        # A legacy intent states no target, so nothing binds it; none was backfilled.
+        with pytest.raises(StorageError, match="declares no target"):
+            ask(holder, 3, effect_intent_id=iid(1))
+        assert rows(holder, TARGETS) == [(WORKSPACE_ID, iid(2), TARGET)]
+    finally:
+        holder.connection.close()
