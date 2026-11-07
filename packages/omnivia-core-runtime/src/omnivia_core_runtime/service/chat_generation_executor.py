@@ -3320,13 +3320,20 @@ class ChatGenerationExecutor:
         provider_step_id = event.get("stepId")
         tool_name = event.get("toolName")
         arguments = event.get("input")
+        # B5 (3): the provider's own name is published raw, to every reader of the
+        # conversation (the `tool.call` part and `ToolCallProjection.toolName`), so it is
+        # held to their bound where it arrives: 1 to 128 UTF-8 bytes. Unchecked, a longer
+        # name was stored, published past the projection's 128 and failed the commit.
+        try:
+            name_bytes = len(tool_name.encode("utf-8")) if isinstance(tool_name, str) else 0
+        except UnicodeEncodeError:
+            name_bytes = 0
         if (
             not isinstance(provider_call_id, str)
             or not _PROVIDER_ID.fullmatch(provider_call_id)
             or not isinstance(provider_step_id, str)
             or not _PROVIDER_ID.fullmatch(provider_step_id)
-            or not isinstance(tool_name, str)
-            or not tool_name
+            or not 1 <= name_bytes <= 128
             or not isinstance(arguments, Mapping)
         ):
             raise GenerationExecutorError("a provider tool call is malformed")

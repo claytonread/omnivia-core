@@ -6,6 +6,8 @@ fails. One section per check:
 1. A turn that ends with a provider call outstanding: no late result mutates the settled
    turn, causes a second effect, or escapes the admitted budget.
 2. Core publishes whole milliseconds: events in the same millisecond keep canonical order.
+3. The raw provider name in `tool.call`: its audience and data exposure, against the text of
+   the part registry and `ToolCallProjection`.
 """
 
 from __future__ import annotations
@@ -14,7 +16,11 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Any
 
+import json
+from pathlib import Path
+
 import pytest
+from omnivia_core_runtime.service.chat_tool_lifecycle import PROVIDER_REPORTED_REGISTRY_REF
 from omnivia_core_runtime.service.b2_pilot_budget import remaining_tokens
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
 from omnivia_core_runtime.service.chat_generation import GenerationTerminal
@@ -262,3 +268,96 @@ def test_b5_2_same_millisecond_events_keep_canonical_order(seeded: Any) -> None:
         assert len({step["occurredAt"] for step in steps}) == 1
         assert [step["sequence"] for step in steps] == list(range(1, len(steps) + 1))
         assert [step["state"] for step in steps] == ["prepared", "policy_checking", "running", "succeeded"]
+
+
+# ---------------------------------------------------------------------------
+# B5 (3): the raw provider name in `tool.call`
+# ---------------------------------------------------------------------------
+
+
+def _one_call_stream(name: str) -> Any:
+    def script(request: Any) -> Iterator[dict[str, Any]]:
+        yield wire(request, 0, "stream-start")
+        yield wire(
+            request, 1, "tool-call",
+            toolCallId="call-1", stepId="step-1", toolName=name, input={"query": "argument-value-7f3a"},
+        )
+        yield wire(
+            request, 2, "tool-result",
+            toolCallId="call-1", stepId="step-1", output={"hits": "result-value-9b2c"}, isError=False,
+        )
+        yield wire(request, 3, "text-delta", delta="done", partId="part-1", stepId="step-2")
+        yield wire(request, 4, "finish", finishReason="stop")
+
+    return script
+
+
+def _projection(holder: Any) -> list[dict[str, Any]]:
+    inputs = chat.read_conversation_snapshot_inputs(
+        holder.connection, workspace_id=WORKSPACE_ID, conversation_id=CONVERSATION_ID, actor_id=ACTOR_ID
+    )
+    assert inputs is not None
+    return [dict(_tool_call(call, None, ACTOR_ID)) for call in inputs.tool_calls]
+
+
+def test_b5_3_the_raw_name_reaches_conversation_readers_only_and_alone(seeded: Any) -> None:  # noqa: F811
+    """Audience: every reader of the conversation, the same as the answer text. Exposure: the
+    name exactly as the provider reported it, beside Core's own id, state and fixed detail;
+    never the arguments or the result, and with the marker that Core neither admitted nor
+    ran it. The job's event stream carries no name at all."""
+    name = "mcp.notes.search"
+    run(seeded, Scripted(_one_call_stream(name)))
+    assert status(seeded).state == "succeeded"
+
+    [message] = assistant_messages(seeded)
+    [part] = [
+        dict(part.payload)
+        for part in chat.read_message_parts(
+            seeded.connection, workspace_id=WORKSPACE_ID, message_id=message.message_id
+        )
+        if part.part_type == "tool.call"
+    ]
+    assert part == {
+        "name": name,
+        "id": part["id"],
+        "state": "succeeded",
+        "detail": "The connected provider reported this tool call completed.",
+    }
+    [projected] = _projection(seeded)
+    assert projected["toolName"] == name
+    assert projected["registryRef"] == PROVIDER_REPORTED_REGISTRY_REF
+    published = json.dumps([part, projected, [_event(event).to_wire() for event in events(seeded)]])
+    assert "argument-value-7f3a" not in published and "result-value-9b2c" not in published
+    assert name not in json.dumps([_event(event).to_wire() for event in events(seeded)])
+
+
+@pytest.mark.parametrize(
+    ("name", "accepted"),
+    [("n" * 128, True), ("é" * 64, True), ("n" * 129, False), ("é" * 65, False), ("", False), ("\ud800", False)],
+    ids=["128-bytes", "128-bytes-of-two-byte", "129-bytes", "130-bytes-of-two-byte", "empty", "lone-surrogate"],
+)
+def test_b5_3_a_name_past_the_published_bound_is_refused_where_it_arrives(
+    seeded: Any, name: str, accepted: bool  # noqa: F811
+) -> None:
+    """Both places publish at most 128 UTF-8 bytes (the registry's `name`, the projection's
+    `toolName`), so a longer name is refused at the event and never stored or published."""
+    run(seeded, Scripted(_one_call_stream(name)))
+
+    if accepted:
+        assert status(seeded).state == "succeeded"
+        assert [call["toolName"] for call in _projection(seeded)] == [name]
+    else:
+        assert status(seeded).state == "failed"
+        assert count(seeded, "omnivia_chat_tool_calls") == 0
+        assert _projection(seeded) == []
+
+
+def test_b5_3_the_contract_text_states_the_audience_the_bound_and_the_marker() -> None:
+    schema = json.loads(
+        (Path(__file__).resolve().parents[5] / "contracts/chat/v1/schemas/queries.schema.json").read_text()
+    )
+    properties = schema["$defs"]["ToolCallProjection"]["properties"]
+    name = properties["toolName"]["description"]
+    assert "128 UTF-8 bytes" in name and "every reader of the conversation" in name
+    assert "never with the call's arguments or result" in name
+    assert PROVIDER_REPORTED_REGISTRY_REF in properties["registryRef"]["description"]

@@ -602,6 +602,12 @@
 #     actor's evidence-label grant no longer admits (send admission refuses it
 #     too), and a tombstoned source is `not_found`, D13's deleted. The
 #     vocabulary is unchanged, so every document still validates.
+#   queries.schema.json#/$defs/ToolCallProjection `toolName` and `registryRef` --
+#     R151 B5 (3), description only: a provider-reported call's `toolName` is the
+#     provider's own name, at most 128 UTF-8 bytes, published to every reader of
+#     the conversation as the `tool.call` part is and never with the arguments or
+#     result; `registryRef` also names the `provider-reported:f2a-tool-result`
+#     marker, a call Core neither admitted nor ran. Nothing moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -706,7 +712,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "27e8d2408945cff11e15395e2763db120281644e34fb82944fda47bbad311b84"
+    "320767ac1ac89018a116596a9bd4ec840ea928c0744b6558c42d0275b0f12c49"
 )
 
 
