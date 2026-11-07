@@ -602,7 +602,10 @@
 #     `turn_settled` mid-capture moves only the turn and the capture stays
 #     `listening`; `thinking` is exactly `ready` while a turn runs, and
 #     `turn_submitted` needs the turn idle. A VoiceSession without `turn` no
-#     longer validates; no fixture carries one.
+#     longer validates; no fixture carries one. Named limit (description only):
+#     a session started while Chat's turn runs starts idle until Platform
+#     reports `turn_submitted` on it, and Platform reconciles a running turn
+#     after a reload; Chat's turn admission refuses a second Send.
 #   queries.schema.json#/$defs/AttachmentAvailability -- R151.D13's split
 #     carried into the list (description only): `revoked` is now a file the
 #     actor's evidence-label grant no longer admits (send admission refuses it
@@ -712,7 +715,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "3c332194a6b200a6c0a01a4abd2cc86c521219666c4ba40700113cecc4a5efec"
+    "59fc8729a55e1d78b6000891e387e8c49f3b58ac06378fc40a790f64bc8b1d93"
 )
 
 

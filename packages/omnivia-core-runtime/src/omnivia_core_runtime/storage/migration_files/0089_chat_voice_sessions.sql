@@ -37,7 +37,12 @@
 --   `UPDATE OR REPLACE ... SET state = 'listening'` on session B deletes the actor's live
 --   capturing session A, and one into a Conversation's live slot deletes that slot's session.
 --   The service never issues either.
--- * The session records Platform's turn facts but is not linked to the Chat turn itself, so
+-- * The session records Platform's turn facts but is not linked to the Chat turn itself. A
+--   session started while Chat's turn runs (the successor of a new chat's first send, or a new
+--   session after an explicit `ended` mid-turn) starts with its turn idle, and Platform reports
+--   `turn_submitted` on it right after `readiness_confirmed` (`ready`/idle -> `thinking`/
+--   running); Core never clears a running turn on its own, so after a reload Platform
+--   reconciles with Chat's turn and reports `turn_settled` if that turn no longer runs; and
 --   Chat's own turn admission, not this table, is what refuses a second Send.
 -- * The destination pin binds nothing at delivery: SaveDraft carries no branchId and there is
 --   one draft per Conversation and actor (owner decision B7), so "no retarget at Send" is

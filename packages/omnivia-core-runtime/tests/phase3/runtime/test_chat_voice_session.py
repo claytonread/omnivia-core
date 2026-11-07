@@ -892,6 +892,33 @@ def test_a_new_chat_gets_a_branch_less_session_that_its_first_send_ends_never_re
     assert (session["voiceSessionId"], session["branchId"]) == (pinned, gb01.COLD_BRANCH_ID)
 
 
+def test_a_session_started_while_chats_turn_runs_reports_it_and_the_first_reply_settles_it(seeded: m1.Owned) -> None:
+    """Named limit (refuter, cross-session): the successor of a new chat's first send starts with
+    its turn idle; Platform reports `turn_submitted` right after readiness, and the first reply's
+    later settle reaches the successor without disturbing a capture."""
+    assert isinstance(_dispatcher(seeded).dispatch(gb01._create_request()), SuccessResponseEnvelope)
+    new_chat = {"conversationId": gb01.COLD_CONVERSATION_ID, "branchId": None}
+    first = _start(seeded, **new_chat)
+    version = 1
+    for fact in ("readiness_confirmed", "capture_started", "capture_stopped"):
+        _, version = _completed(_report(seeded, first, fact, version, **new_chat))
+    # The explicit first Send starts Chat's turn and ends the branch-less session.
+    assert isinstance(_dispatcher(seeded).dispatch(gb01._first_send_request()), SuccessResponseEnvelope)
+    assert _row(seeded, first)[0] == "ended"
+    pinned = {"conversationId": gb01.COLD_CONVERSATION_ID, "branchId": gb01.COLD_BRANCH_ID}
+    successor = _start(seeded, **pinned)
+    _, version = _completed(_report(seeded, successor, "readiness_confirmed", 1, **pinned))
+    assert _point(seeded, successor) == ("ready", "idle", "idle")  # starts idle: the named limit
+    _, version = _completed(_report(seeded, successor, "turn_submitted", version, **pinned))
+    assert _point(seeded, successor) == ("thinking", "idle", "running")
+    _refused(_report(seeded, successor, "turn_submitted", version, **pinned), "conflict")
+    # A press during the first reply; that reply's settle then reaches the successor.
+    _, version = _completed(_report(seeded, successor, "capture_started", version, **pinned))
+    _, version = _completed(_report(seeded, successor, "turn_settled", version, **pinned))
+    session = _read(seeded, conversationId=gb01.COLD_CONVERSATION_ID)["session"]
+    assert (session["voiceSessionId"], session["state"], session["turn"]) == (successor, "listening", "idle")
+
+
 def test_a_conversation_with_a_branch_takes_no_branch_less_session(seeded: m1.Owned) -> None:
     _refused(_dispatch(seeded, "StartVoiceSession", _start_command(branchId=None)), "conflict")
     with pytest.raises(sqlite3.IntegrityError, match="only in a conversation with no branch"):

@@ -41,7 +41,12 @@ other `listening` session of the actor (one capture owner, spec §1 item 4). `tu
 already made; it submits nothing.
 
 Named limits: the session records Platform's turn facts but is not linked to the Chat turn
-itself, so Chat's own turn admission, not this record, refuses a second Send;
+itself. A session started while Chat's turn runs (the successor of a new chat's first send,
+or a new session after an explicit `ended` mid-turn) starts with its turn idle, and Platform
+reports `turn_submitted` on it right after `readiness_confirmed` (`ready`/idle ->
+`thinking`/running); Core never clears a running turn on its own, so after a reload
+Platform reconciles with Chat's turn and reports `turn_settled` if that turn no longer runs;
+and Chat's own turn admission, not this record, refuses a second Send;
 `INSERT/UPDATE OR REPLACE` bypass 0089's DELETE guard, and its two partial unique indexes
 widen that (a fenced `UPDATE OR REPLACE ... SET state = 'listening'` on one session
 deletes the actor's other, capturing one); the service issues neither. The

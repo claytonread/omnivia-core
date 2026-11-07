@@ -371,7 +371,7 @@
     },
     "VoiceSession": {
       "title": "VoiceSession",
-      "description": "R151.D14 (V1-3c): Core's voice session record. Identity (server-issued), the pinned destination (the Conversation and branch it started on -- no `branchId` for a session started in a new chat before its first branch -- and the actor whose `normal` draft there receives its transcripts), state, turn, playback, version and times; never audio, transcript text or device detail. `interruption` is stated exactly when the state is `interrupted`, and `failure` exactly when it is `failed`.",
+      "description": "R151.D14 (V1-3c): Core's voice session record. Identity (server-issued), the pinned destination (the Conversation and branch it started on -- no `branchId` for a session started in a new chat before its first branch -- and the actor whose `normal` draft there receives its transcripts), state, turn, playback, version and times; never audio, transcript text or device detail. `interruption` is stated exactly when the state is `interrupted`, and `failure` exactly when it is `failed`. `turn` is the turn Platform reported on this session, not Chat's turn itself (named limit, `commands.schema.json#/$defs/VoiceSessionFact`): a session started while Chat's turn runs starts `idle` until Platform reports `turn_submitted` on it, Core never clears a running turn on its own, and Chat's own turn admission, not this record, refuses a second Send.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "conversationId", "createdAt", "playback", "state", "turn", "updatedAt", "version", "voiceSessionId"],
