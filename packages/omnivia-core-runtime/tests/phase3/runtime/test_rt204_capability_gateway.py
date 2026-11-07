@@ -23,7 +23,8 @@ returning an unapproved, discovered, misplaced or more consequential binding is 
 *Every action needs an approval bound to its intent* (governed actions slice 4). Whatever
 the effect class, the gateway refuses without the declared `EffectIntent` and an
 `Approval` decided for it through the native broker, bound to that intent's id, its
-`request_digest` and its resolved target, and still fresh at the issue instant -- so an
+`request_digest` and its resolved target, and in force at the issue instant -- from its
+`decided_at` up to, not including, the `expires_at` deadline the owner set -- so an
 edit to the request or the target needs a fresh approval. No accepted contract makes
 evidence mandatory for a class of action, so the evidence a proposal *names* must be the
 runtime's own retained record, and the gateway asserts it invents no more than that.
@@ -39,7 +40,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from omnivia_core_runtime.service.capability_gateway import (
-    MAX_APPROVAL_AGE_AT_ISSUE,
     ActionProposal,
     AuthorizedInvocation,
     BindingCandidate,
@@ -618,8 +618,8 @@ def test_a_grant_with_no_expiry_stays_in_force() -> None:
     later = NOW + timedelta(days=365)
     authority = _authority(
         grant=_grant(expires_at=None),
-        # An approval decided for an action a year on: it is the grant under test.
-        approval=_approval(expires_at=None, decided_at=_stamp(365 * 24 * 60 - 1)),
+        # An approval whose owner deadline outlasts the year: it is the grant under test.
+        approval=_approval(expires_at=_stamp(365 * 24 * 60 + 1)),
     )
     invocation = _authorize(authority=authority, now=later)
     assert invocation.capability_grant_id == "grant-1"
@@ -748,6 +748,17 @@ def test_an_approved_decision_is_carried_into_the_invocation() -> None:
     assert invocation.effect_intent_id == "intent-1"
 
 
+def test_an_approved_read_authorizes_when_all_its_authority_is_present() -> None:
+    """A read is not exempt, and with its bound approval in force it is not refused either."""
+    invocation = _authorize(
+        proposal=_proposal(effect_class="read"),
+        resolver=_resolver(_candidate(effect_class="read")),
+    )
+    assert invocation.effect_class == "read"
+    assert invocation.approval_id == "approval-1"
+    assert invocation.effect_intent_id == "intent-1"
+
+
 @pytest.mark.parametrize("effect_class", HOST_OPERATION_EFFECT_CLASSES)
 @pytest.mark.parametrize(
     "missing",
@@ -804,27 +815,47 @@ def test_the_declared_intent_must_be_the_action_proposed(intent: EffectIntent) -
     "issued_at",
     [
         pytest.param(NOW - timedelta(minutes=2), id="before_the_decision"),
-        pytest.param(
-            NOW - timedelta(minutes=1) + MAX_APPROVAL_AGE_AT_ISSUE + timedelta(seconds=1),
-            id="past_the_freshness_window",
-        ),
-        pytest.param(NOW + timedelta(minutes=20), id="past_the_request_deadline"),
+        pytest.param(NOW + timedelta(minutes=20), id="at_the_owner_deadline"),
+        pytest.param(NOW + timedelta(minutes=21), id="after_the_owner_deadline"),
     ],
 )
-def test_an_approval_must_still_be_fresh_when_the_effect_is_issued(
+def test_an_approval_must_still_be_in_force_when_the_effect_is_issued(
     issued_at: datetime,
 ) -> None:
-    """Fresh at issue, not only when decided (N6): the instant judged is the issue's."""
+    """In force at issue, not only when decided (N6): the instant judged is the issue's."""
     refusal = _refused(
         authority=_authority(grant=_grant(expires_at=_stamp(60))), now=issued_at
     )
     assert refusal.code == ERROR_CODE_AUTHORIZATION_DENIED
 
 
-def test_an_approval_authorizes_up_to_the_edge_of_its_freshness_window() -> None:
-    issued_at = NOW - timedelta(minutes=1) + MAX_APPROVAL_AGE_AT_ISSUE
+@pytest.mark.parametrize(
+    "issued_at",
+    [
+        pytest.param(NOW - timedelta(minutes=1), id="at_the_decision"),
+        pytest.param(
+            NOW + timedelta(minutes=20) - timedelta.resolution,
+            id="immediately_before_the_owner_deadline",
+        ),
+    ],
+)
+def test_an_approval_authorizes_from_its_decision_up_to_the_owner_deadline(
+    issued_at: datetime,
+) -> None:
+    """The owner's `expires_at` is the only bound: the gateway adds no age limit of its own."""
     invocation = _authorize(now=issued_at)
     assert invocation.authorized_at == issued_at
+
+
+@pytest.mark.parametrize(
+    "expires_at",
+    [pytest.param(None, id="no_deadline"), pytest.param("tomorrow", id="malformed")],
+)
+def test_an_action_approval_without_a_usable_owner_deadline_authorizes_nothing(
+    expires_at: object,
+) -> None:
+    refusal = _refused(authority=_authority(approval=_approval(expires_at=expires_at)))
+    assert refusal.code == ERROR_CODE_AUTHORIZATION_DENIED
 
 
 # --- evidence -------------------------------------------------------------------

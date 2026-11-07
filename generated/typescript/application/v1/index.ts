@@ -6623,13 +6623,17 @@ export interface Approval {
    */
   readonly escalated_to?: Identifier;
   /**
-   * When the request stops being decidable, when it is time-bounded.
+   * When the request stops being decidable, when it is time-bounded. Required on an action
+   * approval (one bound to an effect intent): it is the owner's deadline, and the approval
+   * authorizes issuing its effect only from `decided_at` up to, not including, this instant.
+   * Optional on any other approval.
    */
   readonly expires_at?: Timestamp;
   /**
    * The declared effect intent this approval confirms, when it confirms an action. Present
    * exactly when `request_digest` and `target_key` are: an action approval is bound to one
-   * intent, its exact request and its resolved target, and authorizes nothing else.
+   * intent, its exact request and its resolved target, and authorizes nothing else. An action
+   * approval also states `expires_at`.
    */
   readonly effect_intent_id?: Identifier;
   /**

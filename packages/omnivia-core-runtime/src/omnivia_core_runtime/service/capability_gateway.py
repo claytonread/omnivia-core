@@ -27,8 +27,9 @@ What it deliberately does **not** decide, because no accepted contract states it
   action's declared `EffectIntent` -- its id, its `request_digest` and its resolved
   target -- and, under B1, decided through the native broker. An approval for another
   intent, other bytes or another target authorizes nothing: an edit needs a fresh
-  approval. It must also still be fresh when the effect is issued, not only when it was
-  decided (:data:`MAX_APPROVAL_AGE_AT_ISSUE`).
+  approval. It must also still be in force when the effect is issued, not only when it
+  was decided: from its `decided_at` up to, not including, the `expires_at` deadline the
+  owner set on it. No other freshness bound is applied here.
 * *There is no capability-version pinning and no cross-domain version mapping.* A
   proposal states a `ContractVersion` floor and a candidate states the `ContractVersion`
   it implements; both are compared with :func:`compare_contract_versions`, in that one
@@ -50,7 +51,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Final, Protocol
 
 from omnivia_core.contracts.v1 import (
@@ -203,16 +204,6 @@ _CONTENT_CHECKSUM_LENGTH: Final = 71
 
 _MAX_LIST_ITEMS: Final = 64
 """The schema `maxItems` shared by the scope and identifier lists read here."""
-
-# ponytail: no record states a number; five minutes matches MAX_PERMISSION_VALIDITY.
-# Revisit when the slice 5 run lifecycle measures the wait from decision to issue.
-MAX_APPROVAL_AGE_AT_ISSUE: Final = timedelta(minutes=5)
-"""How long after its decision an approval may still authorize issuing the effect.
-
-"Changed inputs, expired offers and changed authority require fresh validation" (1 Nov
-B2 handoff §5): an approval is checked against the instant the effect is issued, not
-only against the instant it was decided.
-"""
 
 _IDENTIFIER_RE: Final = re.compile(IDENTIFIER_PATTERN)
 _WORKSPACE_ID_RE: Final = re.compile(WORKSPACE_ID_PATTERN)
@@ -740,10 +731,10 @@ def _require_approved_intent(
     for this run, decided *approved* through the native broker (B1; `validate_approval`
     requires the broker decision on a decided action approval), and bound to that
     intent, its digest and the target as resolved now -- so an edit to the request or
-    the target needs a fresh approval. And it must still be fresh at `now`, the issue
-    instant: decided no later than now, no longer ago than
-    :data:`MAX_APPROVAL_AGE_AT_ISSUE`, inside the deadline the request set, and that
-    deadline not yet passed.
+    the target needs a fresh approval. And it must still be in force at `now`, the issue
+    instant: `decided_at <= now < expires_at`, where `expires_at` is the deadline the
+    owner set on the request. An action approval with no usable deadline authorizes
+    nothing; this seam adds no age bound of its own.
     """
     approval, intent = authority.approval, authority.effect_intent
     if approval is None or intent is None:
@@ -781,14 +772,9 @@ def _require_approved_intent(
     ):
         raise _denied(_MESSAGE_APPROVAL_DOES_NOT_AUTHORIZE)
     decided_at = _instant(approval.decided_at)
-    if decided_at is None or not decided_at <= now <= (
-        decided_at + MAX_APPROVAL_AGE_AT_ISSUE
-    ):
+    expires_at = _instant(approval.expires_at)
+    if decided_at is None or expires_at is None or not decided_at <= now < expires_at:
         raise _denied(_MESSAGE_APPROVAL_DOES_NOT_AUTHORIZE)
-    if approval.expires_at is not None:
-        expires_at = _instant(approval.expires_at)
-        if expires_at is None or decided_at > expires_at or now >= expires_at:
-            raise _denied(_MESSAGE_APPROVAL_DOES_NOT_AUTHORIZE)
     return approval.approval_id, intent.effect_intent_id
 
 
@@ -862,8 +848,9 @@ def authorize_invocation(
     10. that every requested scope is carried by both the grant and the binding;
     11. that the purpose is the one the grant was issued for;
     12. that the action's declared intent is this action, and an approval decided
-        through the broker is bound to that intent, its digest and its target, and is
-        still fresh now -- every action, whatever its effect class; and
+        through the broker is bound to that intent, its digest and its target, and
+        `now` is inside its `decided_at`..`expires_at` window -- every action, whatever
+        its effect class; and
     13. that every piece of evidence the action requires was recorded by the runtime and
         is retained.
 
@@ -956,7 +943,6 @@ def authorize_invocation(
 
 
 __all__ = [
-    "MAX_APPROVAL_AGE_AT_ISSUE",
     "ActionProposal",
     "AuthorizedInvocation",
     "BindingCandidate",

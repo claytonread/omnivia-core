@@ -1334,8 +1334,10 @@ def validate_approval(
     decision that predates its own request is refused rather than reordered.
 
     An action approval is bound to one effect intent: its id, its request digest and its
-    resolved target stand or fall together, and once decided it names the native broker
-    decision it was recorded from (B1).
+    resolved target stand or fall together, it states `expires_at` -- the owner's deadline,
+    after which it authorizes nothing -- and once decided it names the native broker
+    decision it was recorded from (B1). An approval bound to no intent keeps `expires_at`
+    optional.
     """
     _require_type(approval, Approval, label)
     assert isinstance(approval, Approval)
@@ -1367,6 +1369,11 @@ def validate_approval(
         raise ContractSemanticError(
             f"{label}: an action approval states all of effect_intent_id, request_digest and "
             "target_key; it is bound to one intent, its exact request and its resolved target"
+        )
+    if bound and approval.expires_at is None:
+        raise ContractSemanticError(
+            f"{label}: an action approval states expires_at, the owner's deadline from "
+            "which it authorizes nothing"
         )
     if bound:
         _validate_identifier(approval.effect_intent_id, f"{label}.effect_intent_id")

@@ -82,12 +82,17 @@ its wait, and the deadlines a decision must fall inside. The exact action and
 state an approval is granted for stays bound by the existing `Wait.resume_digest`,
 which `ResolveWait` already checks; RT-203 adds no second digest.
 
-The gateway authorises; it does not dispatch. No accepted contract states which
-effect classes require an approval, gives an `Approval` a field naming a grant, or
-makes evidence mandatory for a class of action, so it invents none of them: a
-supplied approval must actually authorise, and the evidence a proposal names must
-be the runtime's own retained record. Those open questions are asserted as open in
-the RT-204 tests rather than closed by a local rule.
+The gateway authorises; it does not dispatch. In this gateway every governed
+action, whatever its effect class, requires an `Approval` bound to its declared
+`EffectIntent` -- that intent's id, its `request_digest` and its resolved target --
+decided `approved` through the native broker. A bound action approval must state
+`expires_at`, the owner's deadline, and authorises issue only while
+`decided_at <= now < expires_at`; the gateway applies no freshness bound of its
+own. No accepted contract gives an `Approval` a field naming a grant or makes
+evidence mandatory for a class of action, so the gateway invents neither: the
+evidence a proposal names must be the runtime's own retained record. Production
+composition is still unwired: nothing yet reads these records into the gateway at
+issue time or carries its `AuthorizedInvocation` on to dispatch.
 
 These seams are private service implementation today; no new public runtime
 operation has been added to the frozen application catalogue. The following later

@@ -98,6 +98,8 @@ def approval(n: int = 1, **overrides: Any) -> Approval:
         "effect_intent_id": iid(n),
         "request_digest": DIGEST,
         "target_key": TARGET,
+        # An action approval states the owner's deadline; r203's own far-off instant.
+        "expires_at": r203.at(600_000),
     }
     values.update(overrides)
     return r203.approval(**values)
