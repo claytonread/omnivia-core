@@ -608,6 +608,10 @@
 #     the conversation as the `tool.call` part is and never with the arguments or
 #     result; `registryRef` also names the `provider-reported:f2a-tool-result`
 #     marker, a call Core neither admitted nor ran. Nothing moves.
+#   queries.schema.json#/$defs/RunProjection -- R151 B5 (4), description only: its
+#     scope is the reply's own `chat.turn` Workflow Run, which Agent Status labels as
+#     this reply's Run; it names no Agent, and a Run of any other Workflow bound to
+#     the job is never projected, linked or dispatched under. Nothing moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -712,7 +716,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "320767ac1ac89018a116596a9bd4ec840ea928c0744b6558c42d0275b0f12c49"
+    "b6bcd291f7d644c7c68a0c80506e6c55bb347e84533471d706c2b1abd5b201e0"
 )
 
 

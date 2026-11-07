@@ -16,7 +16,7 @@ from omnivia_core_runtime.service.chat_turn_admission import (
     admission_identity,
     chat_turn_binding,
 )
-from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_plan
+from omnivia_core_runtime.service.chat_turn_workflow import CHAT_TURN_WORKFLOW_ID, chat_turn_plan
 from omnivia_core_runtime.storage.agent_runtime import (
     RunAdmission,
     transaction_local_writer,
@@ -282,11 +282,17 @@ def run_for_generation_job(
 
     More than one Run for one job is a state that disagrees with the admission model, and
     picking either would be guessing which execution the attempt belonged to.
+
+    B5 (4): only the chat turn's own Workflow (`chat.turn`) is that Run. A Run of any other
+    Workflow bound to this job id is not the response's execution: linking an attempt to it,
+    dispatching under it, or projecting it as the response's Run (Agent Status reads that
+    projection) would state that some other agent ran this reply.
     """
     rows = connection.execute(
         "SELECT run_id FROM omnivia_runtime_runs "
-        "WHERE workspace_id = ? AND job_id = ? AND definition_kind = 'workflow'",
-        (workspace_id, generation_job_id),
+        "WHERE workspace_id = ? AND job_id = ? AND definition_kind = 'workflow' "
+        "AND definition_id = ?",
+        (workspace_id, generation_job_id, CHAT_TURN_WORKFLOW_ID),
     ).fetchall()
     if len(rows) > 1:
         raise ValueError(

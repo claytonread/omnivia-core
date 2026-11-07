@@ -8,6 +8,8 @@ fails. One section per check:
 2. Core publishes whole milliseconds: events in the same millisecond keep canonical order.
 3. The raw provider name in `tool.call`: its audience and data exposure, against the text of
    the part registry and `ToolCallProjection`.
+4. Agent Status reads the chat Workflow Run: that Run is labelled as its scope, and nothing
+   can make it state that a different agent ran.
 """
 
 from __future__ import annotations
@@ -361,3 +363,71 @@ def test_b5_3_the_contract_text_states_the_audience_the_bound_and_the_marker() -
     assert "128 UTF-8 bytes" in name and "every reader of the conversation" in name
     assert "never with the call's arguments or result" in name
     assert PROVIDER_REPORTED_REGISTRY_REF in properties["registryRef"]["description"]
+
+
+# ---------------------------------------------------------------------------
+# B5 (4): Agent Status is bound to the reply's own chat Workflow Run
+# ---------------------------------------------------------------------------
+
+
+def _another_workflows_plan() -> Any:
+    from dataclasses import replace
+
+    from omnivia_core_runtime.execution.workflow import materialise_workflow
+    from omnivia_core_runtime.service.chat_turn_workflow import chat_turn_definition
+
+    return materialise_workflow(replace(chat_turn_definition(), workflow_id="other.agent").sealed())
+
+
+@pytest.fixture
+def foreign_run(owned: Any, monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: F811
+    """The seeded Generation Job, whose one Run is another Workflow's, not `chat.turn`."""
+    import test_chat_request_manifest as base
+    from omnivia_core_runtime.service import chat_turn_run_admission
+
+    base.seed_conversation_and_queue(owned, admit=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(chat_turn_run_admission, "chat_turn_plan", _another_workflows_plan)
+        base.admit_seeded_generation(owned)
+    return owned
+
+
+def test_b5_4_a_run_of_another_workflow_is_never_the_replys_run(foreign_run: Any) -> None:
+    from omnivia_core_runtime.service.chat_turn_run_admission import run_for_generation_job
+    from omnivia_core_runtime.service.chat_turn_run_projection import project_job_run
+
+    connection = foreign_run.connection
+    assert connection.execute("SELECT definition_id FROM omnivia_runtime_runs").fetchall() == [
+        ("other.agent",)
+    ], "the premise: the job's one Run is another Workflow's"
+    assert run_for_generation_job(connection, workspace_id=WORKSPACE_ID, generation_job_id=JOB_ID) is None
+    # Not projected, so Agent Status has nothing to draw for this reply.
+    assert project_job_run(connection, workspace_id=WORKSPACE_ID, generation_job_id=JOB_ID) is None
+
+
+def test_b5_4_a_reply_under_another_workflows_run_never_reaches_the_provider(foreign_run: Any) -> None:
+    provider = Scripted(lambda request: iter(()))
+    run(foreign_run, provider)
+
+    assert provider.requests == []
+    assert status(foreign_run).state == "failed"
+    assert count(foreign_run, "omnivia_chat_turn_run_links") == 0
+
+
+def test_b5_4_the_reply_s_own_run_is_projected_and_names_no_agent(seeded: Any) -> None:  # noqa: F811
+    from omnivia_core_runtime.service.chat_turn_run_projection import project_job_run
+
+    run(seeded, Scripted(_one_call_stream("codex.read_only_command")))
+    projected = project_job_run(seeded.connection, workspace_id=WORKSPACE_ID, generation_job_id=JOB_ID)
+    assert projected is not None and projected[0] == JOB_ID
+    assert seeded.connection.execute("SELECT definition_id FROM omnivia_runtime_runs").fetchall() == [
+        ("chat.turn",)
+    ]
+    schema = json.loads(
+        (Path(__file__).resolve().parents[5] / "contracts/chat/v1/schemas/queries.schema.json").read_text()
+    )
+    run_projection = schema["$defs"]["RunProjection"]
+    # The wire shape carries no agent identity of any kind, and the text states the scope.
+    assert not {name for name in run_projection["properties"] if "agent" in name.lower()}
+    assert "`chat.turn` Workflow" in run_projection["description"]
+    assert "another agent ran" in run_projection["description"]
