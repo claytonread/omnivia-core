@@ -16,7 +16,10 @@ from omnivia_core_runtime.service.chat_turn_admission import (
     admission_identity,
     chat_turn_binding,
 )
-from omnivia_core_runtime.service.chat_turn_workflow import CHAT_TURN_WORKFLOW_ID, chat_turn_plan
+from omnivia_core_runtime.service.chat_turn_workflow import (
+    CHAT_TURN_WORKFLOW_ID,
+    chat_turn_plan,
+)
 from omnivia_core_runtime.storage.agent_runtime import (
     RunAdmission,
     transaction_local_writer,

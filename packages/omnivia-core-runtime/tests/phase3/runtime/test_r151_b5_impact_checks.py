@@ -14,22 +14,23 @@ fails. One section per check:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
-import json
-from pathlib import Path
-
 import pytest
-from omnivia_core_runtime.service.chat_tool_lifecycle import PROVIDER_REPORTED_REGISTRY_REF
+from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service.b2_pilot_budget import remaining_tokens
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
 from omnivia_core_runtime.service.chat_generation import GenerationTerminal
 from omnivia_core_runtime.service.chat_provider_usage import read_budget_state
 from omnivia_core_runtime.service.chat_snapshot import _tool_call
+from omnivia_core_runtime.service.chat_tool_lifecycle import (
+    PROVIDER_REPORTED_REGISTRY_REF,
+)
 from omnivia_core_runtime.service.handlers.chat import _event
-from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.storage import chat
 from test_chat_direction_continuation import (
     JOB_ID,
@@ -393,7 +394,9 @@ def foreign_run(owned: Any, monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: F8
 
 
 def test_b5_4_a_run_of_another_workflow_is_never_the_replys_run(foreign_run: Any) -> None:
-    from omnivia_core_runtime.service.chat_turn_run_admission import run_for_generation_job
+    from omnivia_core_runtime.service.chat_turn_run_admission import (
+        run_for_generation_job,
+    )
     from omnivia_core_runtime.service.chat_turn_run_projection import project_job_run
 
     connection = foreign_run.connection
