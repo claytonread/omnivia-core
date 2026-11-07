@@ -546,6 +546,18 @@
           "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Timestamp",
           "description": "When the request stops being decidable, when it is time-bounded."
         },
+        "effect_intent_id": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Identifier",
+          "description": "The declared effect intent this approval confirms, when it confirms an action. Present exactly when `request_digest` and `target_key` are: an action approval is bound to one intent, its exact request and its resolved target, and authorizes nothing else."
+        },
+        "request_digest": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/jobs.schema.json#/$defs/ContentChecksum",
+          "description": "The request digest of the bound intent, as that intent states it. A changed request is a new intent and needs a new approval."
+        },
+        "target_key": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Identifier",
+          "description": "The bound action's target, as Core resolved it. A different target at issue time needs a new approval."
+        },
         "decision": {
           "$ref": "https://contracts.omnivia.dev/application/v1/runtime.schema.json#/$defs/ApprovalDecision",
           "description": "What was decided. Absent while the request is pending."
@@ -561,6 +573,10 @@
         "audit_reference": {
           "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/AuditReference",
           "description": "Immutable reference to the audit record for the decision. Present exactly when `decision` is."
+        },
+        "broker_decision_id": {
+          "$ref": "https://contracts.omnivia.dev/application/v1/common.schema.json#/$defs/Identifier",
+          "description": "The native broker decision this decision was recorded from. Present exactly when an approval bound to an effect intent is decided: the broker owns an action's permission prompt and its decision, and `decided_by` is the principal the broker attested."
         },
         "comment": {
           "type": "string",

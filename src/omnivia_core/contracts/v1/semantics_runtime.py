@@ -1332,6 +1332,10 @@ def validate_approval(
     and its audit reference stand or fall together, because a decision nobody can attribute
     is not an approval. Everything about the request half is immutable once written, so a
     decision that predates its own request is refused rather than reordered.
+
+    An action approval is bound to one effect intent: its id, its request digest and its
+    resolved target stand or fall together, and once decided it names the native broker
+    decision it was recorded from (B1).
     """
     _require_type(approval, Approval, label)
     assert isinstance(approval, Approval)
@@ -1354,6 +1358,22 @@ def validate_approval(
         raise ContractSemanticError(f"{label}: expires_at precedes requested_at")
     if approval.comment is not None:
         _validate_message(approval.comment, f"{label}.comment")
+    bound = [
+        name
+        for name in ("effect_intent_id", "request_digest", "target_key")
+        if getattr(approval, name) is not None
+    ]
+    if bound and len(bound) != 3:
+        raise ContractSemanticError(
+            f"{label}: an action approval states all of effect_intent_id, request_digest and "
+            "target_key; it is bound to one intent, its exact request and its resolved target"
+        )
+    if bound:
+        _validate_identifier(approval.effect_intent_id, f"{label}.effect_intent_id")
+        _validate_content_checksum(approval.request_digest, f"{label}.request_digest")
+        _validate_identifier(approval.target_key, f"{label}.target_key")
+    if approval.broker_decision_id is not None:
+        _validate_identifier(approval.broker_decision_id, f"{label}.broker_decision_id")
 
     decided = [
         name
@@ -1365,6 +1385,13 @@ def validate_approval(
         raise ContractSemanticError(
             f"{label}: a recorded decision states all of decision, decided_at, decided_by and "
             f"audit_reference; missing {missing}"
+        )
+    # B1: the native broker owns an action's decision, so a decided action approval names
+    # the broker decision it was recorded from, and nothing else names one.
+    if (approval.broker_decision_id is not None) != (bool(decided) and bool(bound)):
+        raise ContractSemanticError(
+            f"{label}: broker_decision_id is present exactly when an approval bound to an "
+            "effect intent is decided"
         )
     if not decided:
         return

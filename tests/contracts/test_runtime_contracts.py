@@ -1448,6 +1448,46 @@ def test_a_decision_never_predates_its_own_request() -> None:
         )
 
 
+_ACTION_BINDING: dict[str, Any] = {
+    "effect_intent_id": "effect-intent-0001",
+    "request_digest": "sha256:" + "a" * 64,
+    "target_key": "task-list:local",
+}
+
+
+def test_an_action_approval_is_bound_to_its_intent_request_and_target_together() -> None:
+    """A binding with a part missing would authorize a request or target nobody approved."""
+    runtime.validate_approval(
+        _approval(**_ACTION_BINDING), run_id=RUN_ID, workspace_id=WORKSPACE
+    )
+    for omitted in _ACTION_BINDING:
+        partial = {k: v for k, v in _ACTION_BINDING.items() if k != omitted}
+        with pytest.raises(ContractSemanticError, match="an action approval states all"):
+            runtime.validate_approval(
+                _approval(**partial), run_id=RUN_ID, workspace_id=WORKSPACE
+            )
+    with pytest.raises(ContractSemanticError, match="request_digest"):
+        runtime.validate_approval(
+            _approval(**{**_ACTION_BINDING, "request_digest": "sha256:short"}),
+            run_id=RUN_ID,
+            workspace_id=WORKSPACE,
+        )
+
+
+def test_a_decided_action_approval_names_its_broker_decision_and_nothing_else_does() -> None:
+    """B1: the native broker owns an action's decision, so only one it decided is decided."""
+    decided = _decided_approval(**_ACTION_BINDING, broker_decision_id="broker-0001")
+    runtime.validate_approval(decided, run_id=RUN_ID, workspace_id=WORKSPACE)
+    assert Approval.from_wire(decided.to_wire()) == decided
+    for refused in (
+        _decided_approval(**_ACTION_BINDING),
+        _approval(**_ACTION_BINDING, broker_decision_id="broker-0001"),
+        _decided_approval(broker_decision_id="broker-0001"),
+    ):
+        with pytest.raises(ContractSemanticError, match="broker_decision_id is present"):
+            runtime.validate_approval(refused, run_id=RUN_ID, workspace_id=WORKSPACE)
+
+
 # --------------------------------------------------------------------------
 # Direct entry points never raise a raw TypeError
 # --------------------------------------------------------------------------
