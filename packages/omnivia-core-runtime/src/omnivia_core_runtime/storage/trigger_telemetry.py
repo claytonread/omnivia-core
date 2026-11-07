@@ -79,10 +79,12 @@ __all__ = [
     "TriggerTelemetryWriter",
     "WaitSignalObservation",
     "WaitSignalTelemetry",
+    "count_posted_occurrences",
     "list_current_schedules",
     "list_workflow_trigger_telemetry",
     "read_accepted_trigger_observation",
     "read_latest_accepted_view",
+    "read_latest_scheduled_views",
     "read_schedule_progress",
     "read_trigger_declaration",
     "read_trigger_schedule",
@@ -1119,6 +1121,24 @@ def read_schedule_progress(
     )
 
 
+def count_posted_occurrences(
+    connection: sqlite3.Connection, *, workspace_id: str, since_us: int
+) -> int:
+    """How many occurrences the schedule dispatcher posted in this workspace after `since_us`."""
+    row = connection.execute(
+        f"SELECT COUNT(*) FROM {_OBSERVATIONS} WHERE workspace_id = ? "
+        "AND delivery_status = 'accepted' AND substr(idempotency_key, 1, ?) = ? "
+        "AND observed_at_us > ?",
+        (
+            workspace_id,
+            len(SCHEDULE_OCCURRENCE_KEY_PREFIX),
+            SCHEDULE_OCCURRENCE_KEY_PREFIX,
+            since_us,
+        ),
+    ).fetchone()
+    return int(row[0])
+
+
 def read_latest_accepted_view(
     connection: sqlite3.Connection,
     *,
@@ -1140,6 +1160,38 @@ def read_latest_accepted_view(
     if row is None:
         return None
     return _view(connection, workspace_id, declaration, _observation_from_row(row))
+
+
+def read_latest_scheduled_views(
+    connection: sqlite3.Connection, *, workspace_id: str
+) -> tuple[ObservationView, ...]:
+    """Each trigger's newest schedule-posted observation, whatever it is declared as now.
+
+    Read under the declaration it was recorded under, so a trigger since re-declared without
+    a schedule, or as another Workflow, still answers for the run its last post started.
+    """
+    prefix = SCHEDULE_OCCURRENCE_KEY_PREFIX
+    rows = connection.execute(
+        f"SELECT {_OBSERVATION_COLUMNS} FROM {_OBSERVATIONS} o WHERE o.workspace_id = ?1 "
+        "AND o.delivery_status = 'accepted' AND substr(o.idempotency_key, 1, ?2) = ?3 "
+        f"AND o.observation_sequence = (SELECT MAX(x.observation_sequence) FROM {_OBSERVATIONS} x "
+        "WHERE x.workspace_id = o.workspace_id AND x.trigger_id = o.trigger_id "
+        "AND x.delivery_status = 'accepted' AND substr(x.idempotency_key, 1, ?2) = ?3) "
+        "ORDER BY o.trigger_id",
+        (workspace_id, len(prefix), prefix),
+    ).fetchall()
+    views: list[ObservationView] = []
+    for row in rows:
+        observation = _observation_from_row(row)
+        declared = connection.execute(
+            f"SELECT {_DECLARATION_COLUMNS} FROM {_DECLARATIONS} "
+            "WHERE workspace_id = ? AND trigger_id = ? AND declaration_sequence = ?",
+            (workspace_id, observation.trigger_id, observation.declaration_sequence),
+        ).fetchone()
+        if declared is None:  # pragma: no cover - 0043 refuses an observation without one
+            raise StorageError("a schedule observation names no declaration")
+        views.append(_view(connection, workspace_id, _declaration_from_row(declared), observation))
+    return tuple(views)
 
 
 def read_trigger_telemetry(

@@ -6,9 +6,10 @@ with `human` text provenance, into the Conversation chosen when the schedule was
 
 **Built, not switched on.** Nothing in production constructs a :class:`ScheduleDispatcher`
 or calls :meth:`ScheduleDispatcher.run_pass`: no poll, no `main.py` hook, no caller.
-Activation is slice 8, after B2 step 6 and the scheduled-run profile. `trigger.declare`
-imports only :func:`parse_schedule` and :func:`schedule_digest` from here, to refuse a
-schedule this dispatcher could not evaluate.
+Activation is slice 8, after B2 step 6 and the scheduled-run profile, and it is refused under a
+profile whose digest the owner has not approved (`ProfileNotApproved`, at construction): none is
+approved yet. `trigger.declare` imports only :func:`parse_schedule` and :func:`schedule_digest`
+from here, to refuse a schedule this dispatcher could not evaluate.
 
 **Choices A10 and A11 left to Core**, named here and in the trigger telemetry design note:
 
@@ -44,6 +45,11 @@ One pass, per schedule whose subscription is `active`:
 5. **Overlap.** While the trigger's previous accepted run is unresolved (`pending`,
    `in_progress`, `uncertain` or `unknown`), the occurrence is dead-lettered as
    `automation_concurrency`: an earlier run whose exposure has not ended holds the next.
+   **The scheduled-run profile (A12)** bounds the rest: while the workspace's unresolved
+   scheduled runs fill its execution slots the occurrence is dead-lettered the same way; while
+   the profile is incomplete, or the workspace posted its daily ceiling in the last 24 hours,
+   it is withheld, records nothing, and is missed once it is too late; and a schedule's
+   catch-up window counts only up to the profile's ceiling.
 6. **The enqueue seam (slice 3).** One `chat.command` `SubmitMessage` for the principal,
    keyed by one key per (declaration, due instant), used as the command id, the request's
    idempotency key and the observation's event key. The key is a digest over the schedule
@@ -123,6 +129,14 @@ from omnivia_core_runtime.service.operations import (
     OperationContext,
     application_refusal,
 )
+from omnivia_core_runtime.service.scheduled_run_profile import (
+    DAY_US,
+    REASON_CONCURRENCY,
+    ScheduledRunProfile,
+    admit_occurrence,
+    catch_up_us,
+    require_approved_profile,
+)
 from omnivia_core_runtime.storage.chat import (
     MAX_EDITABLE_PARTS_JSON_BYTES,
     ChatWriter,
@@ -136,8 +150,10 @@ from omnivia_core_runtime.storage.trigger_telemetry import (
     ObservationView,
     TriggerDeclaration,
     TriggerScheduleRecord,
+    count_posted_occurrences,
     list_current_schedules,
     read_latest_accepted_view,
+    read_latest_scheduled_views,
     read_schedule_progress,
     read_trigger_telemetry,
     transaction_local_telemetry_writer,
@@ -429,6 +445,8 @@ class ScheduleDispatcher:
     declaring principal's authority now, or `None` when it holds none. `on_time_us` is how
     late a pass may find an occurrence and still post it on time: the caller's own cadence,
     which slice 8 sets with the poll (1 Nov §13: no numeric limit is invented here).
+    `profile` is the scheduled-run profile every post is admitted under (A12). Building one
+    under a profile whose digest is not in `APPROVED_PROFILE_DIGESTS` raises `ProfileNotApproved`.
     """
 
     service: Any
@@ -437,6 +455,10 @@ class ScheduleDispatcher:
     chat: Callable[[_Resolver], Any]
     current_session: Callable[[str], AuthenticatedSession | None]
     on_time_us: int
+    profile: ScheduledRunProfile
+
+    def __post_init__(self) -> None:
+        require_approved_profile(self.profile)
 
     def run_pass(self) -> tuple[tuple[str, Exception], ...]:
         """Dispatch every current schedule once, and return each that failed, with its error.
@@ -492,21 +514,33 @@ class ScheduleDispatcher:
             return
         latest = due[-1]
         key = occurrence_key(self.workspace_id, declaration.trigger_id, record.occurrence_nonce, latest)
-        post = now - latest <= max(self.on_time_us, schedule.catch_up_us)
+        post = now - latest <= max(self.on_time_us, catch_up_us(self.profile, schedule.catch_up_us))
         missed = due[:-1] if post else due
         refusal: str | None = None
-        concurrent = False
+        concurrent = withheld = False
         session: AuthenticatedSession | None = None
         head: dict[str, Any] | None = None
         if post:
             session = self.current_session(record.principal_id)
             head = self._head(schedule.conversation_id)
             refusal = self._refusal(declaration, record.principal_id, session, head)
-            concurrent = refusal is None and holds_next_occurrence(
-                read_latest_accepted_view(
-                    connection, workspace_id=self.workspace_id, declaration=declaration
+            if refusal is None:
+                limit = admit_occurrence(
+                    self.profile,
+                    unresolved_runs=self._unresolved_runs(),
+                    posted_last_day=count_posted_occurrences(
+                        connection, workspace_id=self.workspace_id, since_us=now - DAY_US
+                    ),
                 )
-            )
+                concurrent = limit == REASON_CONCURRENCY or (
+                    limit is None
+                    and holds_next_occurrence(
+                        read_latest_accepted_view(
+                            connection, workspace_id=self.workspace_id, declaration=declaration
+                        )
+                    )
+                )
+                withheld = limit is not None and not concurrent
         if missed or refusal is not None or concurrent:
             self._record(
                 declaration,
@@ -517,7 +551,7 @@ class ScheduleDispatcher:
                 refusal=refusal,
                 concurrent=concurrent,
             )
-        if not post or refusal is not None or concurrent:
+        if not post or refusal is not None or concurrent or withheld:
             return
         assert session is not None and head is not None  # refused above otherwise
         response = self.chat(_scheduled_resolver(declaration, latest, key)).dispatch_for_session(
@@ -535,6 +569,22 @@ class ScheduleDispatcher:
             )
         # Any other refusal records nothing: the next pass decides again, and the
         # occurrence becomes missed once it is too late to post.
+
+    def _unresolved_runs(self) -> int:
+        """The workspace's scheduled runs whose exposure has not ended: one per trigger at most.
+
+        Every trigger that ever posted, not only the current schedules: a trigger re-declared
+        without a schedule still has the run its last post started. That latest post is the
+        only one that can be unresolved, because an unresolved run holds its trigger's next
+        occurrence (step 5).
+        """
+        # ponytail: one view read per posting trigger per post; a count query if that grows.
+        return sum(
+            holds_next_occurrence(view)
+            for view in read_latest_scheduled_views(
+                self.service.connection, workspace_id=self.workspace_id
+            )
+        )
 
     def _head(self, conversation_id: str) -> dict[str, Any] | None:
         """The expected-head group of the post, or `None` if the Conversation is unavailable."""

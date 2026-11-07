@@ -3320,13 +3320,18 @@ class ChatGenerationExecutor:
         provider_step_id = event.get("stepId")
         tool_name = event.get("toolName")
         arguments = event.get("input")
+        # B5 (3): the provider's own name is published raw, to every reader of the
+        # conversation (the `tool.call` part and `ToolCallProjection.toolName`). Its rule --
+        # 1 to 128 UTF-8 bytes, no control or bidirectional character -- is
+        # `record_tool_proposal`'s, held where the name is first persisted and before that
+        # writes anything; a refusal there ends the Generation `malformed-response`, as a
+        # malformed call here does.
         if (
             not isinstance(provider_call_id, str)
             or not _PROVIDER_ID.fullmatch(provider_call_id)
             or not isinstance(provider_step_id, str)
             or not _PROVIDER_ID.fullmatch(provider_step_id)
             or not isinstance(tool_name, str)
-            or not tool_name
             or not isinstance(arguments, Mapping)
         ):
             raise GenerationExecutorError("a provider tool call is malformed")
@@ -3412,7 +3417,20 @@ class ChatGenerationExecutor:
             raise GenerationExecutorError("a provider tool result is unmatched or unsafe") from error
 
     def _deny_unsettled_provider_calls(self, generation_job_id: str, attempt_id: str) -> None:
-        """Close every call that reached a terminal stream without a result."""
+        """Close every call that reached a terminal stream without a result.
+
+        B5 (1): not once the attempt's turn has ended. A `finish` or `error` still buffered
+        behind a stop reaches this before its own append refuses it, and the stop leaves
+        its outstanding call as it was; denying it here would rewrite the settled turn.
+        """
+        turn = chat.read_chat_turn_by_attempt(
+            self.connection,
+            workspace_id=self.workspace_id,
+            generation_job_id=generation_job_id,
+            generation_attempt_id=attempt_id,
+        )
+        if turn is not None and turn.state not in {"running", "waiting"}:
+            return
         for call in self._attempt_tool_calls(generation_job_id, attempt_id):
             if call.state == "proposed":
                 deny_tool_call(

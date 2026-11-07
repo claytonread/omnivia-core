@@ -179,6 +179,7 @@ __all__ = [
     "TODO_LIST_PART_TYPE",
     "TODO_STATUSES",
     "TOOL_CALL_PART_TYPE",
+    "TOOL_NAME_MAX_UTF8_BYTES",
     "WEB_PREVIEW_PART_TYPE",
     "WEB_SEARCH_MAX_SOURCES",
     "WEB_SEARCH_PART_TYPE",
@@ -207,6 +208,11 @@ TEXT_PART_TYPE: Final = "text"
 #: The family is named for what it states -- a CALL that happened -- not for the
 #: card a consumer draws it as.
 TOOL_CALL_PART_TYPE: Final = "tool.call"
+
+#: The most a `tool.call` part's `name` may be, and so the most a stored tool name and
+#: `ToolCallProjection.toolName` (which publishes the same name) may be: UTF-8 bytes, as every
+#: other bound here. The contract's `maxLength` counts code points, so its text states the bytes.
+TOOL_NAME_MAX_UTF8_BYTES: Final = 128
 
 #: One provider-issued display-safe reasoning summary. This is deliberately
 #: distinct from protected reasoning content, which never crosses F2a.
@@ -603,7 +609,7 @@ def _validate_tool_call(payload: Mapping[str, Any]) -> None:
         required=frozenset({"name"}),
         optional=frozenset({"id", "state", "detail"}),
     )
-    _require_text(payload, "name", maximum=128)
+    _require_text(payload, "name", maximum=TOOL_NAME_MAX_UTF8_BYTES)
     for field in ("id", "state", "detail"):
         if field in payload:
             _require_text(payload, field, maximum=512)

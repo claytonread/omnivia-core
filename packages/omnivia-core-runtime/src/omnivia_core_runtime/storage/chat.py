@@ -5275,9 +5275,12 @@ def read_chat_tool_call(
 def read_chat_tool_calls(
     connection: sqlite3.Connection, *, workspace_id: str, turn_id: str
 ) -> tuple[ChatToolCall, ...]:
+    """One turn's tool calls in the order the turn made them: their step ordinal, never the clock."""
+    columns = ", ".join(f"c.{name.strip()}" for name in _CHAT_TOOL_CALL_COLUMNS.split(","))
     rows = connection.execute(
-        f"SELECT {_CHAT_TOOL_CALL_COLUMNS} FROM omnivia_chat_tool_calls "
-        "WHERE workspace_id = ? AND turn_id = ? ORDER BY created_at_us, tool_call_id",
+        f"SELECT {columns} FROM omnivia_chat_tool_calls c "
+        "JOIN omnivia_chat_turn_steps s ON s.workspace_id = c.workspace_id AND s.step_id = c.step_id "
+        "WHERE c.workspace_id = ? AND c.turn_id = ? ORDER BY s.step_ordinal, c.tool_call_id",
         (workspace_id, turn_id),
     ).fetchall()
     return tuple(_chat_tool_call_from_row(row) for row in rows)
@@ -5338,16 +5341,26 @@ def read_chat_tool_calls_for_conversation(
     exactly how the generation-job and queue reads in this module already report
     theirs.
 
-    Ordered by `created_at_us` then `tool_call_id`, matching
-    `read_chat_tool_calls`, so a call's position in a snapshot is the position it
-    has everywhere else. Past the bound the NEWEST calls are kept -- the one a
-    turn may be blocked on is the newest -- so the read runs newest first and is
-    reversed back into that order.
+    B5 (2): ordered as the work was done, never by the clock: by Generation Job in
+    the order the snapshot's `generationJobs` states (`createdAt`, then `jobId`),
+    then by attempt number and the call's step ordinal -- within one job the order
+    `read_chat_tool_calls_for_generation_job` gives its Message's parts. A clock
+    reading ties for calls recorded in one tick (and can step back), and a tie
+    broken by `tool_call_id` (a hash) reversed them. Past the bound the NEWEST
+    calls are kept -- the one a turn may be blocked on is the newest -- so the read
+    runs newest first and is reversed back into that order.
     """
+    columns = ", ".join(f"c.{name.strip()}" for name in _CHAT_TOOL_CALL_COLUMNS.split(","))
     rows = connection.execute(
-        f"SELECT {_CHAT_TOOL_CALL_COLUMNS} FROM omnivia_chat_tool_calls "
-        "WHERE workspace_id = ? AND conversation_id = ? "
-        "ORDER BY created_at_us DESC, tool_call_id DESC LIMIT ?",
+        f"SELECT {columns} FROM omnivia_chat_tool_calls c "
+        "JOIN omnivia_chat_generation_jobs j "
+        "ON j.workspace_id = c.workspace_id AND j.generation_job_id = c.generation_job_id "
+        "JOIN omnivia_chat_generation_attempts a "
+        "ON a.workspace_id = c.workspace_id AND a.generation_attempt_id = c.generation_attempt_id "
+        "JOIN omnivia_chat_turn_steps s ON s.workspace_id = c.workspace_id AND s.step_id = c.step_id "
+        "WHERE c.workspace_id = ? AND c.conversation_id = ? "
+        "ORDER BY j.created_at_us / 1000 DESC, j.generation_job_id DESC, a.attempt_number DESC, "
+        "s.step_ordinal DESC, c.tool_call_id DESC LIMIT ?",
         (workspace_id, conversation_id, maximum + 1),
     ).fetchall()
     calls = tuple(_chat_tool_call_from_row(row) for row in reversed(rows[:maximum]))

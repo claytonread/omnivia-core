@@ -611,6 +611,25 @@
 #     actor's evidence-label grant no longer admits (send admission refuses it
 #     too), and a tombstoned source is `not_found`, D13's deleted. The
 #     vocabulary is unchanged, so every document still validates.
+#   queries.schema.json#/$defs/ToolCallProjection `toolName` and `registryRef` --
+#     R151 B5 (3), description only: a provider-reported call's `toolName` is the
+#     provider's own name, at most 128 UTF-8 bytes, published to every reader of
+#     the conversation as the `tool.call` part is and never with the arguments or
+#     result; `registryRef` also names the `provider-reported:f2a-tool-result`
+#     marker, a call Core neither admitted nor ran. Nothing moves.
+#   queries.schema.json#/$defs/RunProjection -- R151 B5 (4), description only: its
+#     scope is the reply's own `chat.turn` Workflow Run, which Agent Status labels as
+#     this reply's Run; it names no Agent, and a Run of any other Workflow bound to
+#     the job is never projected, linked or dispatched under. Nothing moves.
+#   queries.schema.json#/$defs/ConversationSnapshotResult `toolCalls` -- R151 B5
+#     (2), description only: the calls are ordered as the work was done (job in
+#     `generationJobs` order, then attempt, then step), never by the clock, whose
+#     ties a `toolCallId` hash broke. Nothing moves.
+#   provider.schema.json#/$defs/ToolCallEvent `toolName` and queries.schema.json#/$defs/
+#     ToolCallProjection `toolName` -- R151 B5 (3) follow-up, description only: the name
+#     is at most 128 UTF-8 bytes (`maxLength` counts code points) with no control or
+#     bidirectional formatting character, held where a proposal is persisted as well as
+#     where the provider event arrives. Nothing moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -715,7 +734,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "59fc8729a55e1d78b6000891e387e8c49f3b58ac06378fc40a790f64bc8b1d93"
+    "31370a29c8e6c08b017c8aa4b7f27518d293dd4bec141c0b3206631dc128faf3"
 )
 
 
