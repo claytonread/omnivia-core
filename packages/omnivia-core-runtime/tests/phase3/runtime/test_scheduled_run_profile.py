@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from omnivia_core_runtime.service import scheduled_run_profile
 from omnivia_core_runtime.service.b2_pilot_budget import (
     REASON_ALLOWANCE_EXHAUSTED,
     REASON_RESERVATION_EXCEEDS_ALLOWANCE,
@@ -18,7 +19,9 @@ from omnivia_core_runtime.service.b2_pilot_budget import (
     BudgetState,
 )
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
+from omnivia_core_runtime.service.b2_pilot_profile import b2_pilot_profile
 from omnivia_core_runtime.service.scheduled_run_profile import (
+    DAY_US,
     REASON_ATTEMPTS_EXHAUSTED,
     REASON_CONCURRENCY,
     REASON_CONTENT_EXHAUSTED,
@@ -35,6 +38,15 @@ from omnivia_core_runtime.service.scheduled_run_profile import (
 )
 
 COMPLETE = ScheduledRunProfile(runs_per_day=4, catch_up_window_ms=3_600_000)
+
+#: The real digests, as literals. A digest computed in the test could never disagree with the
+#: code it checks, so a changed ceiling, field or window would pass unnoticed. The first two are
+#: the ones the proposal document quotes.
+B2_POLICY_DIGEST = "23f6a0a85827160d330f16b0d3a513e00b37f475c18825997d771ded9f446935"
+#: The proposal as published: B2's per-Run policy, the 24-hour window, both owner inputs open.
+PROPOSAL_DIGEST = "7a5b32028e61ba30d1060f6fe4389e8970d51cad5a256fe4d27de3dc4f990bd0"
+#: `COMPLETE` above: this file's own two inputs. Not a proposed value, and not an approval.
+COMPLETE_DIGEST = "51412fa4e5b5382a73a6966043ce0c983c08b98be27d2ec6273e6fde394d1f1c"
 
 
 def test_the_proposal_is_versioned_reuses_b2_and_leaves_the_two_owner_inputs_open() -> None:
@@ -62,6 +74,25 @@ def test_the_digest_names_every_ceiling() -> None:
         replace(COMPLETE, run=replace(B2_PILOT_V1, generation_attempts=1)),
     ]
     assert len({profile.digest() for profile in variants}) == len(variants)
+
+
+def test_the_real_digests_are_pinned_as_literals() -> None:
+    # B2's policy, and the sealed pilot profile that names it: the basis this profile reuses whole.
+    assert B2_PILOT_V1.digest() == B2_POLICY_DIGEST
+    assert b2_pilot_profile().policy_defaults_ref == f"sha256:{B2_POLICY_DIGEST}"
+    assert SCHEDULED_RUN_V1.run.digest() == B2_POLICY_DIGEST
+    assert SCHEDULED_RUN_V1.digest() == PROPOSAL_DIGEST
+    assert COMPLETE.digest() == COMPLETE_DIGEST
+
+
+def test_the_24_hour_window_the_daily_ceiling_counts_over_is_part_of_the_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert DAY_US == 24 * 60 * 60 * 1_000_000
+    proposal, complete = SCHEDULED_RUN_V1.digest(), COMPLETE.digest()
+    monkeypatch.setattr(scheduled_run_profile, "DAY_US", DAY_US - 1)
+    assert SCHEDULED_RUN_V1.digest() != proposal
+    assert COMPLETE.digest() != complete
 
 
 @pytest.mark.parametrize(

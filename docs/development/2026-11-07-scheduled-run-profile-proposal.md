@@ -5,7 +5,7 @@
 **Status:** a proposal. Nothing is active. Slice 8 (activation) stays unwired.
 
 **What it is:** `scheduled-run-v1`, in `packages/omnivia-core-runtime/src/omnivia_core_runtime/service/scheduled_run_profile.py`.
-- The proposal as published, with both owner inputs open, has digest `8855b69b…7a5846`. The digest changes when any ceiling changes.
+- The proposal as published, with both owner inputs open, has digest `7a5b3202…990bd0`. The digest changes when any ceiling changes, or the 24-hour window the daily ceiling counts over.
 - Its per-Run ceilings are B2's pilot policy `b2-pilot-v1`, pinned by that policy's digest, `23f6a0a8…446935`.
 
 **Why it needs its own profile:** a scheduled run is detached background work. The B2 pilot profile excludes that work: it "does not enable delegated Agents, detached background work …" (4 Nov §5). Packet O5 therefore gives scheduling its own profile.

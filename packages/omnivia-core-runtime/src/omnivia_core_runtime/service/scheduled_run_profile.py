@@ -14,7 +14,8 @@ The ceilings, and where each number comes from:
   numeric limits"): how many occurrences a workspace may post in any 24 hours, and the longest
   catch-up window any schedule may use. `None` until the owner sets them. A profile with an
   input unset is incomplete, and an incomplete profile admits nothing (R151.D15: "Unsupported
-  profiles are refused").
+  profiles are refused"). The 24 hours is :data:`DAY_US`, and the digest names it, so an
+  approved digest approves that window too.
 
 What happens at each limit is in the decision functions below, and stated in
 `docs/development/2026-11-07-scheduled-run-profile-proposal.md`.
@@ -49,7 +50,8 @@ REASON_WINDOW_EXPIRED: Final = "window_expired"
 REASON_ATTEMPTS_EXHAUSTED: Final = "attempts_exhausted"
 REASON_CONTENT_EXHAUSTED: Final = "content_exhausted"
 
-#: The trailing window `runs_per_day` counts over.
+#: The trailing window `runs_per_day` counts over: 24 hours. The digest names it, so approving a
+#: digest approves the window, and a different window is a different profile.
 DAY_US: Final = 86_400_000_000
 
 
@@ -89,12 +91,15 @@ class ScheduledRunProfile:
         )
 
     def digest(self) -> str:
-        """The profile's identity: every ceiling, the per-Run policy by its own digest."""
+        """The profile's identity: every ceiling, the per-Run policy by its own digest, and the
+        24-hour window `runs_per_day` counts over.
+        """
         canonical = json.dumps(
             {
                 "profileId": SCHEDULED_RUN_PROFILE_ID,
                 "run": self.run.digest(),
                 "runsPerDay": self.runs_per_day,
+                "runsWindowUs": DAY_US,
                 "catchUpWindowMs": self.catch_up_window_ms,
             },
             sort_keys=True,
