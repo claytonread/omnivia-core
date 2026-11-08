@@ -10,16 +10,19 @@ from pathlib import Path
 import pytest
 import test_chat_request_manifest as manifest
 from omnivia_core_runtime.service.chat_agent_runs import (
+    CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM,
     AgentRunConflict,
     AgentRunMailboxMessage,
     ChatAgentRun,
     agent_run_projection,
+    agent_run_snapshot_projection,
     deliver_mailbox_message,
     enqueue_mailbox_message,
     heartbeat_agent_run,
     mark_agent_run_terminal,
     open_agent_run,
 )
+from omnivia_core_runtime.storage.connection import StorageError
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 
 RUN_ID = "agent-run-t0665-1"
@@ -47,6 +50,8 @@ def _open_run(
     mode: str = "continuable",
     configuration: Mapping[str, object] | None = None,
     now_us: int = manifest.BASE_US + 200,
+    parent_generation_job_id: str | None = manifest.JOB_ID,
+    parent_turn_id: str | None = None,
 ) -> ChatAgentRun:
     return open_agent_run(
         holder.connection,
@@ -55,7 +60,8 @@ def _open_run(
         fencing_generation=holder.generation,
         conversation_id=manifest.CONVERSATION_ID,
         agent_run_id=agent_run_id,
-        parent_generation_job_id=manifest.JOB_ID,
+        parent_generation_job_id=parent_generation_job_id,
+        parent_turn_id=parent_turn_id,
         runtime_name=RUNTIME_NAME,
         runtime_version=RUNTIME_VERSION,
         display_name=display_name,
@@ -277,6 +283,94 @@ def test_projection_is_bounded_and_does_not_copy_mailbox_payloads(
         },
     )
     assert "private child-run instruction" not in json.dumps(projected, sort_keys=True)
+
+
+def test_snapshot_projection_is_branch_scoped_minimal_and_drops_mailbox_data(
+    owned: manifest.m1.Owned,
+) -> None:
+    _open_run(owned, parent_turn_id="turn-agent-parent")
+    _enqueue(owned, payload={"text": "private child-run instruction"})
+    _open_run(
+        owned,
+        agent_run_id="agent-run-other-branch",
+        display_name="Other branch",
+        parent_generation_job_id="job-other-branch",
+        now_us=manifest.BASE_US + 201,
+    )
+    _open_run(
+        owned,
+        agent_run_id="agent-run-unparented",
+        display_name="Unparented",
+        parent_generation_job_id=None,
+        now_us=manifest.BASE_US + 202,
+    )
+
+    projected, truncated = agent_run_snapshot_projection(
+        owned.connection,
+        workspace_id=manifest.WORKSPACE_ID,
+        conversation_id=manifest.CONVERSATION_ID,
+        parent_generation_job_ids=(manifest.JOB_ID,),
+    )
+
+    assert truncated is False
+    assert projected == (
+        {
+            "agentRunId": RUN_ID,
+            "parentGenerationJobId": manifest.JOB_ID,
+            "runtime": {"name": RUNTIME_NAME, "version": RUNTIME_VERSION},
+            "displayName": "Claude helper",
+            "state": "running",
+        },
+    )
+    encoded = json.dumps(projected, sort_keys=True)
+    for protected in (
+        "private child-run instruction",
+        "queuedMailboxCount",
+        "configuration",
+        "createdByActorId",
+        "heartbeatAtUs",
+    ):
+        assert protected not in encoded
+
+
+def test_snapshot_projection_keeps_the_newest_bound_and_states_truncation(
+    owned: manifest.m1.Owned,
+) -> None:
+    for number in range(CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM + 2):
+        _open_run(
+            owned,
+            agent_run_id=f"agent-run-bounded-{number:03d}",
+            display_name=f"Helper {number:03d}",
+            now_us=manifest.BASE_US + 300 + number,
+        )
+
+    projected, truncated = agent_run_snapshot_projection(
+        owned.connection,
+        workspace_id=manifest.WORKSPACE_ID,
+        conversation_id=manifest.CONVERSATION_ID,
+        parent_generation_job_ids=(manifest.JOB_ID,),
+    )
+
+    assert truncated is True
+    assert len(projected) == CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM
+    assert projected[0]["agentRunId"] == "agent-run-bounded-002"
+    assert projected[-1]["agentRunId"] == (
+        f"agent-run-bounded-{CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM + 1:03d}"
+    )
+
+
+def test_snapshot_projection_fails_closed_on_unsafe_display_text(
+    owned: manifest.m1.Owned,
+) -> None:
+    _open_run(owned, display_name="unsafe\nname")
+
+    with pytest.raises(StorageError, match="display text is unreadable"):
+        agent_run_snapshot_projection(
+            owned.connection,
+            workspace_id=manifest.WORKSPACE_ID,
+            conversation_id=manifest.CONVERSATION_ID,
+            parent_generation_job_ids=(manifest.JOB_ID,),
+        )
 
 
 def test_agent_run_rows_reject_unguarded_mutation(

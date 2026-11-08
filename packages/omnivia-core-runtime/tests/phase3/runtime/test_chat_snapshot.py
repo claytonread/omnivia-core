@@ -498,6 +498,7 @@ def _resolve(
     request: ChatSnapshotInput | None = None,
     store: _Store | None = None,
     project: Any = None,
+    agent_project: Any = None,
 ) -> Mapping[str, Any]:
     monkeypatch.setattr(chat_snapshot, "read_conversation_snapshot_inputs", reader)
     (_Store() if store is None else store).install(monkeypatch)
@@ -514,6 +515,11 @@ def _resolve(
     # Every other read is modelled above; these tests hold no runtime tables either.
     monkeypatch.setattr(
         chat_snapshot, "read_runtime_run_summary", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        chat_snapshot,
+        "agent_run_snapshot_projection",
+        agent_project if agent_project is not None else (lambda *args, **kwargs: ((), False)),
     )
     connection = sqlite3.connect(":memory:")
     try:
@@ -680,6 +686,97 @@ def test_a_complete_snapshot_conforms_to_the_frozen_contract_schemas(
         )
         == []
     )
+
+
+def test_snapshot_publishes_only_the_bounded_branch_agent_run_projection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: list[dict[str, Any]] = []
+
+    def project_agent_runs(connection: Any, **kwargs: Any):
+        del connection
+        observed.append(kwargs)
+        return (
+            (
+                {
+                    "agentRunId": "agent-run-snapshot-1",
+                    "parentGenerationJobId": JOB_2,
+                    "runtime": {"name": "claude-code", "version": "runtime-v1"},
+                    "displayName": "Reviewer",
+                    "state": "running",
+                },
+            ),
+            False,
+        )
+
+    wire = _resolve(
+        monkeypatch,
+        _Reader(_inputs()),
+        agent_project=project_agent_runs,
+    )
+
+    assert observed == [
+        {
+            "workspace_id": WORKSPACE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "parent_generation_job_ids": [JOB_1, JOB_2],
+        }
+    ]
+    assert wire["snapshot"]["agentRuns"] == [
+        {
+            "agentRunId": "agent-run-snapshot-1",
+            "parentGenerationJobId": JOB_2,
+            "runtime": {"name": "claude-code", "version": "runtime-v1"},
+            "displayName": "Reviewer",
+            "state": "running",
+        }
+    ]
+    assert "agentRunsTruncated" not in wire["snapshot"]
+    assert (
+        _schema_errors(
+            f"{_QUERIES_SCHEMA_ID}#/$defs/ConversationSnapshotResult", wire["snapshot"]
+        )
+        == []
+    )
+
+
+def test_snapshot_states_when_the_agent_run_projection_was_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = {
+        "agentRunId": "agent-run-snapshot-1",
+        "parentGenerationJobId": JOB_1,
+        "runtime": {"name": "claude-code", "version": "runtime-v1"},
+        "displayName": "Reviewer",
+        "state": "waiting",
+    }
+    wire = _resolve(
+        monkeypatch,
+        _Reader(_inputs()),
+        agent_project=lambda *args, **kwargs: ((item,), True),
+    )
+
+    assert wire["snapshot"]["agentRuns"] == [item]
+    assert wire["snapshot"]["agentRunsTruncated"] is True
+
+
+def test_agent_run_projection_schema_rejects_routing_and_control_fields() -> None:
+    item = {
+        "agentRunId": "agent-run-snapshot-1",
+        "parentGenerationJobId": JOB_1,
+        "runtime": {"name": "claude-code", "version": "runtime-v1"},
+        "displayName": "Reviewer",
+        "state": "running",
+    }
+    ref = f"{_QUERIES_SCHEMA_ID}#/$defs/AgentRunProjection"
+
+    for field, value in (
+        ("parentTurnId", "turn-unverified"),
+        ("command", "continue"),
+        ("queuedMailboxCount", 1),
+        ("createdByActorId", PRINCIPAL),
+    ):
+        assert _schema_errors(ref, {**item, field: value})
 
 
 def test_the_run_projection_is_the_frozen_contract_shape(

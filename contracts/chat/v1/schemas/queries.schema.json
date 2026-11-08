@@ -774,6 +774,34 @@
         }
       ]
     },
+    "AgentRunProjection": {
+      "title": "AgentRunProjection",
+      "description": "One bounded delegated-agent descriptor for the selected conversation branch. The parent Generation Job is the branch and response attachment fact; the opaque Agent Run identity is retained only for stable host-side correlation and must not become display text. This projection carries no configuration, mailbox content or count, actor identity, heartbeat, command, callback or mutation authority.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentRunId", "displayName", "parentGenerationJobId", "runtime", "state"],
+      "properties": {
+        "agentRunId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "parentGenerationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+          "description": "Owner-supplied display label only; never an Agent Run identity or routing target."
+        },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "version"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$" },
+            "version": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$" }
+          }
+        },
+        "state": { "type": "string", "enum": ["running", "waiting", "succeeded", "failed", "cancelled", "stale"] }
+      }
+    },
     "ConversationSnapshotResult": {
       "title": "ConversationSnapshotResult",
       "type": "object",
@@ -809,6 +837,17 @@
         "runProjectionsTruncated": {
           "type": "boolean",
           "description": "Whether `runProjections` was bounded by its own `maxItems` (B2 D2). Stated rather than inferred, for the same reason `toolCallsTruncated` is: a path with exactly the maximum number of admitted Runs is indistinguishable from one with more unless the answer says so."
+        },
+        "agentRuns": {
+          "type": "array",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/AgentRunProjection" },
+          "maxItems": 32,
+          "description": "The selected branch's newest bounded delegated-agent descriptors, oldest first within the retained window. Every item belongs to this conversation and names a parent Generation Job in `generationJobs`; an unparented run or a run parented by another branch is absent. Optional and compatible: absence means this selected path has no delegated Agent Run. The projection is read-only and carries no routing or mailbox authority.",
+          "x-omnivia-bound": "CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM"
+        },
+        "agentRunsTruncated": {
+          "type": "boolean",
+          "description": "Whether `agentRuns` retained only the newest 32 matching delegated runs. Stated explicitly so a full array is never mistaken for a complete set."
         },
         "conversation": { "$ref": "https://contracts.omnivia.dev/chat/v1/graph.schema.json#/$defs/Conversation" },
         "path": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/BranchPathResult" },

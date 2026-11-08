@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
-from collections.abc import Mapping
+import unicodedata
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError, to_canonical_json
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
@@ -15,16 +17,45 @@ from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.connection import StorageError
 
 __all__ = [
+    "CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM",
     "AgentRunConflict",
     "AgentRunMailboxMessage",
     "ChatAgentRun",
     "agent_run_projection",
+    "agent_run_snapshot_projection",
     "deliver_mailbox_message",
     "enqueue_mailbox_message",
     "heartbeat_agent_run",
     "mark_agent_run_terminal",
     "open_agent_run",
 ]
+
+
+#: One lookahead row distinguishes exactly-full from truncated without publishing
+#: more delegated-agent descriptors than the Chat snapshot contract admits.
+CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM: Final = 32
+_SNAPSHOT_ID: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SNAPSHOT_STATES: Final = frozenset(
+    {"running", "waiting", "succeeded", "failed", "cancelled", "stale"}
+)
+
+
+def _snapshot_id(value: Any) -> str:
+    text = str(value)
+    if _SNAPSHOT_ID.fullmatch(text) is None:
+        raise StorageError("chat agent run snapshot identity is unreadable")
+    return text
+
+
+def _snapshot_text(value: Any, *, characters: int) -> str:
+    text = str(value)
+    if (
+        not 1 <= len(text) <= characters
+        or len(text.encode("utf-8")) > 256
+        or any(unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for character in text)
+    ):
+        raise StorageError("chat agent run snapshot display text is unreadable")
+    return text
 
 
 class AgentRunConflict(Exception):
@@ -486,3 +517,64 @@ def agent_run_projection(
         }
         for row in rows
     )
+
+
+def agent_run_snapshot_projection(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    parent_generation_job_ids: Sequence[str],
+) -> tuple[tuple[Mapping[str, Any], ...], bool]:
+    """The selected branch's newest bounded delegated-agent descriptors.
+
+    Parent Generation Job membership is the branch boundary. A run with no parent
+    job, or one parented by another branch of the same conversation, is absent rather
+    than guessed onto the selected path. The result deliberately excludes mailbox
+    contents and counts, configuration, actor identity, heartbeat and every command
+    or callback seam; Platform needs only enough owner state to draw a read-only
+    Subagent List and attach it to its parent response.
+    """
+    ordered_jobs = tuple(dict.fromkeys(parent_generation_job_ids))
+    if not ordered_jobs:
+        return (), False
+    placeholders = ", ".join("?" for _ in ordered_jobs)
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        rows = connection.execute(
+            "SELECT agent_run_id, parent_generation_job_id, "
+            "runtime_name, runtime_version, display_name, state, created_at_us "
+            "FROM omnivia_chat_agent_runs "
+            "WHERE workspace_id = ? AND conversation_id = ? "
+            f"AND parent_generation_job_id IN ({placeholders}) "
+            "ORDER BY created_at_us DESC, agent_run_id DESC LIMIT ?",
+            (
+                workspace_id,
+                conversation_id,
+                *ordered_jobs,
+                CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM + 1,
+            ),
+        ).fetchall()
+    finally:
+        connection.row_factory = previous
+    truncated = len(rows) > CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM
+    selected = list(rows[:CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM])
+    selected.reverse()
+    projected: list[Mapping[str, Any]] = []
+    for row in selected:
+        state = str(row["state"])
+        if state not in _SNAPSHOT_STATES:
+            raise StorageError("chat agent run snapshot state is unreadable")
+        item: dict[str, Any] = {
+            "agentRunId": _snapshot_id(row["agent_run_id"]),
+            "parentGenerationJobId": _snapshot_id(row["parent_generation_job_id"]),
+            "runtime": {
+                "name": _snapshot_text(row["runtime_name"], characters=128),
+                "version": _snapshot_text(row["runtime_version"], characters=64),
+            },
+            "displayName": _snapshot_text(row["display_name"], characters=128),
+            "state": state,
+        }
+        projected.append(item)
+    return tuple(projected), truncated
