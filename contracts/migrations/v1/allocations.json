@@ -887,6 +887,17 @@
       "sha256": "ad80f891c4b9fc3d5caaac65f9136b140be5e57bf73b8c955435bc0894162b48",
       "introduced_commit": "79654d1dc4eb92978e3c567141414e50ce42d994",
       "accepted_commit": null
+    },
+    {
+      "number": 98,
+      "filename": "0098_chat_b2_run_deadline_expiries.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 97,
+      "sha256": "99f838599dc7cc8477b806e33067690eedb6e4bf4544eade8ba73110cc5cd8c3",
+      "introduced_commit": "169c029bf85067d5577c84d3fa603c1eba335c5a",
+      "accepted_commit": null
     }
   ]
 }

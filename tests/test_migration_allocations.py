@@ -209,6 +209,7 @@ EXPECTED_ALLOCATION = (
     (95, "0095_chat_b2_run_dispatch_reservations.sql", "Chat", "candidate"),
     (96, "0096_chat_b2_generated_content_observations.sql", "Chat", "candidate"),
     (97, "0097_chat_b2_admitted_input_qualifications.sql", "Chat", "candidate"),
+    (98, "0098_chat_b2_run_deadline_expiries.sql", "Chat", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
@@ -324,6 +325,8 @@ CANDIDATE_INTRODUCED_COMMITS = {
     96: "0412704d619a68eb7fb1c9b425ec15cce39bfe2b",
     # 0097 binds admitted-input qualification to the exact B2 provider request.
     97: "79654d1dc4eb92978e3c567141414e50ce42d994",
+    # 0098 records the start of truthful local handling at B2's durable deadline.
+    98: "169c029bf85067d5577c84d3fa603c1eba335c5a",
 }
 
 # The Agent Runtime lane's three introducing commits, each preserved as a
