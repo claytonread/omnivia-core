@@ -116,7 +116,12 @@ def _tool(_arguments: Mapping[str, Any]) -> Mapping[str, Any]:
     return {}
 
 
-def _open_review(holder: Any, *, expires_at_us: int) -> None:
+def _open_review(
+    holder: Any,
+    *,
+    expires_at_us: int,
+    opened_at_us: int = base.BASE_US + 40,
+) -> None:
     fields = {
         "workspace_id": WORKSPACE_ID,
         "fencing_generation": holder.generation,
@@ -127,7 +132,7 @@ def _open_review(holder: Any, *, expires_at_us: int) -> None:
         generation_job_id=base.JOB_ID,
         generation_attempt_id=base.ATTEMPT_ID,
         turn_id=TURN_ID,
-        now_us=base.BASE_US + 40,
+        now_us=opened_at_us,
         **fields,
     )
     record_tool_proposal(
@@ -141,14 +146,14 @@ def _open_review(holder: Any, *, expires_at_us: int) -> None:
         tool_version="1",
         registry_ref="registry-b2-deadline-v1",
         proposed_arguments={"scope": "test"},
-        now_us=base.BASE_US + 41,
+        now_us=opened_at_us + 1,
         **fields,
     )
     begin_policy_check(
         holder.connection,
         holder.identity,
         tool_call_id=TOOL_CALL_ID,
-        now_us=base.BASE_US + 50,
+        now_us=opened_at_us + 10,
         **fields,
     )
     request_tool_review(
@@ -171,7 +176,7 @@ def _open_review(holder: Any, *, expires_at_us: int) -> None:
         expires_at_us=expires_at_us,
         target_resource_ref="resource:b2-deadline",
         target_resource_revision=1,
-        now_us=base.BASE_US + 60,
+        now_us=opened_at_us + 20,
         **fields,
     )
 
@@ -284,6 +289,53 @@ def test_replay_keeps_one_fact_and_discovers_new_cancellation_targets(
     assert seeded.connection.execute(
         "SELECT COUNT(*) FROM omnivia_b2_run_deadline_expiries"
     ).fetchone() == (1,)
+
+
+def test_restart_replay_closes_late_wait_and_rediscovers_late_provider_target(
+    seeded: Any,
+) -> None:
+    path = Path(str(seeded.connection.execute("PRAGMA database_list").fetchone()[2]))
+    window = _prepare(seeded).window
+    first = _begin(seeded, at_us=window.deadline_at_us)
+    seeded.connection.close()
+
+    reopened = m1.take_ownership(path)
+    try:
+        _open_review(
+            reopened,
+            expires_at_us=window.deadline_at_us + 1_000,
+            opened_at_us=window.deadline_at_us + 1,
+        )
+        _append_invocation(reopened, "provider-invocation-b2-deadline-after-restart")
+
+        replay = _begin(reopened, at_us=window.deadline_at_us + 100)
+
+        assert replay.newly_recorded is False
+        assert replay.expiry == first.expiry
+        assert replay.provider_cancellation_targets == (
+            "provider-invocation-b2-deadline-after-restart",
+        )
+        wait = read_chat_wait(
+            reopened.connection, workspace_id=WORKSPACE_ID, wait_id=WAIT_ID
+        )
+        assert wait is not None
+        assert (wait.state, wait.decision, wait.decided_by_actor_id) == (
+            "expired",
+            None,
+            None,
+        )
+        replayed_tool = replay_tool_call(
+            reopened.connection,
+            workspace_id=WORKSPACE_ID,
+            tool_call_id=TOOL_CALL_ID,
+        )
+        assert replayed_tool.state == "cancelled"
+        assert replayed_tool.events[-1].reason_code == "execution_window_expired"
+        assert reopened.connection.execute(
+            "SELECT COUNT(*) FROM omnivia_b2_run_deadline_expiries"
+        ).fetchone() == (1,)
+    finally:
+        reopened.connection.close()
 
 
 def test_a_different_generation_job_identity_is_refused_without_writes(
