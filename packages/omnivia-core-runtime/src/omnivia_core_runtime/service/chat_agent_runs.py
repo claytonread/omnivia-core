@@ -340,6 +340,72 @@ def read_agent_run(
         connection.row_factory = previous
 
 
+def _require_admitted_parent(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    parent_generation_job_id: str | None,
+    parent_turn_id: str | None,
+) -> None:
+    """Require one exact Core-owned Run/Job/turn relation for delegated work."""
+    if parent_generation_job_id is None and parent_turn_id is None:
+        return
+    if parent_generation_job_id is None or parent_turn_id is None:
+        raise AgentRunConflict(
+            "agent run parent job and turn must be supplied together"
+        )
+
+    job = chat.read_generation_job(
+        connection,
+        workspace_id=workspace_id,
+        generation_job_id=parent_generation_job_id,
+    )
+    turn = chat.read_chat_turn(
+        connection,
+        workspace_id=workspace_id,
+        turn_id=parent_turn_id,
+    )
+    if (
+        job is None
+        or turn is None
+        or job.conversation_id != conversation_id
+        or turn.conversation_id != conversation_id
+        or turn.generation_job_id != parent_generation_job_id
+        or turn.branch_id != job.branch_id
+    ):
+        raise AgentRunConflict(
+            "agent run parent is not the conversation's exact job and turn"
+        )
+
+    try:
+        parent_run_id = run_for_generation_job(
+            connection,
+            workspace_id=workspace_id,
+            generation_job_id=parent_generation_job_id,
+        )
+    except ValueError as error:
+        raise AgentRunConflict("agent run parent Workflow Run is ambiguous") from error
+    if parent_run_id is None:
+        raise AgentRunConflict("agent run parent job has no admitted Chat Workflow Run")
+
+    link = connection.execute(
+        "SELECT run_id FROM omnivia_chat_turn_run_links "
+        "WHERE workspace_id = ? AND generation_job_id = ? "
+        "AND generation_attempt_id = ? AND turn_id = ?",
+        (
+            workspace_id,
+            parent_generation_job_id,
+            turn.generation_attempt_id,
+            parent_turn_id,
+        ),
+    ).fetchone()
+    if link is None or str(link[0]) != parent_run_id:
+        raise AgentRunConflict(
+            "agent run parent turn is not linked to its Chat Workflow Run"
+        )
+
+
 def open_agent_run(
     connection: sqlite3.Connection,
     identity: ServiceInstanceIdentity,
@@ -368,6 +434,13 @@ def open_agent_run(
     )
     if conversation is None:
         raise AgentRunConflict("agent run must belong to an existing conversation")
+    _require_admitted_parent(
+        connection,
+        workspace_id=workspace_id,
+        conversation_id=conversation_id,
+        parent_generation_job_id=parent_generation_job_id,
+        parent_turn_id=parent_turn_id,
+    )
     config_digest = _digest(_safe_object(configuration, "agent run configuration"))
     existing = read_agent_run(connection, workspace_id=workspace_id, agent_run_id=agent_run_id)
     if existing is not None:
