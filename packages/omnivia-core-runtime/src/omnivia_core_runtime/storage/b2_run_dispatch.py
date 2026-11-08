@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from omnivia_core_runtime.storage.connection import StorageError
 
 __all__ = [
     "B2RunDispatchConflict",
     "RunDispatchAttempt",
+    "RunDispatchSlotRelease",
     "RunDispatchWindow",
     "RunDispatchWriter",
     "count_run_dispatch_attempts",
     "read_active_dispatch_window",
     "read_run_dispatch_attempt",
+    "read_run_dispatch_slot_release",
     "read_run_dispatch_window",
     "transaction_local_writer",
 ]
@@ -43,6 +45,15 @@ class RunDispatchAttempt:
     generation_attempt_id: str
     dispatch_ordinal: int
     reserved_at_us: int
+    schema_version: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class RunDispatchSlotRelease:
+    workspace_id: str
+    workflow_run_id: str
+    release_reason: str
+    released_at_us: int
     schema_version: int = 1
 
 
@@ -88,6 +99,18 @@ def read_run_dispatch_attempt(
         (workspace_id, generation_attempt_id),
     ).fetchone()
     return None if row is None else RunDispatchAttempt(*row)
+
+
+def read_run_dispatch_slot_release(
+    connection: sqlite3.Connection, *, workspace_id: str, workflow_run_id: str
+) -> RunDispatchSlotRelease | None:
+    row = connection.execute(
+        "SELECT workspace_id, workflow_run_id, release_reason, released_at_us, "
+        "schema_version FROM omnivia_b2_run_dispatch_slot_releases "
+        "WHERE workspace_id = ? AND workflow_run_id = ?",
+        (workspace_id, workflow_run_id),
+    ).fetchone()
+    return None if row is None else RunDispatchSlotRelease(*row)
 
 
 def count_run_dispatch_attempts(
@@ -171,6 +194,39 @@ class RunDispatchWriter:
             ),
         )
         return attempt
+
+    def append_slot_release(
+        self, release: RunDispatchSlotRelease
+    ) -> RunDispatchSlotRelease:
+        if release.workspace_id != self.workspace_id:
+            raise StorageError("a B2 dispatch slot release cannot cross its writer workspace")
+        existing = read_run_dispatch_slot_release(
+            self.connection,
+            workspace_id=self.workspace_id,
+            workflow_run_id=release.workflow_run_id,
+        )
+        if existing is not None:
+            # A retry observes the first reconciliation instant. Its later clock reading
+            # cannot revise an append-only release fact.
+            if replace(existing, released_at_us=release.released_at_us) != release:
+                raise B2RunDispatchConflict(
+                    f"Workflow Run {release.workflow_run_id!r} already has a different "
+                    "B2 dispatch slot release"
+                )
+            return existing
+        self.connection.execute(
+            "INSERT INTO omnivia_b2_run_dispatch_slot_releases "
+            "(workspace_id, workflow_run_id, release_reason, released_at_us, schema_version) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                release.workspace_id,
+                release.workflow_run_id,
+                release.release_reason,
+                release.released_at_us,
+                release.schema_version,
+            ),
+        )
+        return release
 
 
 def transaction_local_writer(
