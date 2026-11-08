@@ -22,7 +22,10 @@ from omnivia_core_runtime.service.b2_run_dispatch import (
     prepare_run_dispatch,
     release_reconciled_run_dispatch_slot,
 )
-from omnivia_core_runtime.service.b2_token_reservation import prepare_provider_dispatch
+from omnivia_core_runtime.service.b2_token_reservation import (
+    QualifiedAdmittedInput,
+    prepare_provider_dispatch,
+)
 from omnivia_core_runtime.service.chat_run_lifecycle import record_run_terminal
 from omnivia_core_runtime.service.chat_turn_run_admission import (
     link_attempt_to_run_once,
@@ -175,7 +178,16 @@ def _record_provider_terminal(holder: Any, *, usage: bool = True) -> None:
         generation_attempt_id=base.ATTEMPT_ID,
         configured_connection_id="provider-connection-b2-dispatch-1",
         configured_model_id="provider-model-b2-dispatch-1",
-        input_tokens=10,
+        admitted_input=QualifiedAdmittedInput(
+            request_manifest_id="request-manifest-b2-dispatch-1",
+            request_manifest_digest="sha256:" + "2" * 64,
+            count_kind="conservative_upper_bound",
+            input_tokens=10,
+            counter_id="provider-counter-b2",
+            counter_version="v1",
+            evidence_ref="qualification:provider-counter-b2-v1",
+            qualified_at_us=base.BASE_US + 29,
+        ),
         output_tokens=20,
         reserved_at_us=base.BASE_US + 31,
     )
