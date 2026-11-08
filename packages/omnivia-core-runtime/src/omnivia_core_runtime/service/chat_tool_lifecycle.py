@@ -19,10 +19,18 @@ from typing import Any, Final
 
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError, to_canonical_json
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
+from omnivia_core_runtime.service.b2_generated_content import (
+    CONTENT_KIND_TOOL_ARGUMENTS,
+    B2GeneratedContentLimitReached,
+    observe_generated_content_if_active,
+    require_generated_content_replay_if_active,
+    tool_arguments_source_id,
+)
 from omnivia_core_runtime.service.chat_part_registry import TOOL_NAME_MAX_UTF8_BYTES
 from omnivia_core_runtime.service.chat_tool_ledger import record_tool_lifecycle_state
 from omnivia_core_runtime.service.chat_turn_run_admission import (
     link_attempt_to_run_once,
+    run_for_generation_job,
 )
 from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.connection import StorageError
@@ -427,6 +435,7 @@ def record_tool_proposal(
             "with no control or bidirectional character"
         )
     _assert_safe_json(proposed_arguments, label="chat tool proposal")
+    canonical_arguments = to_canonical_json(dict(proposed_arguments)).encode("utf-8")
 
     existing = chat.read_chat_tool_call(
         connection, workspace_id=workspace_id, tool_call_id=tool_call_id
@@ -440,49 +449,101 @@ def record_tool_proposal(
             and existing.registry_ref == registry_ref
             and existing.proposed_arguments_digest == _digest_json(proposed_arguments)
         ):
+            turn = _require_turn(connection, workspace_id=workspace_id, turn_id=turn_id)
+            run_id = run_for_generation_job(
+                connection,
+                workspace_id=workspace_id,
+                generation_job_id=turn.generation_job_id,
+            )
+            if run_id is not None:
+                require_generated_content_replay_if_active(
+                    connection,
+                    workspace_id=workspace_id,
+                    workflow_run_id=run_id,
+                    generation_job_id=turn.generation_job_id,
+                    generation_attempt_id=turn.generation_attempt_id,
+                    content_kind=CONTENT_KIND_TOOL_ARGUMENTS,
+                    source_id=tool_arguments_source_id(
+                        workflow_run_id=run_id,
+                        generation_attempt_id=turn.generation_attempt_id,
+                        tool_call_id=tool_call_id,
+                    ),
+                    content=canonical_arguments,
+                )
             return existing
         raise ChatToolLifecycleConflict("chat tool call id already names another proposal")
 
     turn = _require_turn(connection, workspace_id=workspace_id, turn_id=turn_id)
+    run_id = run_for_generation_job(
+        connection,
+        workspace_id=workspace_id,
+        generation_job_id=turn.generation_job_id,
+    )
+    content_refused = False
     with chat.chat_writer(
         connection, identity, workspace_id=workspace_id, fencing_generation=fencing_generation
     ) as writer:
-        writer.append_chat_turn_step(
-            conversation_id=turn.conversation_id,
-            turn_id=turn.turn_id,
-            step_id=step_id,
-            generation_job_id=turn.generation_job_id,
-            generation_attempt_id=turn.generation_attempt_id,
-            step_ordinal=step_ordinal,
-            step_kind="tool_call",
-            created_at_us=now_us,
-            updated_at_us=now_us,
+        decision = (
+            None
+            if run_id is None
+            else observe_generated_content_if_active(
+                connection,
+                workspace_id=workspace_id,
+                workflow_run_id=run_id,
+                generation_job_id=turn.generation_job_id,
+                generation_attempt_id=turn.generation_attempt_id,
+                content_kind=CONTENT_KIND_TOOL_ARGUMENTS,
+                source_id=tool_arguments_source_id(
+                    workflow_run_id=run_id,
+                    generation_attempt_id=turn.generation_attempt_id,
+                    tool_call_id=tool_call_id,
+                ),
+                content=canonical_arguments,
+                observed_at_us=now_us,
+            )
         )
-        writer.append_chat_tool_call(
-            conversation_id=turn.conversation_id,
-            turn_id=turn.turn_id,
-            step_id=step_id,
-            generation_job_id=turn.generation_job_id,
-            generation_attempt_id=turn.generation_attempt_id,
-            tool_call_id=tool_call_id,
-            tool_name=tool_name,
-            tool_version=tool_version,
-            registry_ref=registry_ref,
-            proposed_arguments=proposed_arguments,
-            created_at_us=now_us,
-            updated_at_us=now_us,
-        )
-        # B1: the proposal is the call's first recorded state. Before this, the provider
-        # path kept its history only on the call row, so the trace had nothing to draw.
-        record_tool_lifecycle_state(
-            writer, tool_call_id=tool_call_id, state="prepared", now_us=now_us
-        )
-        writer.update_chat_turn(
-            turn_id=turn.turn_id,
-            expected_version=turn.version,
-            state=turn.state,
-            current_step_id=step_id,
-            updated_at_us=now_us,
+        content_refused = decision is not None and not decision.allowed
+        if not content_refused:
+            writer.append_chat_turn_step(
+                conversation_id=turn.conversation_id,
+                turn_id=turn.turn_id,
+                step_id=step_id,
+                generation_job_id=turn.generation_job_id,
+                generation_attempt_id=turn.generation_attempt_id,
+                step_ordinal=step_ordinal,
+                step_kind="tool_call",
+                created_at_us=now_us,
+                updated_at_us=now_us,
+            )
+            writer.append_chat_tool_call(
+                conversation_id=turn.conversation_id,
+                turn_id=turn.turn_id,
+                step_id=step_id,
+                generation_job_id=turn.generation_job_id,
+                generation_attempt_id=turn.generation_attempt_id,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                tool_version=tool_version,
+                registry_ref=registry_ref,
+                proposed_arguments=proposed_arguments,
+                created_at_us=now_us,
+                updated_at_us=now_us,
+            )
+            # B1: the proposal is the call's first recorded state. Before this, the provider
+            # path kept its history only on the call row, so the trace had nothing to draw.
+            record_tool_lifecycle_state(
+                writer, tool_call_id=tool_call_id, state="prepared", now_us=now_us
+            )
+            writer.update_chat_turn(
+                turn_id=turn.turn_id,
+                expected_version=turn.version,
+                state=turn.state,
+                current_step_id=step_id,
+                updated_at_us=now_us,
+            )
+    if content_refused:
+        raise B2GeneratedContentLimitReached(
+            "the tool-call arguments exceed the Run's generated-content allowance"
         )
     stored = chat.read_chat_tool_call(
         connection, workspace_id=workspace_id, tool_call_id=tool_call_id
