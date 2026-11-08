@@ -109,6 +109,7 @@ from omnivia_core.contracts.v1.generated import (
     ChatCommandResult,
     ChatConversationExpectation,
 )
+from omnivia_core_runtime.ownership.identity import Clock
 from omnivia_core_runtime.service.chat_attachment_authority import (
     ATTACHMENT_PART_TYPE,
     AttachmentRefused,
@@ -2331,6 +2332,7 @@ def _core_report_parts(
     parts: Sequence[_Part],
     now: int,
     core_report_source: CoreReportSource | None,
+    core_report_clock: Clock | None,
 ) -> tuple[_Part, ...]:
     """The one Core-owned generative payload a `core.report` directive asks for."""
     directives = [part for part in parts if part.part_type == CORE_REPORT_PART_TYPE]
@@ -2340,22 +2342,18 @@ def _core_report_parts(
     try:
         report = str(directives[0].payload["report"])
         if report == "view-event":
-            payload = (
-                None
-                if core_report_source is None
-                else core_report_source(report, writer.workspace_id, now)
-            )
-            if payload is None:
+            if core_report_source is None or core_report_clock is None:
                 raise CoreReportUnavailable("source observation unavailable")
-            observed = payload.get("observedAt")
-            if not isinstance(observed, str):
+            payload = core_report_source(report, writer.workspace_id, now)
+            if payload is None or not isinstance(payload, Mapping):
                 raise CoreReportUnavailable("source observation unavailable")
             try:
-                observed_us = int(datetime.fromisoformat(observed).timestamp() * 1_000_000)
-            except ValueError:
+                completed_at = core_report_clock.wall_time()
+                if completed_at.utcoffset() is None:
+                    raise ValueError("the Core report clock must be offset-aware")
+                completed_at_us = int(completed_at.timestamp() * 1_000_000)
+            except (OSError, OverflowError, ValueError):
                 raise CoreReportUnavailable("source observation unavailable") from None
-            if observed_us > now:
-                raise CoreReportUnavailable("source observation unavailable")
         else:
             payload = core_report_chart(
                 writer.connection,
@@ -2364,6 +2362,16 @@ def _core_report_parts(
                 now_us=now,
             )
         validate_registered_payload(GENERATIVE_UI_PART_TYPE, payload)
+        if report == "view-event":
+            observed = payload["observedAt"]
+            try:
+                observed_us = int(datetime.fromisoformat(observed).timestamp() * 1_000_000)
+            except (OSError, OverflowError, ValueError):
+                raise CoreReportUnavailable("source observation unavailable") from None
+            fraction = re.search(r"\.(\d{1,6})(?:Z|[+-]\d{2}:\d{2})$", observed)
+            resolution_us = 1_000_000 if fraction is None else 10 ** (6 - len(fraction[1]))
+            if observed_us + resolution_us <= now or observed_us > completed_at_us:
+                raise CoreReportUnavailable("source observation unavailable")
     except (CoreReportUnavailable, PartPayloadInvalid) as refused:
         refusal = ChatAggregateConflict(f"this Core report is not available: {refused}")
     if refusal is not None:
@@ -2411,6 +2419,7 @@ def _submit(
     blobs_root: Path | None = None,
     author_type: str = "human",
     core_report_source: CoreReportSource | None = None,
+    core_report_clock: Clock | None = None,
 ) -> ChatCommand:
     """One decoded submission, as the command the mutation seam runs.
 
@@ -2565,7 +2574,13 @@ def _submit(
         # first write, from validated Core records or the trusted current-source
         # seam; absence refuses the whole submission rather than invent a payload.
         report_parts = (
-            *_core_report_parts(writer, request.parts, now, core_report_source),
+            *_core_report_parts(
+                writer,
+                request.parts,
+                now,
+                core_report_source,
+                core_report_clock,
+            ),
             *_context_reference_parts(writer, request, now),
         )
         message_parts = (*request.parts, *attachment_parts, *report_parts)
@@ -5622,6 +5637,7 @@ def resolve_chat_command(
     blobs_root: Path | None = None,
     author_type: str = "human",
     core_report_source: CoreReportSource | None = None,
+    core_report_clock: Clock | None = None,
 ) -> ChatCommand | None:
     """The production resolver for the Core-owned Chat W5 command subset.
 
@@ -5846,7 +5862,13 @@ def resolve_chat_command(
             # Attachments cannot be proved without a blob root: dependency_unavailable,
             # never an unchecked file.
             return None
-        return _submit(submit, blobs_root, author_type, core_report_source)
+        return _submit(
+            submit,
+            blobs_root,
+            author_type,
+            core_report_source,
+            core_report_clock,
+        )
     if request.command_name == ENQUEUE_MESSAGE_COMMAND:
         enqueue = _decode_enqueue(request.command)
         if enqueue.workspace_id != context.workspace_id:

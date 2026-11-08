@@ -277,6 +277,8 @@ def _dispatcher(
     *,
     resolve_command: object = _UNSET,
     execute_generation: object = _UNSET,
+    clock: FakeClock | None = None,
+    core_report_source: object = _UNSET,
 ) -> Any:
     fields: dict[str, Any] = {
         "service": holder,
@@ -284,7 +286,7 @@ def _dispatcher(
         "installation_id": INSTALLATION_ID,
         "workspace_id": WORKSPACE_ID,
         "fallback": _fallback(),
-        "clock": FakeClock(wall=WALL),
+        "clock": FakeClock(wall=WALL) if clock is None else clock,
         "execute_generation": (
             (lambda **_fields: None)
             if execute_generation is _UNSET
@@ -293,6 +295,8 @@ def _dispatcher(
     }
     if resolve_command is not _UNSET:
         fields["resolve_command"] = resolve_command
+    if core_report_source is not _UNSET:
+        fields["core_report_source"] = core_report_source
     return build_chat_application_dispatcher(**fields)
 
 

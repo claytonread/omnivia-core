@@ -8,12 +8,12 @@ and never by the model. Too little data refuses the submission before writing.
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
-from functools import partial
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import omnivia_core_runtime.service.chat_generation_executor as executor_module
 import pytest
+from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service.chat_core_reports import (
     REPORT_DAYS,
     CoreReportUnavailable,
@@ -29,6 +29,7 @@ from omnivia_core_runtime.storage import chat
 from test_chat_submit_message_resolver import (
     BRANCH_ID,
     CONVERSATION_ID,
+    WALL,
     WORKSPACE_ID,
     ErrorResponseEnvelope,
     SuccessResponseEnvelope,
@@ -108,20 +109,8 @@ def view_event_payload(observed_at: str) -> dict[str, Any]:
     }
 
 
-def test_view_event_uses_only_the_injected_current_source_and_commits_system_provenance(
-    seeded: Any,
-) -> None:
-    calls: list[tuple[str, str, int]] = []
-
-    def source(report: str, workspace_id: str, now_us: int) -> dict[str, Any]:
-        calls.append((report, workspace_id, now_us))
-        observed = datetime.fromtimestamp(now_us / 1_000_000, tz=UTC).isoformat().replace(
-            "+00:00", "Z"
-        )
-        return view_event_payload(observed)
-
-    resolver = partial(resolve_chat_command, core_report_source=source)
-    response = _dispatcher(seeded, resolve_command=resolver).dispatch(
+def submit_view_event(dispatcher: Any, *, key: str) -> Any:
+    return dispatcher.dispatch(
         _request(
             _submit_command(
                 editable_parts=(
@@ -129,9 +118,27 @@ def test_view_event_uses_only_the_injected_current_source_and_commits_system_pro
                     report_directive("view-event"),
                 )
             ),
-            idempotency_key="idem-view-event",
-            request_id="req-view-event",
+            idempotency_key=f"idem-{key}",
+            request_id=f"req-{key}",
         )
+    )
+
+
+def test_view_event_uses_only_the_injected_current_source_and_commits_system_provenance(
+    seeded: Any,
+) -> None:
+    calls: list[tuple[str, str, int]] = []
+    source_clock = FakeClock(wall=WALL)
+
+    def source(report: str, workspace_id: str, now_us: int) -> dict[str, Any]:
+        calls.append((report, workspace_id, now_us))
+        source_clock.advance_wall(0.25)
+        observed = source_clock.wall_time().isoformat().replace("+00:00", "Z")
+        return view_event_payload(observed)
+
+    response = submit_view_event(
+        _dispatcher(seeded, clock=source_clock, core_report_source=source),
+        key="view-event",
     )
     assert isinstance(response, SuccessResponseEnvelope), response
     assert len(calls) == 1 and calls[0][:2] == ("view-event", WORKSPACE_ID)
@@ -147,25 +154,83 @@ def test_view_event_source_absence_or_malformed_output_writes_nothing(
     seeded: Any, source_result: Any
 ) -> None:
     before = _counts(seeded)
-    resolver = partial(
-        resolve_chat_command,
-        core_report_source=lambda _report, _workspace, _now: source_result,
-    )
-    response = _dispatcher(seeded, resolve_command=resolver).dispatch(
-        _request(
-            _submit_command(
-                editable_parts=(
-                    {"type": "text", "payload": {"text": "Show the test event"}},
-                    report_directive("view-event"),
-                )
-            ),
-            idempotency_key="idem-view-event-refused",
-            request_id="req-view-event-refused",
-        )
+    response = submit_view_event(
+        _dispatcher(
+            seeded,
+            core_report_source=lambda _report, _workspace, _now: source_result,
+        ),
+        key="view-event-refused",
     )
     assert isinstance(response, ErrorResponseEnvelope), response
     assert "not available" in response.error.message
     assert _counts(seeded) == before
+
+
+def test_view_event_accepts_a_current_millisecond_observation_after_microsecond_start(
+    seeded: Any,
+) -> None:
+    source_clock = FakeClock(wall=WALL + timedelta(microseconds=500))
+
+    def source(_report: str, _workspace: str, _now: int) -> dict[str, Any]:
+        source_clock.advance_wall(0.0001)
+        observed = source_clock.wall_time().isoformat(timespec="milliseconds").replace(
+            "+00:00", "Z"
+        )
+        return view_event_payload(observed)
+
+    response = submit_view_event(
+        _dispatcher(seeded, clock=source_clock, core_report_source=source),
+        key="view-event-millisecond",
+    )
+    assert isinstance(response, SuccessResponseEnvelope), response
+
+
+@pytest.mark.parametrize("offset_seconds", [-1.0, 1.0])
+def test_view_event_refuses_observations_outside_the_current_source_call(
+    seeded: Any, offset_seconds: float
+) -> None:
+    before = _counts(seeded)
+    source_clock = FakeClock(wall=WALL)
+
+    def source(_report: str, _workspace: str, now_us: int) -> dict[str, Any]:
+        observed = datetime.fromtimestamp(
+            now_us / 1_000_000 + offset_seconds,
+            tz=UTC,
+        ).isoformat().replace("+00:00", "Z")
+        return view_event_payload(observed)
+
+    response = submit_view_event(
+        _dispatcher(seeded, clock=source_clock, core_report_source=source),
+        key=f"view-event-time-{offset_seconds}",
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert "not available" in response.error.message
+    assert _counts(seeded) == before
+
+
+def test_view_event_refuses_before_calling_a_source_without_a_core_clock(
+    seeded: Any,
+) -> None:
+    called = False
+
+    def source(_report: str, _workspace: str, _now: int) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return view_event_payload("2052-05-23T23:00:00Z")
+
+    response = submit_view_event(
+        _dispatcher(
+            seeded,
+            resolve_command=lambda request, context: resolve_chat_command(
+                request,
+                context,
+                core_report_source=source,
+            ),
+        ),
+        key="view-event-no-clock",
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert called is False
 
 
 @pytest.mark.parametrize(
