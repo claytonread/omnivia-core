@@ -206,6 +206,8 @@ EXPECTED_ALLOCATION = (
     (92, "0092_runtime_action_approvals.sql", "Agent Runtime", "candidate"),
     (93, "0093_chat_agent_handoffs.sql", "Chat", "candidate"),
     (94, "0094_chat_provider_token_reservations.sql", "Chat", "candidate"),
+    (95, "0095_chat_b2_run_dispatch_reservations.sql", "Chat", "candidate"),
+    (96, "0096_chat_b2_generated_content_observations.sql", "Chat", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
@@ -315,6 +317,10 @@ CANDIDATE_INTRODUCED_COMMITS = {
     93: "d6e531ddda4390609ed1452fe40957ed53087e2b",
     # 0094 is the B2 pre-dispatch provider-token reservation candidate.
     94: "8fc05bee3a7bdc1bb353f37a8713bc621a6b66cf",
+    # 0095 reserves the B2 Run window, workspace slot, and attempt positions.
+    95: "af6377a6245b6595145a4755657fc046a343f15b",
+    # 0096 accounts generated text and tool arguments at the persistence boundary.
+    96: "0412704d619a68eb7fb1c9b425ec15cce39bfe2b",
 }
 
 # The Agent Runtime lane's three introducing commits, each preserved as a
