@@ -239,6 +239,80 @@ def test_text_delta_overrun_records_bytes_but_persists_no_excess_raw_content(
     ) == ("limit_refused", 4, 0, B2_PILOT_V1.generated_content_bytes - 2, 2)
 
 
+def test_control_and_usage_facts_remain_writable_after_content_refusal(
+    seeded: Any,
+) -> None:
+    base.chat.append_provider_invocation_once(
+        seeded.connection,
+        seeded.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+        invocation_id="provider-invocation-b2-content-1",
+        conversation_id=base.CONVERSATION_ID,
+        job_id=base.JOB_ID,
+        generation_attempt_id=base.ATTEMPT_ID,
+        configured_connection_id="provider-connection-b2-content-1",
+        configured_model_id="provider-model-b2-content-1",
+        created_at_us=base.BASE_US + 30,
+    )
+    arguments = {"q": "x"}
+    _propose_tool(
+        seeded,
+        arguments,
+        tool_call_id="toolcall-b2-content-control-prefix",
+        step_ordinal=0,
+    )
+    argument_bytes = len(to_canonical_json(arguments).encode("utf-8"))
+    _append_text(
+        seeded,
+        "a" * (B2_PILOT_V1.generated_content_bytes - argument_bytes),
+        chunk_ordinal=0,
+        provider_ordinal=1,
+        event_id="provider-event-b2-content-control-fill",
+    )
+    with pytest.raises(B2GeneratedContentLimitReached):
+        _append_text(
+            seeded,
+            "x",
+            chunk_ordinal=1,
+            provider_ordinal=2,
+            event_id="provider-event-b2-content-control-refused",
+        )
+
+    terminal = append_provider_generation_event(
+        seeded.connection,
+        seeded.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=seeded.generation,
+        generation_job_id=base.JOB_ID,
+        generation_attempt_id=base.ATTEMPT_ID,
+        provider_event=_provider_event(
+            "finish",
+            ordinal=3,
+            providerEventId="provider-event-b2-content-control-cancelled",
+            finishReason="cancelled",
+            cancellationState="cancelled",
+            cancellationInitiator="caller",
+            usage={"reported": {"inputTokens": 11, "outputTokens": 7}},
+            responseMetadata={},
+        ),
+        now_us=base.BASE_US + 45,
+    )
+
+    assert terminal is not None
+    assert terminal.event_type == "chat.generation.cancelled"
+    assert seeded.connection.execute(
+        "SELECT usage_state, input_tokens, output_tokens "
+        "FROM omnivia_provider_usage_observations WHERE workspace_id = ?",
+        (WORKSPACE_ID,),
+    ).fetchone() == ("reported", 11, 7)
+    assert seeded.connection.execute(
+        "SELECT state FROM omnivia_chat_generation_jobs "
+        "WHERE workspace_id = ? AND generation_job_id = ?",
+        (WORKSPACE_ID, base.JOB_ID),
+    ).fetchone() == ("cancelled",)
+
+
 def test_tool_call_overrun_records_observation_but_never_persists_incomplete_call(
     seeded: Any,
 ) -> None:
