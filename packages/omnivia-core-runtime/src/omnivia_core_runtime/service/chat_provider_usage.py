@@ -18,7 +18,9 @@ Two rules decide every row here:
 
 `read_budget_state` assembles the arithmetic's input from the rows, so a caller cannot
 accidentally sum a nullable column or forget that an unresolved invocation makes the
-remaining allowance unprovable.
+remaining allowance unprovable. Migration 0094 adds pre-dispatch reservations: a reported
+observation replaces its reservation with actual usage, while missing or unavailable usage
+retains the full reserved exposure.
 """
 
 from __future__ import annotations
@@ -97,27 +99,32 @@ def read_budget_state(
 ) -> BudgetState:
     """What one Run's invocations say about its token allowance.
 
-    `consumed_tokens` is the sum of every REPORTED invocation's two legs, and
-    `unresolved_invocations` counts every invocation of the Run's job WITHOUT a report --
-    one observed `unavailable`, and one with no observation at all. The second kind is
-    real: a stop writes no usage row, a stream that throws mid-way carries no invocation
-    id to name, and an invocation still in flight has reported nothing yet. Counting only
-    `unavailable` rows read all three as "consumed 0, full allowance". Deriving the
-    unknown from the invocations themselves is what makes `remaining_tokens` answer `None`
-    whenever any usage is unknown. In-flight work is not `reserved_tokens`: a pre-dispatch
-    reservation is a separate fact and is not implemented yet.
+    `consumed_tokens` is the sum of every REPORTED invocation's two legs.
+    `reserved_tokens` is the full reservation for every invocation without a reported
+    observation; an `unavailable` observation deliberately does not release it.
+    `unresolved_invocations` counts invocations that have neither a reported observation nor
+    a reservation. Those are legacy or otherwise unqualified exposures, so one makes the
+    remaining allowance unprovable rather than restoring capacity.
     """
     row = connection.execute(
         "SELECT COALESCE(SUM(CASE WHEN u.usage_state = 'reported' "
         "THEN u.input_tokens + u.output_tokens ELSE 0 END), 0), "
-        "COALESCE(SUM(CASE WHEN u.usage_state = 'reported' THEN 0 ELSE 1 END), 0) "
+        "COALESCE(SUM(CASE WHEN u.usage_state = 'reported' THEN 0 "
+        "ELSE COALESCE(rsv.total_tokens, 0) END), 0), "
+        "COALESCE(SUM(CASE WHEN u.usage_state = 'reported' OR rsv.reservation_id IS NOT NULL "
+        "THEN 0 ELSE 1 END), 0) "
         "FROM omnivia_provider_invocations i "
         "JOIN omnivia_runtime_runs r ON r.workspace_id = i.workspace_id AND r.job_id = i.job_id "
         "LEFT JOIN omnivia_provider_usage_observations u "
         "ON u.workspace_id = i.workspace_id AND u.provider_invocation_id = i.invocation_id "
+        "LEFT JOIN omnivia_provider_token_reservations rsv "
+        "ON rsv.workspace_id = i.workspace_id "
+        "AND rsv.provider_invocation_id = i.invocation_id "
         "WHERE i.workspace_id = ? AND r.run_id = ?",
         (workspace_id, workflow_run_id),
     ).fetchone()
     return BudgetState(
-        consumed_tokens=int(row[0]), unresolved_invocations=int(row[1])
+        consumed_tokens=int(row[0]),
+        reserved_tokens=int(row[1]),
+        unresolved_invocations=int(row[2]),
     )

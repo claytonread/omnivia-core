@@ -10,16 +10,24 @@ from pathlib import Path
 import pytest
 import test_chat_request_manifest as manifest
 from omnivia_core_runtime.service.chat_agent_runs import (
+    CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM,
+    CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM,
     AgentRunConflict,
     AgentRunMailboxMessage,
+    ChatAgentHandoff,
     ChatAgentRun,
+    agent_handoff_snapshot_projection,
     agent_run_projection,
+    agent_run_snapshot_projection,
     deliver_mailbox_message,
     enqueue_mailbox_message,
     heartbeat_agent_run,
     mark_agent_run_terminal,
     open_agent_run,
+    record_agent_handoff,
 )
+from omnivia_core_runtime.service.chat_turn_run_admission import run_for_generation_job
+from omnivia_core_runtime.storage.connection import StorageError
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 
 RUN_ID = "agent-run-t0665-1"
@@ -47,6 +55,8 @@ def _open_run(
     mode: str = "continuable",
     configuration: Mapping[str, object] | None = None,
     now_us: int = manifest.BASE_US + 200,
+    parent_generation_job_id: str | None = manifest.JOB_ID,
+    parent_turn_id: str | None = None,
 ) -> ChatAgentRun:
     return open_agent_run(
         holder.connection,
@@ -55,7 +65,8 @@ def _open_run(
         fencing_generation=holder.generation,
         conversation_id=manifest.CONVERSATION_ID,
         agent_run_id=agent_run_id,
-        parent_generation_job_id=manifest.JOB_ID,
+        parent_generation_job_id=parent_generation_job_id,
+        parent_turn_id=parent_turn_id,
         runtime_name=RUNTIME_NAME,
         runtime_version=RUNTIME_VERSION,
         display_name=display_name,
@@ -87,6 +98,35 @@ def _enqueue(
         idempotency_key=idempotency_key,
         sender_actor_id=ACTOR_ID,
         payload=payload or {"text": "please continue"},
+        now_us=now_us,
+    )
+
+
+def _record_handoff(
+    holder: manifest.m1.Owned,
+    *,
+    child_agent_run_id: str = RUN_ID,
+    reason: str = "The review specialist owns the next bounded step.",
+    carried_context_labels: tuple[str, ...] = ("Reviewed diff", "Open risk"),
+    now_us: int = manifest.BASE_US + 205,
+) -> ChatAgentHandoff:
+    parent_run_id = run_for_generation_job(
+        holder.connection,
+        workspace_id=manifest.WORKSPACE_ID,
+        generation_job_id=manifest.JOB_ID,
+    )
+    assert parent_run_id is not None
+    return record_agent_handoff(
+        holder.connection,
+        holder.identity,
+        workspace_id=manifest.WORKSPACE_ID,
+        fencing_generation=holder.generation,
+        conversation_id=manifest.CONVERSATION_ID,
+        parent_run_id=parent_run_id,
+        parent_generation_job_id=manifest.JOB_ID,
+        child_agent_run_id=child_agent_run_id,
+        reason=reason,
+        carried_context_labels=carried_context_labels,
         now_us=now_us,
     )
 
@@ -277,6 +317,198 @@ def test_projection_is_bounded_and_does_not_copy_mailbox_payloads(
         },
     )
     assert "private child-run instruction" not in json.dumps(projected, sort_keys=True)
+
+
+def test_snapshot_projection_is_branch_scoped_minimal_and_drops_mailbox_data(
+    owned: manifest.m1.Owned,
+) -> None:
+    _open_run(owned, parent_turn_id="turn-agent-parent")
+    _enqueue(owned, payload={"text": "private child-run instruction"})
+    _open_run(
+        owned,
+        agent_run_id="agent-run-other-branch",
+        display_name="Other branch",
+        parent_generation_job_id="job-other-branch",
+        now_us=manifest.BASE_US + 201,
+    )
+    _open_run(
+        owned,
+        agent_run_id="agent-run-unparented",
+        display_name="Unparented",
+        parent_generation_job_id=None,
+        now_us=manifest.BASE_US + 202,
+    )
+
+    projected, truncated = agent_run_snapshot_projection(
+        owned.connection,
+        workspace_id=manifest.WORKSPACE_ID,
+        conversation_id=manifest.CONVERSATION_ID,
+        parent_generation_job_ids=(manifest.JOB_ID,),
+    )
+
+    assert truncated is False
+    assert projected == (
+        {
+            "agentRunId": RUN_ID,
+            "parentGenerationJobId": manifest.JOB_ID,
+            "runtime": {"name": RUNTIME_NAME, "version": RUNTIME_VERSION},
+            "displayName": "Claude helper",
+            "state": "running",
+        },
+    )
+    encoded = json.dumps(projected, sort_keys=True)
+    for protected in (
+        "private child-run instruction",
+        "queuedMailboxCount",
+        "configuration",
+        "createdByActorId",
+        "heartbeatAtUs",
+    ):
+        assert protected not in encoded
+
+
+def test_snapshot_projection_keeps_the_newest_bound_and_states_truncation(
+    owned: manifest.m1.Owned,
+) -> None:
+    for number in range(CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM + 2):
+        _open_run(
+            owned,
+            agent_run_id=f"agent-run-bounded-{number:03d}",
+            display_name=f"Helper {number:03d}",
+            now_us=manifest.BASE_US + 300 + number,
+        )
+
+    projected, truncated = agent_run_snapshot_projection(
+        owned.connection,
+        workspace_id=manifest.WORKSPACE_ID,
+        conversation_id=manifest.CONVERSATION_ID,
+        parent_generation_job_ids=(manifest.JOB_ID,),
+    )
+
+    assert truncated is True
+    assert len(projected) == CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM
+    assert projected[0]["agentRunId"] == "agent-run-bounded-002"
+    assert projected[-1]["agentRunId"] == (
+        f"agent-run-bounded-{CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM + 1:03d}"
+    )
+
+
+def test_snapshot_projection_fails_closed_on_unsafe_display_text(
+    owned: manifest.m1.Owned,
+) -> None:
+    _open_run(owned, display_name="unsafe\nname")
+
+    with pytest.raises(StorageError, match="display text is unreadable"):
+        agent_run_snapshot_projection(
+            owned.connection,
+            workspace_id=manifest.WORKSPACE_ID,
+            conversation_id=manifest.CONVERSATION_ID,
+            parent_generation_job_ids=(manifest.JOB_ID,),
+        )
+
+
+def test_agent_handoff_is_durable_settled_idempotent_and_append_only(
+    owned: manifest.m1.Owned,
+) -> None:
+    _open_run(owned)
+
+    first = _record_handoff(owned)
+    replay = _record_handoff(owned)
+
+    assert replay == first
+    assert first.reason == "The review specialist owns the next bounded step."
+    assert first.carried_context_labels == ("Reviewed diff", "Open risk")
+    with pytest.raises(AgentRunConflict, match="different facts"):
+        _record_handoff(owned, reason="A different delegation reason.")
+    with (
+        pytest.raises(sqlite3.DatabaseError, match="append-only"),
+        manifest.writer(owned),
+    ):
+        owned.connection.execute(
+            "UPDATE omnivia_chat_agent_handoffs SET reason = 'changed' "
+            "WHERE workspace_id = ? AND child_agent_run_id = ?",
+            (manifest.WORKSPACE_ID, RUN_ID),
+        )
+
+
+def test_agent_handoff_requires_the_exact_admitted_relation_and_safe_display_facts(
+    owned: manifest.m1.Owned,
+) -> None:
+    _open_run(owned)
+    parent_run_id = run_for_generation_job(
+        owned.connection,
+        workspace_id=manifest.WORKSPACE_ID,
+        generation_job_id=manifest.JOB_ID,
+    )
+    assert parent_run_id is not None
+
+    for overrides in (
+        {"parent_run_id": "run-not-the-parent"},
+        {"reason": "unsafe\nreason"},
+        {"carried_context_labels": tuple(f"label-{index}" for index in range(17))},
+        {"carried_context_labels": ("x" * 1025,)},
+    ):
+        arguments = {
+            "parent_run_id": parent_run_id,
+            "reason": "Safe reason",
+            "carried_context_labels": ("Safe label",),
+            **overrides,
+        }
+        with pytest.raises(AgentRunConflict):
+            record_agent_handoff(
+                owned.connection,
+                owned.identity,
+                workspace_id=manifest.WORKSPACE_ID,
+                fencing_generation=owned.generation,
+                conversation_id=manifest.CONVERSATION_ID,
+                parent_generation_job_id=manifest.JOB_ID,
+                child_agent_run_id=RUN_ID,
+                now_us=manifest.BASE_US + 205,
+                **arguments,
+            )
+
+
+def test_agent_handoff_projection_is_branch_scoped_bounded_and_has_no_routing_content(
+    owned: manifest.m1.Owned,
+) -> None:
+    for number in range(CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM + 2):
+        child = f"agent-run-handoff-{number:03d}"
+        _open_run(
+            owned,
+            agent_run_id=child,
+            display_name=f"Specialist {number:03d}",
+            now_us=manifest.BASE_US + 300 + number,
+        )
+        _record_handoff(
+            owned,
+            child_agent_run_id=child,
+            reason=f"Delegation {number:03d}",
+            carried_context_labels=(f"Context {number:03d}",),
+            now_us=manifest.BASE_US + 400 + number,
+        )
+
+    projected, truncated = agent_handoff_snapshot_projection(
+        owned.connection,
+        workspace_id=manifest.WORKSPACE_ID,
+        conversation_id=manifest.CONVERSATION_ID,
+        parent_generation_job_ids=(manifest.JOB_ID,),
+    )
+
+    assert truncated is True
+    assert len(projected) == CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM
+    assert projected[0]["childAgentRunId"] == "agent-run-handoff-002"
+    assert projected[-1]["childAgentRunId"] == (
+        f"agent-run-handoff-{CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM + 1:03d}"
+    )
+    assert agent_handoff_snapshot_projection(
+        owned.connection,
+        workspace_id=manifest.WORKSPACE_ID,
+        conversation_id=manifest.CONVERSATION_ID,
+        parent_generation_job_ids=("job-other-branch",),
+    ) == ((), False)
+    encoded = json.dumps(projected, sort_keys=True)
+    for protected in ("mailbox", "command", "callback", "createdByActorId"):
+        assert protected not in encoded
 
 
 def test_agent_run_rows_reject_unguarded_mutation(

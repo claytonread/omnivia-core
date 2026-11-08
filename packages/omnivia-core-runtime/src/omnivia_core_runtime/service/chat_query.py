@@ -1,7 +1,8 @@
 """The production `chat.query` resolver: the closed Chat Contract v1 reads.
 
 `chat.query` serves exactly `BranchListQuery`, `DescendantsQuery`,
-`ConversationListQuery`, `AttachmentListQuery` (R151.D7), `MessagePageQuery`
+`ConversationListQuery`, `AttachmentListQuery` (R151.D7),
+`BackgroundRunListQuery` (R151 B2), `MessagePageQuery`
 (R151.L8), `ReferenceResolveQuery` and `ReferenceReadQuery` (R151.D13), and
 `VoiceSessionQuery` (R151.D14, V1-3c), the reads the hosted UI needs and `chat.snapshot` does not carry. It is not a generic query surface: the Application envelope names the query in
 a closed enumeration and carries its Chat Contract document opaquely, so everything
@@ -54,6 +55,7 @@ from omnivia_core.contracts.v1 import (
     ERROR_CODE_INVALID_REQUEST,
     ERROR_CODE_NOT_FOUND,
     ERROR_CODE_SIZE_LIMIT_EXCEEDED,
+    RUN_TERMINAL_STATUSES,
 )
 from omnivia_core.contracts.v1.canonical_json import canonical_bytes
 from omnivia_core.contracts.v1.generated import ChatQueryInput, ChatQueryResult
@@ -94,6 +96,11 @@ from omnivia_core_runtime.storage.chat_attachments import (
     stage_holders,
 )
 from omnivia_core_runtime.storage.connection import StorageError
+from omnivia_core_runtime.storage.projections.runtime_run_summary import (
+    BackgroundRunSummaryEntry,
+    RuntimeRunSummary,
+    read_background_run_summary_page,
+)
 from omnivia_core_runtime.workspace.blob_publication import read_verified_blob_range
 
 __all__ = ["resolve_chat_query"]
@@ -102,6 +109,7 @@ BRANCH_LIST_QUERY: Final = "BranchListQuery"
 DESCENDANTS_QUERY: Final = "DescendantsQuery"
 CONVERSATION_LIST_QUERY: Final = "ConversationListQuery"
 ATTACHMENT_LIST_QUERY: Final = "AttachmentListQuery"
+BACKGROUND_RUN_LIST_QUERY: Final = "BackgroundRunListQuery"
 MESSAGE_PAGE_QUERY: Final = "MessagePageQuery"
 REFERENCE_RESOLVE_QUERY: Final = "ReferenceResolveQuery"
 REFERENCE_READ_QUERY: Final = "ReferenceReadQuery"
@@ -468,6 +476,55 @@ def _attachment_list(
     return result
 
 
+def _background_run_summary(summary: RuntimeRunSummary) -> Mapping[str, Any]:
+    document: dict[str, Any] = {
+        "runId": summary.run_id,
+        "definitionKind": summary.definition.definition_kind,
+        "definitionId": summary.definition.definition_id,
+        "status": summary.status,
+        "terminal": summary.status in RUN_TERMINAL_STATUSES,
+        "createdAt": summary.created_at,
+        "updatedAt": summary.updated_at,
+        "sequence": summary.last_sequence,
+    }
+    _optional(document, "finishedAt", summary.finished_at)
+    return document
+
+
+def _background_run_list(
+    connection: sqlite3.Connection,
+    query: Mapping[str, Any],
+    context: OperationContext,
+    tokens: ContinuationTokenCodec,
+) -> dict[str, Any]:
+    """The read-only Workspace inbox over canonical non-Chat Run summaries."""
+    limit = query["pageSize"]
+    binding = _binding(
+        BACKGROUND_RUN_LIST_QUERY,
+        context,
+        foregroundOperation="chat.command",
+        sort="updated_at_us desc,run_id desc",
+    )
+    after = _decode_cursor(tokens, query.get("cursor"), binding, (int, str))
+    rows = read_background_run_summary_page(
+        connection,
+        workspace_id=context.workspace_id,
+        after=after,
+        limit=limit + 1,
+    )
+    page = rows[:limit]
+    result: dict[str, Any] = {
+        "runs": [_background_run_summary(entry.summary) for entry in page],
+        "hasMore": len(rows) > limit,
+    }
+    if result["hasMore"]:
+        last: BackgroundRunSummaryEntry = page[-1]
+        result["nextCursor"] = _encode_cursor(
+            tokens, binding, [last.updated_at_us, last.summary.run_id]
+        )
+    return result
+
+
 #: One constant, display-safe sentence per reason; never parsed, never branched on.
 _REFERENCE_FAILURE_MESSAGES: Final[Mapping[str, str]] = {
     "not_found": "this file is no longer available",
@@ -696,6 +753,7 @@ _READS: Final[Mapping[str, Callable[..., dict[str, Any]]]] = {
     DESCENDANTS_QUERY: _descendants,
     CONVERSATION_LIST_QUERY: _conversation_list,
     ATTACHMENT_LIST_QUERY: _attachment_list,
+    BACKGROUND_RUN_LIST_QUERY: _background_run_list,
     MESSAGE_PAGE_QUERY: _message_page,
     REFERENCE_RESOLVE_QUERY: _reference_resolve,
     REFERENCE_READ_QUERY: _reference_read,

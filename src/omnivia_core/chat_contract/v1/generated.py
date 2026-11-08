@@ -130,7 +130,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES: Final[int] = 16384
 #: Pinned SHA-256 over every relative resource path and byte payload under
 #: ``contracts/chat/v1``; see ``scripts/generate-chat-contract.py``
 #: ``compute_resource_inventory_digest``.
-RESOURCE_INVENTORY_DIGEST: Final[str] = '31370a29c8e6c08b017c8aa4b7f27518d293dd4bec141c0b3206631dc128faf3'
+RESOURCE_INVENTORY_DIGEST: Final[str] = '059201029636f9670b53a75ff9c60de64f33052169a58620fce853c161c592e9'
 
 #: The 13 packaged schema base names (without .schema.json), sorted.
 SCHEMA_NAMES: Final[tuple[str, ...]] = (
@@ -962,6 +962,8 @@ RECORD_VALIDATION_REFS: Final[Mapping[str, str]] = MappingProxyType(
     {
         'AttachmentListQuery': 'queries.schema.json#/$defs/AttachmentListQuery',
         'AttachmentListResult': 'queries.schema.json#/$defs/AttachmentListResult',
+        'BackgroundRunListQuery': 'queries.schema.json#/$defs/BackgroundRunListQuery',
+        'BackgroundRunListResult': 'queries.schema.json#/$defs/BackgroundRunListResult',
         'BranchListQuery': 'queries.schema.json#/$defs/BranchListQuery',
         'BranchListResult': 'queries.schema.json#/$defs/BranchListResult',
         'ChatEvent': 'events.schema.json#/$defs/ChatEvent',
@@ -4477,6 +4479,120 @@ VALIDATION_SCHEMAS: Final[Mapping[str, Any]] = MappingProxyType(
             'required': [
                 'attachments',
                 'hasMore',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/BackgroundRunListQuery': {
+            'additionalProperties': False,
+            'properties': {
+                'actorId': {
+                    '$ref': 'common.schema.json#/$defs/ActorId',
+                },
+                'cursor': {
+                    '$ref': 'common.schema.json#/$defs/OpaqueCursor',
+                },
+                'foregroundOperation': {
+                    'const': 'chat.command',
+                },
+                'pageSize': {
+                    '$ref': 'common.schema.json#/$defs/PageSize',
+                },
+                'requestId': {
+                    '$ref': 'common.schema.json#/$defs/RequestId',
+                },
+                'workspaceId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceId',
+                },
+            },
+            'required': [
+                'actorId',
+                'foregroundOperation',
+                'pageSize',
+                'requestId',
+                'workspaceId',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/BackgroundRunListResult': {
+            'additionalProperties': False,
+            'properties': {
+                'hasMore': {
+                    'type': 'boolean',
+                },
+                'nextCursor': {
+                    '$ref': 'common.schema.json#/$defs/OpaqueCursor',
+                },
+                'runs': {
+                    'items': {
+                        '$ref': 'queries.schema.json#/$defs/BackgroundRunSummary',
+                    },
+                    'maxItems': 200,
+                    'type': 'array',
+                },
+            },
+            'required': [
+                'hasMore',
+                'runs',
+            ],
+            'type': 'object',
+        },
+        'queries.schema.json#/$defs/BackgroundRunStatus': {
+            'enum': [
+                'admitted',
+                'running',
+                'waiting',
+                'succeeded',
+                'partially_completed',
+                'failed',
+                'cancelled',
+                'uncertain',
+            ],
+        },
+        'queries.schema.json#/$defs/BackgroundRunSummary': {
+            'additionalProperties': False,
+            'properties': {
+                'createdAt': {
+                    '$ref': 'common.schema.json#/$defs/Timestamp',
+                },
+                'definitionId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+                },
+                'definitionKind': {
+                    'enum': [
+                        'agent_component',
+                        'workflow',
+                    ],
+                },
+                'finishedAt': {
+                    '$ref': 'common.schema.json#/$defs/Timestamp',
+                },
+                'runId': {
+                    '$ref': 'common.schema.json#/$defs/WorkspaceScopedId',
+                },
+                'sequence': {
+                    'maximum': 999,
+                    'minimum': 0,
+                    'type': 'integer',
+                },
+                'status': {
+                    '$ref': 'queries.schema.json#/$defs/BackgroundRunStatus',
+                },
+                'terminal': {
+                    'type': 'boolean',
+                },
+                'updatedAt': {
+                    '$ref': 'common.schema.json#/$defs/Timestamp',
+                },
+            },
+            'required': [
+                'createdAt',
+                'definitionId',
+                'definitionKind',
+                'runId',
+                'sequence',
+                'status',
+                'terminal',
+                'updatedAt',
             ],
             'type': 'object',
         },

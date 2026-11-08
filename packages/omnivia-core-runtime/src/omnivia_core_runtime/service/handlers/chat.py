@@ -574,7 +574,7 @@ class ChatHandlers:
     def chat_query(self, context: OperationContext) -> Mapping[str, Any]:
         """One `chat.query` list read: the same thin shape as `chat_snapshot`.
 
-        The four Chat Contract list queries, their identity checks, cursors and
+        The Chat Contract reads, their identity checks, cursors and
         storage reads are all owned by
         :func:`~service.chat_query.resolve_chat_query`.
         """

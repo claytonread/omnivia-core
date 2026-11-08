@@ -76,6 +76,13 @@ from omnivia_core.chat_contract.v1.generated import (
     RESNAPSHOT_REASONS,
 )
 from omnivia_core_runtime.ownership.identity import Clock, ServiceInstanceIdentity
+from omnivia_core_runtime.service.b2_generated_content import (
+    CONTENT_KIND_TEXT_DELTA,
+    B2GeneratedContentLimitReached,
+    observe_generated_content_if_active,
+    require_generated_content_replay_if_active,
+    text_delta_source_id,
+)
 from omnivia_core_runtime.service.chat_part_registry import (
     ACTIVITY_SERIES_PART_TYPE,
     ACTIVITY_SERIES_RESPONSE_SCHEMA_REF,
@@ -1457,6 +1464,36 @@ def append_provider_text_delta(
     if status.state != "running" or status.current_attempt_id != generation_attempt_id:
         raise GenerationConflict(f"generation job {generation_job_id!r} is not running this attempt")
     if existing is not None:
+        run_id = run_for_generation_job(
+            connection, workspace_id=workspace_id, generation_job_id=generation_job_id
+        )
+        if run_id is not None:
+            provider_ordinal = provider_event.get("ordinal")
+            if (
+                not isinstance(provider_ordinal, int)
+                or isinstance(provider_ordinal, bool)
+                or provider_ordinal < 0
+            ):
+                raise UnsupportedProviderEvent(
+                    "provider event field 'ordinal' is not a non-negative integer"
+                )
+            require_generated_content_replay_if_active(
+                connection,
+                workspace_id=workspace_id,
+                workflow_run_id=run_id,
+                generation_job_id=generation_job_id,
+                generation_attempt_id=generation_attempt_id,
+                content_kind=CONTENT_KIND_TEXT_DELTA,
+                source_id=text_delta_source_id(
+                    workflow_run_id=run_id,
+                    generation_attempt_id=generation_attempt_id,
+                    invocation_id=_wire_str(provider_event, "invocationId"),
+                    transport_attempt_id=_wire_str(provider_event, "attemptId"),
+                    provider_ordinal=provider_ordinal,
+                    provider_event_id=str(provider_event_id),
+                ),
+                content=delta_bytes,
+            )
         return existing
     if any(
         event.generation_attempt_id == generation_attempt_id
@@ -1499,53 +1536,99 @@ def append_provider_text_delta(
             "response text size"
         )
 
+    run_id = run_for_generation_job(
+        connection, workspace_id=workspace_id, generation_job_id=generation_job_id
+    )
+    source_id: str | None = None
+    if run_id is not None:
+        provider_ordinal = provider_event.get("ordinal")
+        if (
+            not isinstance(provider_ordinal, int)
+            or isinstance(provider_ordinal, bool)
+            or provider_ordinal < 0
+        ):
+            raise UnsupportedProviderEvent(
+                "provider event field 'ordinal' is not a non-negative integer"
+            )
+        source_id = text_delta_source_id(
+            workflow_run_id=run_id,
+            generation_attempt_id=generation_attempt_id,
+            invocation_id=_wire_str(provider_event, "invocationId"),
+            transport_attempt_id=_wire_str(provider_event, "attemptId"),
+            provider_ordinal=provider_ordinal,
+            provider_event_id=None if provider_event_id is None else str(provider_event_id),
+        )
+
     expires_at_us = now_us + lease_duration_us
+    content_refused = False
     with chat.chat_writer(
         connection, identity, workspace_id=workspace_id, fencing_generation=fencing_generation
     ) as writer:
-        writer.append_generation_text_chunk(
-            conversation_id=job.conversation_id,
-            generation_job_id=generation_job_id,
-            generation_attempt_id=generation_attempt_id,
-            chunk_ordinal=chunk_ordinal,
-            provider_event_id=None if provider_event_id is None else str(provider_event_id),
-            text_content=delta,
-            content_hash=content_hash,
-            occurred_at_us=now_us,
-            schema_version=1,
-        )
-        writer.append_generation_event(
-            event_id=_event_id(generation_job_id, sequence),
-            conversation_id=job.conversation_id,
-            branch_id=job.branch_id,
-            generation_job_id=generation_job_id,
-            generation_attempt_id=generation_attempt_id,
-            event_type=_TEXT_APPENDED,
-            generation_event_sequence=sequence,
-            trigger_message_id=job.trigger_message_id,
-            result_message_id=None,
-            provider_event_id=None if provider_event_id is None else str(provider_event_id),
-            cursor=_cursor(generation_job_id, sequence),
-            payload=payload,
-            occurred_at_us=now_us,
-            schema_version=1,
-        )
-        if job.state not in _TERMINAL_JOB_STATES:
-            writer.update_generation_job(
+        decision = (
+            None
+            if run_id is None or source_id is None
+            else observe_generated_content_if_active(
+                connection,
+                workspace_id=workspace_id,
+                workflow_run_id=run_id,
                 generation_job_id=generation_job_id,
-                expected_state=job.state,
-                expected_lease_epoch=job.lease_epoch,
-                state=job.state,
-                lease_epoch=job.lease_epoch,
-                current_attempt_id=job.current_attempt_id,
-                lease_owner=job.lease_owner,
-                lease_expires_at_us=expires_at_us,
-                heartbeat_at_us=now_us,
-                last_event_sequence=sequence,
-                updated_at_us=now_us,
-                started_at_us=job.started_at_us,
+                generation_attempt_id=generation_attempt_id,
+                content_kind=CONTENT_KIND_TEXT_DELTA,
+                source_id=source_id,
+                content=delta_bytes,
+                observed_at_us=now_us,
             )
-        _restate_status(writer, status, updated_at_us=now_us)
+        )
+        content_refused = decision is not None and not decision.allowed
+        if not content_refused:
+            writer.append_generation_text_chunk(
+                conversation_id=job.conversation_id,
+                generation_job_id=generation_job_id,
+                generation_attempt_id=generation_attempt_id,
+                chunk_ordinal=chunk_ordinal,
+                provider_event_id=None if provider_event_id is None else str(provider_event_id),
+                text_content=delta,
+                content_hash=content_hash,
+                occurred_at_us=now_us,
+                schema_version=1,
+            )
+            writer.append_generation_event(
+                event_id=_event_id(generation_job_id, sequence),
+                conversation_id=job.conversation_id,
+                branch_id=job.branch_id,
+                generation_job_id=generation_job_id,
+                generation_attempt_id=generation_attempt_id,
+                event_type=_TEXT_APPENDED,
+                generation_event_sequence=sequence,
+                trigger_message_id=job.trigger_message_id,
+                result_message_id=None,
+                provider_event_id=None if provider_event_id is None else str(provider_event_id),
+                cursor=_cursor(generation_job_id, sequence),
+                payload=payload,
+                occurred_at_us=now_us,
+                schema_version=1,
+            )
+            if job.state not in _TERMINAL_JOB_STATES:
+                writer.update_generation_job(
+                    generation_job_id=generation_job_id,
+                    expected_state=job.state,
+                    expected_lease_epoch=job.lease_epoch,
+                    state=job.state,
+                    lease_epoch=job.lease_epoch,
+                    current_attempt_id=job.current_attempt_id,
+                    lease_owner=job.lease_owner,
+                    lease_expires_at_us=expires_at_us,
+                    heartbeat_at_us=now_us,
+                    last_event_sequence=sequence,
+                    updated_at_us=now_us,
+                    started_at_us=job.started_at_us,
+                )
+            _restate_status(writer, status, updated_at_us=now_us)
+
+    if content_refused:
+        raise B2GeneratedContentLimitReached(
+            "the provider text delta exceeds the Run's generated-content allowance"
+        )
 
     appended = chat.read_generation_events(
         connection, workspace_id=workspace_id, generation_job_id=generation_job_id

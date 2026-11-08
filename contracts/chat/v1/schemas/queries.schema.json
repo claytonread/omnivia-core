@@ -272,6 +272,59 @@
         "hasMore": { "type": "boolean" }
       }
     },
+    "BackgroundRunStatus": {
+      "title": "BackgroundRunStatus",
+      "description": "The canonical RuntimeRun status. No status is collapsed for presentation: in particular `cancelled` and `uncertain` are not failures, and `waiting` is not running.",
+      "enum": ["admitted", "running", "waiting", "succeeded", "partially_completed", "failed", "cancelled", "uncertain"]
+    },
+    "BackgroundRunListQuery": {
+      "title": "BackgroundRunListQuery",
+      "description": "R151 B2: the Workspace's Runs admitted outside the foreground `chat.command` path, newest update first. This is a read-only inbox over the canonical 0020 summary projection; it neither activates detached execution nor supplies a Collect action. Ordered by `(updated_at_us DESC, run_id DESC)` and paged with the signed keyset cursor.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "foregroundOperation", "pageSize", "requestId", "workspaceId"],
+      "properties": {
+        "requestId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/RequestId" },
+        "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+        "foregroundOperation": { "const": "chat.command", "description": "The foreground operation excluded from this inbox. Fixed by this contract version; never an arbitrary operation filter." },
+        "pageSize": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/PageSize" },
+        "cursor": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpaqueCursor" }
+      }
+    },
+    "BackgroundRunSummary": {
+      "title": "BackgroundRunSummary",
+      "description": "One canonical 0020 RuntimeRun summary admitted outside foreground Chat. `definitionId` is the exact durable identifier, not a fabricated display name. `finishedAt` is present exactly when the projection holds a terminal instant; `uncertain` is deliberately non-terminal in the canonical Runtime contract.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["createdAt", "definitionId", "definitionKind", "runId", "sequence", "status", "terminal", "updatedAt"],
+      "properties": {
+        "runId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "definitionKind": { "enum": ["agent_component", "workflow"] },
+        "definitionId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "status": { "$ref": "#/$defs/BackgroundRunStatus" },
+        "terminal": { "type": "boolean" },
+        "createdAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+        "updatedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+        "finishedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+        "sequence": { "type": "integer", "minimum": 0, "maximum": 999 }
+      }
+    },
+    "BackgroundRunListResult": {
+      "title": "BackgroundRunListResult",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hasMore", "runs"],
+      "properties": {
+        "runs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BackgroundRunSummary" },
+          "maxItems": 200
+        },
+        "nextCursor": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpaqueCursor" },
+        "hasMore": { "type": "boolean" }
+      }
+    },
     "ReferenceResolveQuery": {
       "title": "ReferenceResolveQuery",
       "description": "R151.D13 (F1): one attachment's current state for the Document Reference viewer, at the revision its Message pinned. Read authority is revalidated at every call and never inherited from the Conversation: the Workspace and actor are the request's own, the Conversation must be accessible, the actor must have staged this reference in this Conversation, its stage must not be released, the actor's evidence-label grant must admit the file and its source must not be tombstoned (deleted). A reference the actor did not stage here is `not_found`, the same answer as one that does not exist, so the result reveals nothing about a file the caller may not see. Text and Markdown only; a PDF waits on its own review.",
@@ -774,6 +827,65 @@
         }
       ]
     },
+    "AgentRunProjection": {
+      "title": "AgentRunProjection",
+      "description": "One bounded delegated-agent descriptor for the selected conversation branch. The parent Generation Job is the branch and response attachment fact; the opaque Agent Run identity is retained only for stable host-side correlation and must not become display text. This projection carries no configuration, mailbox content or count, actor identity, heartbeat, command, callback or mutation authority.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentRunId", "displayName", "parentGenerationJobId", "runtime", "state"],
+      "properties": {
+        "agentRunId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "parentGenerationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+          "description": "Owner-supplied display label only; never an Agent Run identity or routing target."
+        },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "version"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$" },
+            "version": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$" }
+          }
+        },
+        "state": { "type": "string", "enum": ["running", "waiting", "succeeded", "failed", "cancelled", "stale"] }
+      }
+    },
+    "AgentHandoffProjection": {
+      "title": "AgentHandoffProjection",
+      "description": "One immutable settled delegation from the selected branch's Chat Workflow Run to an admitted child Agent Run. Parent and child identities exist only for strict host-side correlation; a renderer payload must contain display facts only. `settled` is true because this record is created only after the child is admitted. No mailbox content, command, callback or routing authority crosses this projection.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["carriedContextLabels", "childAgentRunId", "parentGenerationJobId", "parentRunId", "reason", "settled"],
+      "properties": {
+        "parentRunId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "parentGenerationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "childAgentRunId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+          "description": "Owner-recorded display reason, additionally bounded to 4096 UTF-8 bytes by the writer."
+        },
+        "carriedContextLabels": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+            "description": "Display label only, additionally bounded to 1024 UTF-8 bytes by the writer."
+          }
+        },
+        "settled": { "const": true }
+      }
+    },
     "ConversationSnapshotResult": {
       "title": "ConversationSnapshotResult",
       "type": "object",
@@ -809,6 +921,28 @@
         "runProjectionsTruncated": {
           "type": "boolean",
           "description": "Whether `runProjections` was bounded by its own `maxItems` (B2 D2). Stated rather than inferred, for the same reason `toolCallsTruncated` is: a path with exactly the maximum number of admitted Runs is indistinguishable from one with more unless the answer says so."
+        },
+        "agentRuns": {
+          "type": "array",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/AgentRunProjection" },
+          "maxItems": 32,
+          "description": "The selected branch's newest bounded delegated-agent descriptors, oldest first within the retained window. Every item belongs to this conversation and names a parent Generation Job in `generationJobs`; an unparented run or a run parented by another branch is absent. Optional and compatible: absence means this selected path has no delegated Agent Run. The projection is read-only and carries no routing or mailbox authority.",
+          "x-omnivia-bound": "CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM"
+        },
+        "agentRunsTruncated": {
+          "type": "boolean",
+          "description": "Whether `agentRuns` retained only the newest 32 matching delegated runs. Stated explicitly so a full array is never mistaken for a complete set."
+        },
+        "agentHandoffs": {
+          "type": "array",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/AgentHandoffProjection" },
+          "maxItems": 32,
+          "description": "The selected branch's newest bounded settled delegation records, oldest first within the retained window. Every parent Generation Job belongs to `generationJobs`; parent and child identities are correlation facts only. Optional and compatible: absence means no settled handoff was recorded for this path.",
+          "x-omnivia-bound": "CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM"
+        },
+        "agentHandoffsTruncated": {
+          "type": "boolean",
+          "description": "Whether `agentHandoffs` retained only the newest 32 matching delegation records."
         },
         "conversation": { "$ref": "https://contracts.omnivia.dev/chat/v1/graph.schema.json#/$defs/Conversation" },
         "path": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/BranchPathResult" },

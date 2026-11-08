@@ -4,27 +4,64 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
-from collections.abc import Mapping
+import unicodedata
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 from omnivia_core.chat_contract.v1 import ChatContractDecodeError, to_canonical_json
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
+from omnivia_core_runtime.service.chat_turn_run_admission import run_for_generation_job
 from omnivia_core_runtime.storage import chat
 from omnivia_core_runtime.storage.connection import StorageError
 
 __all__ = [
+    "CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM",
+    "CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM",
     "AgentRunConflict",
     "AgentRunMailboxMessage",
+    "ChatAgentHandoff",
     "ChatAgentRun",
+    "agent_handoff_snapshot_projection",
     "agent_run_projection",
+    "agent_run_snapshot_projection",
     "deliver_mailbox_message",
     "enqueue_mailbox_message",
     "heartbeat_agent_run",
     "mark_agent_run_terminal",
     "open_agent_run",
+    "record_agent_handoff",
 ]
+
+
+#: One lookahead row distinguishes exactly-full from truncated without publishing
+#: more delegated-agent descriptors than the Chat snapshot contract admits.
+CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM: Final = 32
+CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM: Final = 32
+_SNAPSHOT_ID: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SNAPSHOT_STATES: Final = frozenset(
+    {"running", "waiting", "succeeded", "failed", "cancelled", "stale"}
+)
+
+
+def _snapshot_id(value: Any) -> str:
+    text = str(value)
+    if _SNAPSHOT_ID.fullmatch(text) is None:
+        raise StorageError("chat agent run snapshot identity is unreadable")
+    return text
+
+
+def _snapshot_text(value: Any, *, characters: int) -> str:
+    text = str(value)
+    if (
+        not 1 <= len(text) <= characters
+        or len(text.encode("utf-8")) > 256
+        or any(unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for character in text)
+    ):
+        raise StorageError("chat agent run snapshot display text is unreadable")
+    return text
 
 
 class AgentRunConflict(Exception):
@@ -65,6 +102,18 @@ class AgentRunMailboxMessage:
     delivery_state: str
     created_at_us: int
     delivered_at_us: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ChatAgentHandoff:
+    workspace_id: str
+    conversation_id: str
+    parent_run_id: str
+    parent_generation_job_id: str
+    child_agent_run_id: str
+    reason: str
+    carried_context_labels: tuple[str, ...]
+    settled_at_us: int
 
 
 def _canonical_json(value: Any) -> str:
@@ -136,6 +185,143 @@ def _message_from_row(workspace_id: str, row: sqlite3.Row) -> AgentRunMailboxMes
         created_at_us=int(row["created_at_us"]),
         delivered_at_us=None if row["delivered_at_us"] is None else int(row["delivered_at_us"]),
     )
+
+
+def _handoff_text(value: Any, *, maximum_bytes: int) -> str:
+    if not isinstance(value, str):
+        raise AgentRunConflict("agent handoff display text must be a string")
+    if (
+        not value
+        or len(value.encode("utf-8")) > maximum_bytes
+        or any(unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for character in value)
+    ):
+        raise AgentRunConflict("agent handoff display text is unreadable")
+    return value
+
+
+def _handoff_labels(value: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes)) or len(value) > 16:
+        raise AgentRunConflict("agent handoff carried labels are invalid")
+    return tuple(_handoff_text(item, maximum_bytes=1024) for item in value)
+
+
+def _handoff_from_row(workspace_id: str, row: sqlite3.Row) -> ChatAgentHandoff:
+    labels = json.loads(str(row["carried_context_labels_json"]))
+    if not isinstance(labels, list):
+        raise StorageError("stored agent handoff labels are unreadable")
+    try:
+        carried = _handoff_labels(labels)
+        reason = _handoff_text(row["reason"], maximum_bytes=4096)
+    except AgentRunConflict as error:
+        raise StorageError("stored agent handoff is unreadable") from error
+    return ChatAgentHandoff(
+        workspace_id=workspace_id,
+        conversation_id=str(row["conversation_id"]),
+        parent_run_id=str(row["parent_run_id"]),
+        parent_generation_job_id=str(row["parent_generation_job_id"]),
+        child_agent_run_id=str(row["child_agent_run_id"]),
+        reason=reason,
+        carried_context_labels=carried,
+        settled_at_us=int(row["settled_at_us"]),
+    )
+
+
+def read_agent_handoff(
+    connection: sqlite3.Connection, *, workspace_id: str, child_agent_run_id: str
+) -> ChatAgentHandoff | None:
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        row = connection.execute(
+            "SELECT * FROM omnivia_chat_agent_handoffs "
+            "WHERE workspace_id = ? AND child_agent_run_id = ?",
+            (workspace_id, child_agent_run_id),
+        ).fetchone()
+        return None if row is None else _handoff_from_row(workspace_id, row)
+    finally:
+        connection.row_factory = previous
+
+
+def record_agent_handoff(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    conversation_id: str,
+    parent_run_id: str,
+    parent_generation_job_id: str,
+    child_agent_run_id: str,
+    reason: str,
+    carried_context_labels: Sequence[str],
+    now_us: int,
+) -> ChatAgentHandoff:
+    """Record why an already-admitted child Agent Run received delegated work."""
+    reason_text = _handoff_text(reason, maximum_bytes=4096)
+    labels = _handoff_labels(carried_context_labels)
+    if now_us <= 0:
+        raise AgentRunConflict("agent handoff settlement time is invalid")
+    child = read_agent_run(
+        connection, workspace_id=workspace_id, agent_run_id=child_agent_run_id
+    )
+    if (
+        child is None
+        or child.conversation_id != conversation_id
+        or child.parent_generation_job_id != parent_generation_job_id
+    ):
+        raise AgentRunConflict("agent handoff child is not admitted under the parent job")
+    try:
+        recorded_parent = run_for_generation_job(
+            connection,
+            workspace_id=workspace_id,
+            generation_job_id=parent_generation_job_id,
+        )
+    except ValueError as error:
+        raise AgentRunConflict("agent handoff parent Run is ambiguous") from error
+    if recorded_parent != parent_run_id:
+        raise AgentRunConflict("agent handoff parent is not the job's Chat Workflow Run")
+    candidate = ChatAgentHandoff(
+        workspace_id=workspace_id,
+        conversation_id=conversation_id,
+        parent_run_id=parent_run_id,
+        parent_generation_job_id=parent_generation_job_id,
+        child_agent_run_id=child_agent_run_id,
+        reason=reason_text,
+        carried_context_labels=labels,
+        settled_at_us=now_us,
+    )
+    existing = read_agent_handoff(
+        connection, workspace_id=workspace_id, child_agent_run_id=child_agent_run_id
+    )
+    if existing is not None:
+        if existing == candidate:
+            return existing
+        raise AgentRunConflict("agent handoff already records different facts")
+    with chat.chat_writer(
+        connection, identity, workspace_id=workspace_id, fencing_generation=fencing_generation
+    ) as writer:
+        writer.connection.execute(
+            "INSERT INTO omnivia_chat_agent_handoffs "
+            "(workspace_id, conversation_id, parent_run_id, parent_generation_job_id, "
+            "child_agent_run_id, reason, carried_context_labels_json, settled_at_us, "
+            "schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            (
+                workspace_id,
+                conversation_id,
+                parent_run_id,
+                parent_generation_job_id,
+                child_agent_run_id,
+                reason_text,
+                _canonical_json(list(labels)),
+                now_us,
+            ),
+        )
+    recorded = read_agent_handoff(
+        connection, workspace_id=workspace_id, child_agent_run_id=child_agent_run_id
+    )
+    if recorded is None:  # pragma: no cover
+        raise StorageError(f"agent handoff for {child_agent_run_id!r} did not settle")
+    return recorded
 
 
 def read_agent_run(
@@ -486,3 +672,121 @@ def agent_run_projection(
         }
         for row in rows
     )
+
+
+def agent_run_snapshot_projection(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    parent_generation_job_ids: Sequence[str],
+) -> tuple[tuple[Mapping[str, Any], ...], bool]:
+    """The selected branch's newest bounded delegated-agent descriptors.
+
+    Parent Generation Job membership is the branch boundary. A run with no parent
+    job, or one parented by another branch of the same conversation, is absent rather
+    than guessed onto the selected path. The result deliberately excludes mailbox
+    contents and counts, configuration, actor identity, heartbeat and every command
+    or callback seam; Platform needs only enough owner state to draw a read-only
+    Subagent List and attach it to its parent response.
+    """
+    ordered_jobs = tuple(dict.fromkeys(parent_generation_job_ids))
+    if not ordered_jobs:
+        return (), False
+    placeholders = ", ".join("?" for _ in ordered_jobs)
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        rows = connection.execute(
+            "SELECT agent_run_id, parent_generation_job_id, "
+            "runtime_name, runtime_version, display_name, state, created_at_us "
+            "FROM omnivia_chat_agent_runs "
+            "WHERE workspace_id = ? AND conversation_id = ? "
+            f"AND parent_generation_job_id IN ({placeholders}) "
+            "ORDER BY created_at_us DESC, agent_run_id DESC LIMIT ?",
+            (
+                workspace_id,
+                conversation_id,
+                *ordered_jobs,
+                CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM + 1,
+            ),
+        ).fetchall()
+    finally:
+        connection.row_factory = previous
+    truncated = len(rows) > CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM
+    selected = list(rows[:CHAT_AGENT_RUN_SNAPSHOT_MAXIMUM])
+    selected.reverse()
+    projected: list[Mapping[str, Any]] = []
+    for row in selected:
+        state = str(row["state"])
+        if state not in _SNAPSHOT_STATES:
+            raise StorageError("chat agent run snapshot state is unreadable")
+        item: dict[str, Any] = {
+            "agentRunId": _snapshot_id(row["agent_run_id"]),
+            "parentGenerationJobId": _snapshot_id(row["parent_generation_job_id"]),
+            "runtime": {
+                "name": _snapshot_text(row["runtime_name"], characters=128),
+                "version": _snapshot_text(row["runtime_version"], characters=64),
+            },
+            "displayName": _snapshot_text(row["display_name"], characters=128),
+            "state": state,
+        }
+        projected.append(item)
+    return tuple(projected), truncated
+
+
+def agent_handoff_snapshot_projection(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    conversation_id: str,
+    parent_generation_job_ids: Sequence[str],
+) -> tuple[tuple[Mapping[str, Any], ...], bool]:
+    """The selected branch's newest bounded settled delegation records."""
+    ordered_jobs = tuple(dict.fromkeys(parent_generation_job_ids))
+    if not ordered_jobs:
+        return (), False
+    placeholders = ", ".join("?" for _ in ordered_jobs)
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        rows = connection.execute(
+            "SELECT parent_run_id, parent_generation_job_id, child_agent_run_id, "
+            "reason, carried_context_labels_json, settled_at_us "
+            "FROM omnivia_chat_agent_handoffs "
+            "WHERE workspace_id = ? AND conversation_id = ? "
+            f"AND parent_generation_job_id IN ({placeholders}) "
+            "ORDER BY settled_at_us DESC, child_agent_run_id DESC LIMIT ?",
+            (
+                workspace_id,
+                conversation_id,
+                *ordered_jobs,
+                CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM + 1,
+            ),
+        ).fetchall()
+    finally:
+        connection.row_factory = previous
+    truncated = len(rows) > CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM
+    selected = list(rows[:CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM])
+    selected.reverse()
+    projected: list[Mapping[str, Any]] = []
+    for row in selected:
+        labels = json.loads(str(row["carried_context_labels_json"]))
+        if not isinstance(labels, list):
+            raise StorageError("stored agent handoff labels are unreadable")
+        try:
+            carried = _handoff_labels(labels)
+            reason = _handoff_text(row["reason"], maximum_bytes=4096)
+        except AgentRunConflict as error:
+            raise StorageError("stored agent handoff is unreadable") from error
+        projected.append(
+            {
+                "parentRunId": _snapshot_id(row["parent_run_id"]),
+                "parentGenerationJobId": _snapshot_id(row["parent_generation_job_id"]),
+                "childAgentRunId": _snapshot_id(row["child_agent_run_id"]),
+                "reason": reason,
+                "carriedContextLabels": list(carried),
+                "settled": True,
+            }
+        )
+    return tuple(projected), truncated
