@@ -81,6 +81,14 @@ class RuntimeRunSummaryRebuild:
 
 
 @dataclass(frozen=True, slots=True)
+class BackgroundRunSummaryEntry:
+    """One inbox summary plus its lossless persisted keyset position."""
+
+    summary: RuntimeRunSummary
+    updated_at_us: int
+
+
+@dataclass(frozen=True, slots=True)
 class _RunSource:
     workspace_id: str
     run_id: str
@@ -323,6 +331,43 @@ def read_runtime_run_summary(
     """Read one workspace-scoped summary, never falling back to canonical storage."""
     stored = _read_stored(connection, workspace_id=workspace_id, run_id=run_id)
     return None if stored is None else _public(stored)
+
+
+def read_background_run_summary_page(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    after: tuple[int, str] | None,
+    limit: int,
+) -> tuple[BackgroundRunSummaryEntry, ...]:
+    """Read Runs admitted outside foreground Chat, newest update first.
+
+    The durable operation is the existing ownership fact that separates a Run
+    created for the selected Chat turn (``chat.command``) from work admitted
+    elsewhere. This read does not assert that a detached executor is enabled;
+    it only makes already-admitted non-Chat Runs discoverable. The keyset uses
+    the persisted update instant and unique Run id, never an offset.
+    """
+    sql = (
+        f"SELECT {_SUMMARY_COLUMNS} FROM {_TABLE} "
+        "WHERE workspace_id = ? AND originating_operation <> 'chat.command'"
+    )
+    params: list[object] = [workspace_id]
+    if after is not None:
+        sql += " AND (updated_at_us < ? OR (updated_at_us = ? AND run_id < ?))"
+        params.extend((after[0], after[0], after[1]))
+    sql += " ORDER BY updated_at_us DESC, run_id DESC LIMIT ?"
+    params.append(limit)
+    entries: list[BackgroundRunSummaryEntry] = []
+    for row in connection.execute(sql, params):
+        stored = _stored_from_row(row)
+        entries.append(
+            BackgroundRunSummaryEntry(
+                summary=_public(stored),
+                updated_at_us=stored.updated_at_us,
+            )
+        )
+    return tuple(entries)
 
 
 def _canonical_document(summaries: tuple[_StoredSummary, ...]) -> str:

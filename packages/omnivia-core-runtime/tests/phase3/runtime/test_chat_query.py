@@ -1,7 +1,7 @@
 """`chat.query`: the closed Chat Contract v1 list reads, over a real migrated workspace.
 
-Five queries -- `BranchListQuery`, `DescendantsQuery`, `ConversationListQuery`,
-`AttachmentListQuery` and `MessagePageQuery` -- served by `service/chat_query.py` over
+Six paged queries -- `BranchListQuery`, `DescendantsQuery`, `ConversationListQuery`,
+`AttachmentListQuery`, `BackgroundRunListQuery` and `MessagePageQuery` -- served by `service/chat_query.py` over
 keyset reads; the attachment list's own behaviour is proved in
 `test_chat_attachment_lifecycle.py`, the message page's in `test_chat_bounded_snapshot.py`. These tests run the
 resolver against real SQLite rows rather than substituting storage, because what is
@@ -21,7 +21,11 @@ from typing import Any
 import pytest
 import test_application_audit_idempotency_migration as m1
 import test_chat_repository as repo
+import test_chat_request_manifest as manifest
+import test_rt102_agent_runtime_migration as m18
+import test_rt102_agent_runtime_repository as runtime_repo
 import test_v06_5_s0_mutation_foundation as s0
+from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service.application import (
     CHAT_FAMILY_PURPOSES,
@@ -32,6 +36,7 @@ from omnivia_core_runtime.service.application import (
 )
 from omnivia_core_runtime.service.authorization import Grant, ServiceBinding
 from omnivia_core_runtime.service.chat_query import resolve_chat_query
+from omnivia_core_runtime.service.chat_turn_run_admission import admit_chat_generation
 from omnivia_core_runtime.service.dispatch import Dispatcher
 from omnivia_core_runtime.service.handlers.chat import (
     CHAT_FAMILY_OPERATIONS,
@@ -44,6 +49,7 @@ from omnivia_core_runtime.service.operations import (
     OperationError,
 )
 from omnivia_core_runtime.service.pagination import PROCESS_CONTINUATION_TOKENS
+from omnivia_core_runtime.storage import agent_runtime
 from omnivia_core_runtime.storage.memory import random_identifier
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 
@@ -68,6 +74,7 @@ BRANCH_LIST = "BranchListQuery"
 DESCENDANTS = "DescendantsQuery"
 CONVERSATION_LIST = "ConversationListQuery"
 ATTACHMENT_LIST = "AttachmentListQuery"
+BACKGROUND_RUN_LIST = "BackgroundRunListQuery"
 MESSAGE_PAGE = "MessagePageQuery"
 REFERENCE_RESOLVE = "ReferenceResolveQuery"
 REFERENCE_READ = "ReferenceReadQuery"
@@ -247,6 +254,32 @@ def _seed_all(holder: m1.Owned) -> None:
         )
 
 
+def _admit_background_run(holder: m1.Owned, run_id: str, job_id: str, event_id: str) -> None:
+    """One canonical non-Chat Run, through the runtime's guarded writer."""
+    m18.seed_job(holder, job_id=job_id)
+    agent_runtime.admit_run(
+        holder.connection,
+        holder.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=holder.generation,
+        admission=runtime_repo.admission(run_id=run_id, job_id=job_id, event_id=event_id),
+    )
+
+
+def _advance_run(holder: m1.Owned, run_id: str, event_id: str, status: str, at_us: int) -> None:
+    agent_runtime.append_run_event(
+        holder.connection,
+        holder.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=holder.generation,
+        run_id=run_id,
+        runtime_event_id=event_id,
+        occurred_at_us=at_us,
+        event_kind=f"run_{status}",
+        run_status=status,
+    )
+
+
 @pytest.fixture
 def owned(tmp_path: Path) -> Iterator[m1.Owned]:
     path = tmp_path / "workspace.sqlite"
@@ -315,6 +348,8 @@ def _query(name: str, **overrides: Any) -> dict[str, Any]:
         base["conversationId"] = C_ALPHA
     if name == DESCENDANTS:
         base["fromMessageId"] = "m-root"
+    if name == BACKGROUND_RUN_LIST:
+        base["foregroundOperation"] = "chat.command"
     base.update(overrides)
     return {key: value for key, value in base.items() if value is not None}
 
@@ -383,7 +418,7 @@ def test_the_envelope_enumeration_is_exactly_the_codecs_eight_closed_names() -> 
         assert set(definitions[envelope]["properties"][field]["enum"]) == CHAT_QUERY_NAMES
     assert CHAT_QUERY_NAMES == {
         BRANCH_LIST, DESCENDANTS, CONVERSATION_LIST, ATTACHMENT_LIST, MESSAGE_PAGE, REFERENCE_RESOLVE,
-        REFERENCE_READ, VOICE_SESSION,
+        REFERENCE_READ, VOICE_SESSION, BACKGROUND_RUN_LIST,
     }
     assert definitions["ChatQueryInput"]["unevaluatedProperties"] is False
     assert definitions["ChatQueryInput"]["required"] == ["query_name", "query"]
@@ -422,6 +457,9 @@ _VALID = {
     ATTACHMENT_LIST: {
         "requestId": "r", "workspaceId": "w", "actorId": "a", "conversationId": "c", "pageSize": 1,
         "lifecycle": "bound",
+    },
+    BACKGROUND_RUN_LIST: {
+        "requestId": "r", "workspaceId": "w", "actorId": "a", "foregroundOperation": "chat.command", "pageSize": 1,
     },
     MESSAGE_PAGE: {
         "requestId": "r", "workspaceId": "w", "actorId": "a", "conversationId": "c", "branchId": "b",
@@ -747,6 +785,70 @@ def test_a_title_is_bounded_to_the_summarys_own_maximum(owned: m1.Owned) -> None
     result = _result(owned.connection, CONVERSATION_LIST)
     assert result["conversations"][0]["conversationId"] == "conv-q-long"
     assert result["conversations"][0]["title"] == "t" * 512
+
+
+# --- BackgroundRunListQuery -------------------------------------------------------------
+
+
+def test_background_run_pages_are_canonical_bounded_and_exclude_foreground_chat(
+    owned: m1.Owned,
+) -> None:
+    _admit_background_run(owned, "run-background-a", "job-background-a", "evt-background-a0")
+    _advance_run(owned, "run-background-a", "evt-background-a1", "running", m18.BASE_US + 1_000)
+    _admit_background_run(owned, "run-background-b", "job-background-b", "evt-background-b0")
+    _advance_run(owned, "run-background-b", "evt-background-b1", "running", m18.BASE_US + 1_000)
+    _advance_run(owned, "run-background-b", "evt-background-b2", "succeeded", m18.BASE_US + 2_000)
+
+    claim_id, audit_ref = manifest.seed_command_claim(owned, key="background-filter")
+    with fenced_transaction(
+        owned.connection,
+        owned.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=owned.generation,
+    ):
+        foreground_run_id = admit_chat_generation(
+            owned.connection,
+            workspace_id=WORKSPACE_ID,
+            claim_id=claim_id,
+            audit_ref=audit_ref,
+            generation_job_id="job-foreground-chat",
+            conversation_id="conv-background-filter",
+            trigger_message_id="msg-background-filter",
+            now_us=m18.BASE_US + 3_000,
+        )
+
+    pages = _pages(owned.connection, BACKGROUND_RUN_LIST, "runs", pageSize=1)
+    assert [[row["runId"] for row in page] for page in pages] == [
+        ["run-background-b"],
+        ["run-background-a"],
+    ]
+    assert pages[0] == [{
+        "runId": "run-background-b",
+        "definitionKind": "agent_component",
+        "definitionId": "component.triage",
+        "status": "succeeded",
+        "terminal": True,
+        "createdAt": _ts(m18.BASE_US),
+        "updatedAt": _ts(m18.BASE_US + 2_000),
+        "finishedAt": _ts(m18.BASE_US + 2_000),
+        "sequence": 2,
+    }]
+    assert pages[1][0]["status"] == "running"
+    assert pages[1][0]["terminal"] is False
+    assert "finishedAt" not in pages[1][0]
+    assert foreground_run_id not in {row["runId"] for page in pages for row in page}
+
+
+def test_background_run_list_reads_only_the_derived_summary_projection(owned: m1.Owned) -> None:
+    _admit_background_run(owned, "run-background-only", "job-background-only", "evt-background-only")
+    statements: list[str] = []
+    owned.connection.set_trace_callback(statements.append)
+    _result(owned.connection, BACKGROUND_RUN_LIST)
+    owned.connection.set_trace_callback(None)
+    reads = " ".join(statements)
+    assert "omnivia_runtime_run_summaries" in reads
+    assert "omnivia_runtime_runs" not in reads
+    assert "omnivia_runtime_events" not in reads
 
 
 def test_search_matches_accessible_message_text_and_names_the_exact_match(

@@ -272,6 +272,59 @@
         "hasMore": { "type": "boolean" }
       }
     },
+    "BackgroundRunStatus": {
+      "title": "BackgroundRunStatus",
+      "description": "The canonical RuntimeRun status. No status is collapsed for presentation: in particular `cancelled` and `uncertain` are not failures, and `waiting` is not running.",
+      "enum": ["admitted", "running", "waiting", "succeeded", "partially_completed", "failed", "cancelled", "uncertain"]
+    },
+    "BackgroundRunListQuery": {
+      "title": "BackgroundRunListQuery",
+      "description": "R151 B2: the Workspace's Runs admitted outside the foreground `chat.command` path, newest update first. This is a read-only inbox over the canonical 0020 summary projection; it neither activates detached execution nor supplies a Collect action. Ordered by `(updated_at_us DESC, run_id DESC)` and paged with the signed keyset cursor.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "foregroundOperation", "pageSize", "requestId", "workspaceId"],
+      "properties": {
+        "requestId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/RequestId" },
+        "workspaceId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceId" },
+        "actorId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/ActorId" },
+        "foregroundOperation": { "const": "chat.command", "description": "The foreground operation excluded from this inbox. Fixed by this contract version; never an arbitrary operation filter." },
+        "pageSize": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/PageSize" },
+        "cursor": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpaqueCursor" }
+      }
+    },
+    "BackgroundRunSummary": {
+      "title": "BackgroundRunSummary",
+      "description": "One canonical 0020 RuntimeRun summary admitted outside foreground Chat. `definitionId` is the exact durable identifier, not a fabricated display name. `finishedAt` is present exactly when the projection holds a terminal instant; `uncertain` is deliberately non-terminal in the canonical Runtime contract.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["createdAt", "definitionId", "definitionKind", "runId", "sequence", "status", "terminal", "updatedAt"],
+      "properties": {
+        "runId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "definitionKind": { "enum": ["agent_component", "workflow"] },
+        "definitionId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "status": { "$ref": "#/$defs/BackgroundRunStatus" },
+        "terminal": { "type": "boolean" },
+        "createdAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+        "updatedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+        "finishedAt": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/Timestamp" },
+        "sequence": { "type": "integer", "minimum": 0, "maximum": 999 }
+      }
+    },
+    "BackgroundRunListResult": {
+      "title": "BackgroundRunListResult",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hasMore", "runs"],
+      "properties": {
+        "runs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BackgroundRunSummary" },
+          "maxItems": 200
+        },
+        "nextCursor": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/OpaqueCursor" },
+        "hasMore": { "type": "boolean" }
+      }
+    },
     "ReferenceResolveQuery": {
       "title": "ReferenceResolveQuery",
       "description": "R151.D13 (F1): one attachment's current state for the Document Reference viewer, at the revision its Message pinned. Read authority is revalidated at every call and never inherited from the Conversation: the Workspace and actor are the request's own, the Conversation must be accessible, the actor must have staged this reference in this Conversation, its stage must not be released, the actor's evidence-label grant must admit the file and its source must not be tombstoned (deleted). A reference the actor did not stage here is `not_found`, the same answer as one that does not exist, so the result reveals nothing about a file the caller may not see. Text and Markdown only; a PDF waits on its own review.",
