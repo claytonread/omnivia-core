@@ -443,12 +443,12 @@ def _file_tree_provider_text(payload: Mapping[str, Any]) -> str:
 
 
 def _core_report_provider_text(payload: Mapping[str, Any]) -> str:
-    """Deterministic model-visible text for one Core-computed report chart."""
+    """Deterministic model-visible text for one validated Core-owned report."""
     try:
         validate_registered_payload(GENERATIVE_UI_PART_TYPE, payload)
     except PartPayloadInvalid as error:
         raise GenerationExecutorError("the conversation contains a malformed Core report") from error
-    return "OmniVia Core report (computed by Core from this workspace's own chat records):\n" + to_canonical_json(
+    return "OmniVia Core report (authored by Core from validated current authority):\n" + to_canonical_json(
         dict(payload)
     )
 

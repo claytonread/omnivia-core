@@ -80,7 +80,10 @@ from omnivia_core_runtime.service.authorization import (
     TrustedContinuityBinding,
     authorize_application_request,
 )
-from omnivia_core_runtime.service.chat_submit import resolve_chat_command
+from omnivia_core_runtime.service.chat_submit import (
+    CoreReportSource,
+    resolve_chat_command,
+)
 from omnivia_core_runtime.service.handlers.analysis import analysis_start
 from omnivia_core_runtime.service.handlers.chat import (
     CHAT_COMMAND_OPERATION,
@@ -2651,6 +2654,7 @@ def build_chat_application_dispatcher(
     clock: Clock | None = None,
     allocate_identifier: IdentifierAllocator = random_identifier,
     resolve_command: ChatCommandResolver | None = resolve_chat_command,
+    core_report_source: CoreReportSource | None = None,
     execute_generation: ChatGenerationExecution | None = None,
     transport: str = LOCAL_TRANSPORT_ADAPTER,
     record: ApplicationCallSink | None = None,
@@ -2674,6 +2678,7 @@ def build_chat_application_dispatcher(
         resolve_command = partial(
             resolve_chat_command,
             blobs_root=getattr(getattr(service, "layout", None), "blobs_path", None),
+            core_report_source=core_report_source,
         )
     session = chat_family_session(
         principal_id=principal_id,

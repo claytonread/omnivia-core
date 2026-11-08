@@ -246,7 +246,7 @@ def _message_text_parts(
             CODE_DIFF_PART_TYPE: "Code diff",
             FILE_TREE_PART_TYPE: "File tree",
             SERVER_PANEL_PART_TYPE: "MCP server status (observed read-only by the App Shell)",
-            GENERATIVE_UI_PART_TYPE: "OmniVia Core report (computed by Core from this workspace's own chat records)",
+            GENERATIVE_UI_PART_TYPE: "OmniVia Core report (authored by Core from validated current authority)",
             AGENT_PLAN_PART_TYPE: "Plan (reported by the provider)",
             TODO_LIST_PART_TYPE: "Plan (reported by the provider)",
             JOB_PROGRESS_PART_TYPE: "Plan (reported by the provider)",
