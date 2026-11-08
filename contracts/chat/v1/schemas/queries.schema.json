@@ -802,6 +802,37 @@
         "state": { "type": "string", "enum": ["running", "waiting", "succeeded", "failed", "cancelled", "stale"] }
       }
     },
+    "AgentHandoffProjection": {
+      "title": "AgentHandoffProjection",
+      "description": "One immutable settled delegation from the selected branch's Chat Workflow Run to an admitted child Agent Run. Parent and child identities exist only for strict host-side correlation; a renderer payload must contain display facts only. `settled` is true because this record is created only after the child is admitted. No mailbox content, command, callback or routing authority crosses this projection.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["carriedContextLabels", "childAgentRunId", "parentGenerationJobId", "parentRunId", "reason", "settled"],
+      "properties": {
+        "parentRunId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "parentGenerationJobId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "childAgentRunId": { "$ref": "https://contracts.omnivia.dev/chat/v1/common.schema.json#/$defs/WorkspaceScopedId" },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+          "description": "Owner-recorded display reason, additionally bounded to 4096 UTF-8 bytes by the writer."
+        },
+        "carriedContextLabels": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+            "description": "Display label only, additionally bounded to 1024 UTF-8 bytes by the writer."
+          }
+        },
+        "settled": { "const": true }
+      }
+    },
     "ConversationSnapshotResult": {
       "title": "ConversationSnapshotResult",
       "type": "object",
@@ -848,6 +879,17 @@
         "agentRunsTruncated": {
           "type": "boolean",
           "description": "Whether `agentRuns` retained only the newest 32 matching delegated runs. Stated explicitly so a full array is never mistaken for a complete set."
+        },
+        "agentHandoffs": {
+          "type": "array",
+          "items": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/AgentHandoffProjection" },
+          "maxItems": 32,
+          "description": "The selected branch's newest bounded settled delegation records, oldest first within the retained window. Every parent Generation Job belongs to `generationJobs`; parent and child identities are correlation facts only. Optional and compatible: absence means no settled handoff was recorded for this path.",
+          "x-omnivia-bound": "CHAT_AGENT_HANDOFF_SNAPSHOT_MAXIMUM"
+        },
+        "agentHandoffsTruncated": {
+          "type": "boolean",
+          "description": "Whether `agentHandoffs` retained only the newest 32 matching delegation records."
         },
         "conversation": { "$ref": "https://contracts.omnivia.dev/chat/v1/graph.schema.json#/$defs/Conversation" },
         "path": { "$ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/BranchPathResult" },

@@ -499,6 +499,7 @@ def _resolve(
     store: _Store | None = None,
     project: Any = None,
     agent_project: Any = None,
+    handoff_project: Any = None,
 ) -> Mapping[str, Any]:
     monkeypatch.setattr(chat_snapshot, "read_conversation_snapshot_inputs", reader)
     (_Store() if store is None else store).install(monkeypatch)
@@ -520,6 +521,11 @@ def _resolve(
         chat_snapshot,
         "agent_run_snapshot_projection",
         agent_project if agent_project is not None else (lambda *args, **kwargs: ((), False)),
+    )
+    monkeypatch.setattr(
+        chat_snapshot,
+        "agent_handoff_snapshot_projection",
+        handoff_project if handoff_project is not None else (lambda *args, **kwargs: ((), False)),
     )
     connection = sqlite3.connect(":memory:")
     try:
@@ -775,6 +781,84 @@ def test_agent_run_projection_schema_rejects_routing_and_control_fields() -> Non
         ("command", "continue"),
         ("queuedMailboxCount", 1),
         ("createdByActorId", PRINCIPAL),
+    ):
+        assert _schema_errors(ref, {**item, field: value})
+
+
+def test_snapshot_publishes_only_settled_branch_agent_handoffs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = {
+        "parentRunId": "run-snapshot-1",
+        "parentGenerationJobId": JOB_1,
+        "childAgentRunId": "agent-run-snapshot-1",
+        "reason": "The review specialist owns the next step.",
+        "carriedContextLabels": ["Reviewed diff", "Open risk"],
+        "settled": True,
+    }
+    observed: list[dict[str, Any]] = []
+
+    def project_handoffs(connection: Any, **kwargs: Any):
+        del connection
+        observed.append(kwargs)
+        return ((item,), False)
+
+    wire = _resolve(
+        monkeypatch,
+        _Reader(_inputs()),
+        handoff_project=project_handoffs,
+    )
+
+    assert observed == [{
+        "workspace_id": WORKSPACE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "parent_generation_job_ids": [JOB_1, JOB_2],
+    }]
+    assert wire["snapshot"]["agentHandoffs"] == [item]
+    assert "agentHandoffsTruncated" not in wire["snapshot"]
+    assert _schema_errors(
+        f"{_QUERIES_SCHEMA_ID}#/$defs/ConversationSnapshotResult",
+        wire["snapshot"],
+    ) == []
+
+
+def test_snapshot_states_when_agent_handoffs_were_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = {
+        "parentRunId": "run-snapshot-1",
+        "parentGenerationJobId": JOB_1,
+        "childAgentRunId": "agent-run-snapshot-1",
+        "reason": "Delegated review.",
+        "carriedContextLabels": [],
+        "settled": True,
+    }
+    wire = _resolve(
+        monkeypatch,
+        _Reader(_inputs()),
+        handoff_project=lambda *args, **kwargs: ((item,), True),
+    )
+
+    assert wire["snapshot"]["agentHandoffs"] == [item]
+    assert wire["snapshot"]["agentHandoffsTruncated"] is True
+
+
+def test_agent_handoff_projection_schema_rejects_routing_and_unsettled_claims() -> None:
+    item = {
+        "parentRunId": "run-snapshot-1",
+        "parentGenerationJobId": JOB_1,
+        "childAgentRunId": "agent-run-snapshot-1",
+        "reason": "Delegated review.",
+        "carriedContextLabels": [],
+        "settled": True,
+    }
+    ref = f"{_QUERIES_SCHEMA_ID}#/$defs/AgentHandoffProjection"
+
+    assert _schema_errors(ref, {**item, "settled": False})
+    for field, value in (
+        ("mailboxMessageId", "mailbox-private"),
+        ("command", "transfer"),
+        ("callback", "continue"),
     ):
         assert _schema_errors(ref, {**item, field: value})
 

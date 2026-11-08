@@ -74,7 +74,10 @@ from omnivia_core.contracts.v1.generated import (
     ChatSnapshotInput,
     ChatSnapshotResult,
 )
-from omnivia_core_runtime.service.chat_agent_runs import agent_run_snapshot_projection
+from omnivia_core_runtime.service.chat_agent_runs import (
+    agent_handoff_snapshot_projection,
+    agent_run_snapshot_projection,
+)
 from omnivia_core_runtime.service.chat_interactions import ChatWaitConflict
 from omnivia_core_runtime.service.chat_tool_lifecycle import (
     MalformedToolProposal,
@@ -1145,6 +1148,12 @@ def _read_snapshot(
             conversation_id=query.conversation_id,
             parent_generation_job_ids=job_ids,
         )
+        agent_handoffs, agent_handoffs_truncated = agent_handoff_snapshot_projection(
+            connection,
+            workspace_id=query.workspace_id,
+            conversation_id=query.conversation_id,
+            parent_generation_job_ids=job_ids,
+        )
     except (StorageError, ChatContractDecodeError, ValueError, KeyError, TypeError):
         # Tampered or non-canonical stored content, an unreadable row or a document
         # the frozen contract rejects: one constant refusal, never a partial snapshot
@@ -1171,6 +1180,10 @@ def _read_snapshot(
         snapshot["agentRuns"] = agent_runs
         if agent_runs_truncated:
             snapshot["agentRunsTruncated"] = True
+    if agent_handoffs:
+        snapshot["agentHandoffs"] = agent_handoffs
+        if agent_handoffs_truncated:
+            snapshot["agentHandoffsTruncated"] = True
     if inputs.queued_submissions:
         snapshot["queuedSubmissions"] = [
             _queued_submission(entry) for entry in inputs.queued_submissions
