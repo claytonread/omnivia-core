@@ -832,6 +832,17 @@
       "sha256": "7769835bd755be82b32c54d1d2b64c4156eed459f2de5b108a5c53616c469382",
       "introduced_commit": "c7ccbc750ffc1fff7805384cd54be0dabdf982d4",
       "accepted_commit": null
+    },
+    {
+      "number": 93,
+      "filename": "0093_chat_agent_handoffs.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 92,
+      "sha256": "51019dae0674934806946214780c5e12207f0de91692563e3dd340ee9279450c",
+      "introduced_commit": "d6e531ddda4390609ed1452fe40957ed53087e2b",
+      "accepted_commit": null
     }
   ]
 }
