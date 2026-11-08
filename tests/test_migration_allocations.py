@@ -205,6 +205,7 @@ EXPECTED_ALLOCATION = (
     (91, "0091_runtime_trigger_schedules.sql", "Workflow Runtime", "candidate"),
     (92, "0092_runtime_action_approvals.sql", "Agent Runtime", "candidate"),
     (93, "0093_chat_agent_handoffs.sql", "Chat", "candidate"),
+    (94, "0094_chat_provider_token_reservations.sql", "Chat", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
@@ -312,6 +313,8 @@ CANDIDATE_INTRODUCED_COMMITS = {
     # 0093 is the settled Chat Agent handoff candidate, pinned to the commit that
     # introduced its immutable handoff record.
     93: "d6e531ddda4390609ed1452fe40957ed53087e2b",
+    # 0094 is the B2 pre-dispatch provider-token reservation candidate.
+    94: "8fc05bee3a7bdc1bb353f37a8713bc621a6b66cf",
 }
 
 # The Agent Runtime lane's three introducing commits, each preserved as a

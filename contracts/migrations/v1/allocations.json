@@ -843,6 +843,17 @@
       "sha256": "51019dae0674934806946214780c5e12207f0de91692563e3dd340ee9279450c",
       "introduced_commit": "d6e531ddda4390609ed1452fe40957ed53087e2b",
       "accepted_commit": null
+    },
+    {
+      "number": 94,
+      "filename": "0094_chat_provider_token_reservations.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 93,
+      "sha256": "984b70a32a686ceb99d488b9a046ca24ffb3bf32b4147a0071dea78c371cb53d",
+      "introduced_commit": "8fc05bee3a7bdc1bb353f37a8713bc621a6b66cf",
+      "accepted_commit": null
     }
   ]
 }
