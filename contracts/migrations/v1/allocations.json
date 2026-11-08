@@ -854,6 +854,17 @@
       "sha256": "984b70a32a686ceb99d488b9a046ca24ffb3bf32b4147a0071dea78c371cb53d",
       "introduced_commit": "8fc05bee3a7bdc1bb353f37a8713bc621a6b66cf",
       "accepted_commit": null
+    },
+    {
+      "number": 95,
+      "filename": "0095_chat_b2_run_dispatch_reservations.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 94,
+      "sha256": "759949e700331e08a628c52d6abadb3ac1e51c92be1d9d2a5f3d2d6ee80b6cea",
+      "introduced_commit": "af6377a6245b6595145a4755657fc046a343f15b",
+      "accepted_commit": null
     }
   ]
 }
