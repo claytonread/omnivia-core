@@ -41,6 +41,10 @@ class B2TokenReservationRefused(ValueError):
 class ProviderDispatchReservation:
     invocation: chat.ProviderInvocation
     reservation: b2_token_reservations.ProviderTokenReservation
+    #: True only for the transaction that created both durable facts. A replay is
+    #: reconciliation-only: without a durable provider outcome, it must not cause a
+    #: second external invocation merely because the reservation call is idempotent.
+    newly_reserved: bool
 
 
 def _count(name: str, value: object, *, positive: bool) -> int:
@@ -119,7 +123,7 @@ def prepare_provider_dispatch(
                 connection, workspace_id=workspace_id
             ).append(candidate)
             assert existing_invocation is not None  # 0094's foreign key
-            return ProviderDispatchReservation(existing_invocation, stored)
+            return ProviderDispatchReservation(existing_invocation, stored, False)
         if existing_invocation is not None:
             raise B2TokenReservationRefused(
                 DispatchDecision(False, None, REASON_LEGACY_UNRESERVED_INVOCATION)
@@ -151,4 +155,4 @@ def prepare_provider_dispatch(
         stored = b2_token_reservations.transaction_local_writer(
             connection, workspace_id=workspace_id
         ).append(candidate)
-        return ProviderDispatchReservation(invocation, stored)
+        return ProviderDispatchReservation(invocation, stored, True)

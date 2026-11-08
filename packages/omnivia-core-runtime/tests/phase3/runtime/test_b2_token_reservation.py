@@ -85,6 +85,7 @@ def _prepare(holder: Any, **overrides: Any):
 def test_invocation_and_reservation_are_one_atomic_budget_fact(seeded: Any) -> None:
     prepared = _prepare(seeded)
 
+    assert prepared.newly_reserved is True
     assert prepared.invocation.invocation_id == INVOCATION_ID
     assert prepared.reservation.total_tokens == 300
     assert seeded.connection.execute(
@@ -104,10 +105,14 @@ def test_invocation_and_reservation_are_one_atomic_budget_fact(seeded: Any) -> N
     assert remaining_tokens(B2_PILOT_V1, state) == B2_PILOT_V1.provider_tokens - 300
 
 
-def test_identical_replay_returns_one_reservation(seeded: Any) -> None:
+def test_identical_replay_returns_one_reservation_without_new_dispatch_authority(
+    seeded: Any,
+) -> None:
     first = _prepare(seeded)
     replay = _prepare(seeded, reserved_at_us=base.BASE_US + 31)
 
+    assert first.newly_reserved is True
+    assert replay.newly_reserved is False
     assert replay.invocation == first.invocation
     assert replay.reservation == first.reservation
     assert seeded.connection.execute(
