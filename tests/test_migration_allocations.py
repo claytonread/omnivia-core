@@ -210,6 +210,7 @@ EXPECTED_ALLOCATION = (
     (96, "0096_chat_b2_generated_content_observations.sql", "Chat", "candidate"),
     (97, "0097_chat_b2_admitted_input_qualifications.sql", "Chat", "candidate"),
     (98, "0098_chat_b2_run_deadline_expiries.sql", "Chat", "candidate"),
+    (99, "0099_runtime_action_lifecycle.sql", "Agent Runtime", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
