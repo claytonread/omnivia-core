@@ -57,6 +57,8 @@ from datetime import datetime, timedelta
 from typing import Final, Protocol
 from urllib.parse import urlsplit
 
+from omnivia_core.contracts.v1 import is_open_code
+
 # The gateway's own value-domain and credential guards, by reference rather than
 # re-spelled. Re-declaring the secret shapes here would mean two lists that drift, and
 # the second one is always the one that misses a token shape.
@@ -153,6 +155,10 @@ class CurrentPermission:
     `allowed` defaults to false and `revoked` to true, so a partially populated decision
     permits nothing. The window is stated explicitly and bounded by
     :data:`MAX_PERMISSION_VALIDITY`; timestamps are timezone-aware ISO instants.
+
+    The approval, intent, digest, target and effect kind repeat the exact action binding
+    the capability gateway proved. They are compared rather than trusted: a current
+    decision for any other action is not permission for this one.
     """
 
     decision_id: str
@@ -169,6 +175,11 @@ class CurrentPermission:
     capability_grant_id: str
     policy_snapshot_id: str
     binding_id: str
+    approval_id: str
+    effect_intent_id: str
+    request_digest: str
+    target_key: str
+    effect_kind: str
     not_before: str
     not_after: str
     allowed: bool = False
@@ -182,9 +193,10 @@ class DispatchPermit:
     Its identity *is* the decision's -- one permit for one current decision, so the
     permit and the audit record and the decision are all the same event under one id.
 
-    It names the one declared intent it permits and that intent's `request_digest`
-    (governed actions slice 4): a permit for an action is a permit for exactly the bytes
-    the owner approved, and whatever performs it can refuse any other.
+    It names the one approval and declared intent it permits, that intent's
+    `request_digest`, resolved target and effect kind (governed actions slice 4): a
+    permit for an action is a permit for exactly the effect the owner approved, and
+    whatever performs it can refuse any other.
 
     There is deliberately no adapter, endpoint, credential, database handle, secret or
     request body on this value, and none may be added: it is returned, logged and
@@ -200,8 +212,11 @@ class DispatchPermit:
     attempt_id: str
     capability_id: str
     binding_id: str
+    approval_id: str
     effect_intent_id: str
     request_digest: str
+    target_key: str
+    effect_kind: str
     destination_origin: str
     permission_revision: str
     authorized_at: datetime
@@ -215,6 +230,10 @@ class DispatchAuditRecord:
     Identities and the destination origin are carried only when they are canonical
     values this seam already proved safe; anything else is `None`. A record of a refusal
     must not become the place a malformed or credential-shaped caller value is published.
+
+    The action fields describe the already-validated invocation being decided. The
+    permission's decision id and revision identify the current decision consulted; a
+    mismatch reason deliberately does not republish which permission field differed.
     """
 
     allowed: bool
@@ -228,6 +247,11 @@ class DispatchAuditRecord:
     attempt_id: str | None
     capability_id: str | None
     binding_id: str | None
+    approval_id: str | None
+    effect_intent_id: str | None
+    request_digest: str | None
+    target_key: str | None
+    effect_kind: str | None
     destination_origin: str | None
     decision_id: str | None = None
     permission_revision: str | None = None
@@ -269,6 +293,13 @@ def _safe(value: object, *, capability: bool = False) -> str | None:
             else None
         )
     return value if _usable(value, _IDENTIFIER_RE) else None
+
+
+def _safe_effect_kind(value: object) -> str | None:
+    """`value` in the contract's OpenCode domain and free of credential shapes."""
+    if not isinstance(value, str):
+        return None
+    return value if is_open_code(value) and _safe(value) is not None else None
 
 
 def canonical_https_origin(destination: object) -> str | None:
@@ -347,8 +378,10 @@ def _well_formed_invocation(invocation: object) -> bool:
                 invocation.policy_snapshot_id,
                 invocation.effect_intent_id,
                 invocation.approval_id,
+                invocation.target_key,
             )
         )
+        and _safe_effect_kind(invocation.effect_kind) is not None
         and _usable(
             invocation.request_digest,
             _CONTENT_CHECKSUM_RE,
@@ -376,7 +409,17 @@ def _well_formed_permission(permission: object) -> bool:
                 permission.capability_grant_id,
                 permission.policy_snapshot_id,
                 permission.binding_id,
+                permission.approval_id,
+                permission.effect_intent_id,
+                permission.target_key,
             )
+        )
+        and _safe_effect_kind(permission.effect_kind) is not None
+        and _usable(
+            permission.request_digest,
+            _CONTENT_CHECKSUM_RE,
+            minimum_length=_CONTENT_CHECKSUM_LENGTH,
+            maximum_length=_CONTENT_CHECKSUM_LENGTH,
         )
         and permission.transport_kind in AUTHENTICATED_TRANSPORTS
         and canonical_https_origin(permission.destination_origin) is not None
@@ -412,6 +455,11 @@ def _matches(
         and permission.capability_grant_id == invocation.capability_grant_id
         and permission.policy_snapshot_id == invocation.policy_snapshot_id
         and permission.binding_id == invocation.binding_id
+        and permission.approval_id == invocation.approval_id
+        and permission.effect_intent_id == invocation.effect_intent_id
+        and permission.request_digest == invocation.request_digest
+        and permission.target_key == invocation.target_key
+        and permission.effect_kind == invocation.effect_kind
     )
 
 
@@ -565,6 +613,11 @@ def authorize_dispatch(
             attempt_id=context.attempt_id,
             capability_id=invocation.capability_id,
             binding_id=invocation.binding_id,
+            approval_id=invocation.approval_id,
+            effect_intent_id=invocation.effect_intent_id,
+            request_digest=invocation.request_digest,
+            target_key=invocation.target_key,
+            effect_kind=invocation.effect_kind,
             destination_origin=origin,
             decision_id=permission.decision_id,
             permission_revision=permission.permission_revision,
@@ -580,8 +633,11 @@ def authorize_dispatch(
         attempt_id=context.attempt_id,
         capability_id=invocation.capability_id,
         binding_id=invocation.binding_id,
+        approval_id=invocation.approval_id,
         effect_intent_id=invocation.effect_intent_id,
         request_digest=invocation.request_digest,
+        target_key=invocation.target_key,
+        effect_kind=invocation.effect_kind,
         destination_origin=origin,
         permission_revision=permission.permission_revision,
         authorized_at=now,
@@ -640,6 +696,25 @@ def _refuse(
                 _safe(invocation.capability_id, capability=True) if invocation else None
             ),
             binding_id=_safe(invocation.binding_id) if invocation else None,
+            approval_id=_safe(invocation.approval_id) if invocation else None,
+            effect_intent_id=(
+                _safe(invocation.effect_intent_id) if invocation else None
+            ),
+            request_digest=(
+                invocation.request_digest
+                if invocation is not None
+                and _usable(
+                    invocation.request_digest,
+                    _CONTENT_CHECKSUM_RE,
+                    minimum_length=_CONTENT_CHECKSUM_LENGTH,
+                    maximum_length=_CONTENT_CHECKSUM_LENGTH,
+                )
+                else None
+            ),
+            target_key=_safe(invocation.target_key) if invocation else None,
+            effect_kind=(
+                _safe_effect_kind(invocation.effect_kind) if invocation else None
+            ),
             destination_origin=origin,
             decision_id=_safe(permission.decision_id) if permission else None,
             permission_revision=(

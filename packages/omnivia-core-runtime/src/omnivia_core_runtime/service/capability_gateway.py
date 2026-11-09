@@ -417,6 +417,8 @@ class AuthorizedInvocation:
     idempotency_key: str
     request_digest: str
     effect_intent_id: str
+    target_key: str
+    effect_kind: str
     evidence_item_ids: tuple[str, ...]
     authorized_at: datetime
     approval_id: str
@@ -718,8 +720,8 @@ def _require_matching_binding(
 
 def _require_approved_intent(
     proposal: ActionProposal, authority: RuntimeAuthority, now: datetime
-) -> tuple[str, str]:
-    """The approval id and the intent id this action is authorized under, or a refusal.
+) -> tuple[str, str, str]:
+    """The approval, intent and effect kind this action is authorized under, or a refusal.
 
     Every action, whatever its effect class: there is no effect-class approval map,
     because none is exempt. So both records must be there -- the declared
@@ -775,7 +777,7 @@ def _require_approved_intent(
     expires_at = _instant(approval.expires_at)
     if decided_at is None or expires_at is None or not decided_at <= now < expires_at:
         raise _denied(_MESSAGE_APPROVAL_DOES_NOT_AUTHORIZE)
-    return approval.approval_id, intent.effect_intent_id
+    return approval.approval_id, intent.effect_intent_id, intent.effect_kind
 
 
 def _require_retained_evidence(
@@ -918,7 +920,9 @@ def authorize_invocation(
         raise _refusal(ERROR_CODE_INVALID_PURPOSE, _MESSAGE_PURPOSE_NOT_GRANTED)
 
     # 12/13. The approved intent, and evidence.
-    approval_id, effect_intent_id = _require_approved_intent(proposal, authority, now)
+    approval_id, effect_intent_id, effect_kind = _require_approved_intent(
+        proposal, authority, now
+    )
     evidence_item_ids = _require_retained_evidence(proposal, authority)
 
     return AuthorizedInvocation(
@@ -936,6 +940,8 @@ def authorize_invocation(
         idempotency_key=proposal.idempotency_key,
         request_digest=proposal.request_digest,
         effect_intent_id=effect_intent_id,
+        target_key=proposal.target_key,
+        effect_kind=effect_kind,
         evidence_item_ids=evidence_item_ids,
         authorized_at=now,
         approval_id=approval_id,

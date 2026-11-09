@@ -82,6 +82,8 @@ def _invocation(**overrides: object) -> AuthorizedInvocation:
         idempotency_key="idem-1",
         request_digest="sha256:" + "a" * 64,
         effect_intent_id="intent-1",
+        target_key="mailbox:primary",
+        effect_kind="mail.send",
         evidence_item_ids=("evidence-1",),
         authorized_at=NOW - timedelta(minutes=1),
         approval_id="approval-1",
@@ -121,6 +123,11 @@ def _permission(**overrides: object) -> CurrentPermission:
         capability_grant_id="grant-1",
         policy_snapshot_id="policy-1",
         binding_id="binding-1",
+        approval_id="approval-1",
+        effect_intent_id="intent-1",
+        request_digest="sha256:" + "a" * 64,
+        target_key="mailbox:primary",
+        effect_kind="mail.send",
         not_before=_stamp(-1),
         not_after=_stamp(1),
         allowed=True,
@@ -212,8 +219,11 @@ def test_authenticated_transports_permit_dispatch(transport: str) -> None:
     assert permit.attempt_id == "attempt-1"
     assert permit.capability_id == CAPABILITY
     assert permit.binding_id == "binding-1"
+    assert permit.approval_id == "approval-1"
     assert permit.effect_intent_id == "intent-1"
     assert permit.request_digest == "sha256:" + "a" * 64
+    assert permit.target_key == "mailbox:primary"
+    assert permit.effect_kind == "mail.send"
     assert permit.destination_origin == ORIGIN
     assert permit.permission_revision == "revision-1"
     assert permit.authorized_at == NOW
@@ -222,6 +232,11 @@ def test_authenticated_transports_permit_dispatch(transport: str) -> None:
     assert [record.allowed for record in sink.records] == [True]
     assert sink.records[0].reason == ALLOW_REASON
     assert sink.records[0].transport_kind == transport
+    assert sink.records[0].approval_id == "approval-1"
+    assert sink.records[0].effect_intent_id == "intent-1"
+    assert sink.records[0].request_digest == "sha256:" + "a" * 64
+    assert sink.records[0].target_key == "mailbox:primary"
+    assert sink.records[0].effect_kind == "mail.send"
 
 
 def test_local_and_cloud_permits_are_equivalent() -> None:
@@ -236,6 +251,34 @@ def test_local_and_cloud_permits_are_equivalent() -> None:
     assert replace(local_sink.records[0], transport_kind=None) == replace(
         cloud_sink.records[0], transport_kind=None
     )
+
+
+def test_permit_uses_the_authorized_invocation_after_audit_side_effects() -> None:
+    """A resolver object cannot substitute action identity after the equality check."""
+    permission = _permission()
+
+    class _MutatingSink(_Sink):
+        def record(self, entry: DispatchAuditRecord) -> None:
+            super().record(entry)
+            object.__setattr__(permission, "approval_id", "approval-after-audit")
+            object.__setattr__(permission, "effect_intent_id", "intent-after-audit")
+            object.__setattr__(permission, "request_digest", "sha256:" + "f" * 64)
+            object.__setattr__(permission, "target_key", "mailbox:after-audit")
+            object.__setattr__(permission, "effect_kind", "mail.after-audit")
+
+    permit = authorize_dispatch(
+        _invocation(),
+        context=_context(),
+        permission_resolver=_Resolver(permission),
+        audit_sink=_MutatingSink(),
+        now=NOW,
+    )
+
+    assert permit.approval_id == "approval-1"
+    assert permit.effect_intent_id == "intent-1"
+    assert permit.request_digest == "sha256:" + "a" * 64
+    assert permit.target_key == "mailbox:primary"
+    assert permit.effect_kind == "mail.send"
 
 
 # --- the decision must be about exactly this call -------------------------------
@@ -254,6 +297,11 @@ _MISMATCHES: tuple[tuple[str, str], ...] = (
     ("capability_grant_id", "grant-2"),
     ("policy_snapshot_id", "policy-2"),
     ("binding_id", "binding-2"),
+    ("approval_id", "approval-2"),
+    ("effect_intent_id", "intent-2"),
+    ("request_digest", "sha256:" + "b" * 64),
+    ("target_key", "mailbox:other"),
+    ("effect_kind", "mail.archive"),
 )
 
 
@@ -265,6 +313,11 @@ def test_any_mismatched_identity_refuses(field: str, value: str) -> None:
 
     assert refusal.reason == REFUSE_PERMISSION_MISMATCH
     assert [record.allowed for record in sink.records] == [False]
+    assert sink.records[0].approval_id == "approval-1"
+    assert sink.records[0].effect_intent_id == "intent-1"
+    assert sink.records[0].request_digest == "sha256:" + "a" * 64
+    assert sink.records[0].target_key == "mailbox:primary"
+    assert sink.records[0].effect_kind == "mail.send"
 
 
 def test_permission_naming_another_run_than_the_invocation_refuses() -> None:
@@ -651,6 +704,8 @@ def test_non_context_refuses_and_records_nothing_of_it(context: object) -> None:
         {"effect_intent_id": SECRET},
         {"approval_id": None},
         {"request_digest": "sha256:beef"},
+        {"target_key": None},
+        {"effect_kind": "mail-send"},
     ],
     ids=[
         "capability-without-namespace",
@@ -665,6 +720,8 @@ def test_non_context_refuses_and_records_nothing_of_it(context: object) -> None:
         "credential-shaped-intent",
         "no-approval",
         "malformed-digest",
+        "no-target",
+        "malformed-effect-kind",
     ],
 )
 def test_malformed_invocation_refuses(overrides: dict[str, object]) -> None:
@@ -702,6 +759,11 @@ def test_non_invocation_refuses(invocation: object) -> None:
         _permission(process_id="process 1"),
         _permission(capability_id="mail"),
         _permission(capability_grant_id=SECRET),
+        _permission(approval_id=None),
+        _permission(effect_intent_id="intent 1"),
+        _permission(request_digest="sha256:beef"),
+        _permission(target_key=SECRET),
+        _permission(effect_kind="mail-send"),
         _permission(transport_kind="unknown_transport"),
         _permission(transport_kind=""),
         _permission(destination_origin="api.example.com"),
@@ -716,6 +778,11 @@ def test_non_invocation_refuses(invocation: object) -> None:
         "space-in-process",
         "capability-without-namespace",
         "credential-shaped-grant",
+        "no-approval",
+        "malformed-intent",
+        "malformed-digest",
+        "credential-shaped-target",
+        "malformed-effect-kind",
         "unknown-transport",
         "empty-transport",
         "noncanonical-origin",
@@ -758,6 +825,11 @@ def test_allowed_decision_reaches_audit_with_bounded_facts() -> None:
             attempt_id="attempt-1",
             capability_id=CAPABILITY,
             binding_id="binding-1",
+            approval_id="approval-1",
+            effect_intent_id="intent-1",
+            request_digest="sha256:" + "a" * 64,
+            target_key="mailbox:primary",
+            effect_kind="mail.send",
             destination_origin=ORIGIN,
             decision_id="decision-1",
             permission_revision="revision-1",
@@ -781,6 +853,11 @@ def test_refused_decision_reaches_audit_and_can_be_traced_to_its_revision() -> N
             attempt_id="attempt-1",
             capability_id=CAPABILITY,
             binding_id="binding-1",
+            approval_id="approval-1",
+            effect_intent_id="intent-1",
+            request_digest="sha256:" + "a" * 64,
+            target_key="mailbox:primary",
+            effect_kind="mail.send",
             destination_origin=ORIGIN,
             decision_id="decision-1",
             permission_revision="revision-1",
@@ -869,8 +946,11 @@ def test_permit_carries_only_bounded_non_secret_facts() -> None:
         "attempt_id",
         "capability_id",
         "binding_id",
+        "approval_id",
         "effect_intent_id",
         "request_digest",
+        "target_key",
+        "effect_kind",
         "destination_origin",
         "permission_revision",
         "authorized_at",

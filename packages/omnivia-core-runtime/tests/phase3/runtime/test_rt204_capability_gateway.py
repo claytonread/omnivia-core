@@ -394,6 +394,8 @@ def test_authorizes_and_states_exactly_what_may_be_invoked() -> None:
         idempotency_key="idem-1",
         request_digest=DIGEST,
         effect_intent_id="intent-1",
+        target_key=TARGET,
+        effect_kind="mail.send",
         evidence_item_ids=("evidence-1",),
         authorized_at=NOW,
         approval_id="approval-1",
