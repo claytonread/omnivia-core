@@ -101,7 +101,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Final, Protocol
@@ -142,6 +142,15 @@ from omnivia_core.contracts.v1 import (
     validate_policy_snapshot,
     validate_policy_snapshot_progression,
 )
+from omnivia_core_runtime.contracts.broker.v1.action_review import (
+    ALGORITHM as _REVIEW_ALGORITHM,
+)
+from omnivia_core_runtime.contracts.broker.v1.action_review import (
+    PROTOCOL as _REVIEW_PROTOCOL,
+)
+from omnivia_core_runtime.contracts.broker.v1.action_review import (
+    TRUSTED_PRESENCE_RESULTS as _TRUSTED_PRESENCE_RESULTS,
+)
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.storage.connection import StorageError
@@ -181,6 +190,28 @@ _BUDGET_SNAPSHOT_COLUMNS: Final = (
 #: 0092's table of the resolved target an action intent declares. Absent before 0092.
 _INTENT_TARGETS: Final = "omnivia_runtime_effect_intent_targets"
 _ACTION_LIFECYCLE: Final = "omnivia_runtime_action_lifecycle"
+#: 0100's review challenge and its single consumption. Absent before 0100.
+_REVIEW_CHALLENGES: Final = "omnivia_runtime_action_review_challenges"
+_REVIEW_CONSUMPTIONS: Final = "omnivia_runtime_action_review_consumptions"
+#: What a signed decision must repeat, field for field, from its registered challenge.
+_REVIEW_FIELDS: Final = (
+    "effect_intent_id",
+    "request_digest",
+    "target_key",
+    "target_revision",
+    "effect_fingerprint",
+    "run_id",
+    "attempt_id",
+    "destination_id",
+    "requesting_session_id",
+    "broker_session_id",
+    "nonce",
+    "team_id",
+    "broker_bundle_id",
+    "broker_generation",
+    "protocol",
+    "algorithm",
+)
 
 _CAPABILITY_GRANT_COLUMNS: Final = (
     "capability_grant_id, run_id, policy_snapshot_id, granted_at_us, grant_json, "
@@ -1175,6 +1206,175 @@ class RuntimeWriter:
             ),
         )
 
+    def register_action_review_challenge(
+        self, challenge: BrokerActionReviewChallenge
+    ) -> None:
+        """Durably register the one closed review challenge of a pending action approval.
+
+        Every fact is checked against the approval and intent Core already stored, in
+        this transaction, before the challenge becomes immutable: it must name the
+        approval's own intent, digest, target, run and attempt, the approval must still
+        be pending with no lifecycle fact, and its run must be running. 0100's trigger
+        repeats those and adds what only a trigger can hold: the intent is still only
+        predeclared, its attempt is open and the approval has not expired.
+        """
+        if not _has_action_review(self.connection):
+            raise StorageError(
+                "this workspace predates 0100 and stores no review challenge"
+            )
+        stored = read_approval(
+            self.connection,
+            workspace_id=self.workspace_id,
+            approval_id=challenge.approval_id,
+        )
+        if stored is None or stored.effect_intent_id is None:
+            raise StorageError(
+                f"approval {challenge.approval_id!r} is not an action approval in this "
+                "workspace; only a bound approval receives a review challenge"
+            )
+        if stored.decision is not None:
+            raise StorageError(
+                f"approval {challenge.approval_id!r} is already decided; it receives "
+                "no review challenge"
+            )
+        intent = read_effect_intent(
+            self.connection,
+            workspace_id=self.workspace_id,
+            effect_intent_id=stored.effect_intent_id,
+        )
+        if (
+            intent is None
+            or intent.run_id != stored.run_id
+            or (
+                challenge.effect_intent_id,
+                challenge.request_digest,
+                challenge.target_key,
+                challenge.run_id,
+                challenge.attempt_id,
+            )
+            != (
+                stored.effect_intent_id,
+                stored.request_digest,
+                stored.target_key,
+                stored.run_id,
+                intent.attempt_id,
+            )
+        ):
+            raise StorageError(
+                f"the review challenge names an action other than the one approval "
+                f"{challenge.approval_id!r} is bound to"
+            )
+        self._require_action_review_open(challenge.approval_id, challenge.run_id)
+        self.connection.execute(
+            f"INSERT INTO {_REVIEW_CHALLENGES} (workspace_id, approval_id, "
+            + ", ".join(_REVIEW_FIELDS)
+            + ", registered_at_us) VALUES (?, ?"
+            + ", ?" * (len(_REVIEW_FIELDS) + 1)
+            + ")",
+            (
+                self.workspace_id,
+                challenge.approval_id,
+                *(getattr(challenge, name) for name in _REVIEW_FIELDS),
+                _instant_us(challenge.registered_at),
+            ),
+        )
+
+    def _require_action_review_open(self, approval_id: str, run_id: str) -> None:
+        if _has_action_lifecycle(self.connection) and self._exists(
+            f"SELECT 1 FROM {_ACTION_LIFECYCLE} "
+            "WHERE workspace_id = ? AND approval_id = ?",
+            (self.workspace_id, approval_id),
+        ):
+            raise StorageError(
+                f"approval {approval_id!r} already has an action lifecycle fact"
+            )
+        status = self.connection.execute(
+            "SELECT run_status FROM omnivia_runtime_events "
+            "WHERE workspace_id = ? AND run_id = ? ORDER BY sequence DESC LIMIT 1",
+            (self.workspace_id, run_id),
+        ).fetchone()
+        if status is None or status[0] != RUN_STATUS_RUNNING:
+            raise StorageError(
+                f"run {run_id!r} is not running; its action is reviewed only while it is"
+            )
+
+    def _consume_action_review(
+        self, decision: BrokerDecision, stored: Approval
+    ) -> None:
+        """Compare one attested decision with its registered challenge, then consume it.
+
+        Runs inside the decision's transaction, so a mismatch or any later failure
+        leaves neither the consumption nor the decision behind.
+        """
+        if stored.decision is not None:
+            raise StorageError(
+                f"approval {decision.approval_id!r} is already decided; a signed "
+                "decision is replayed to no effect"
+            )
+        challenge = self.connection.execute(
+            "SELECT " + ", ".join(_REVIEW_FIELDS) + f" FROM {_REVIEW_CHALLENGES} "
+            "WHERE workspace_id = ? AND approval_id = ?",
+            (self.workspace_id, decision.approval_id),
+        ).fetchone()
+        if challenge is None:
+            raise StorageError(
+                f"approval {decision.approval_id!r} has no registered review "
+                "challenge; an attested decision answers only a challenge Core made"
+            )
+        if decision.workspace_id != self.workspace_id:
+            raise StorageError("the attested decision names another workspace")
+        for name, expected in zip(_REVIEW_FIELDS, challenge, strict=True):
+            if getattr(decision, name) != expected:
+                raise StorageError(
+                    f"the attested decision's {name} is not the registered "
+                    f"challenge's for approval {decision.approval_id!r}"
+                )
+        if decision.trusted_presence_result not in _TRUSTED_PRESENCE_RESULTS:
+            raise StorageError("the attested decision carries no trusted presence")
+        decided_us = _instant_us(decision.decided_at)
+        verified_us = _instant_us(decision.verified_at or "")
+        registered_us = self.connection.execute(
+            f"SELECT registered_at_us FROM {_REVIEW_CHALLENGES} "
+            "WHERE workspace_id = ? AND approval_id = ?",
+            (self.workspace_id, decision.approval_id),
+        ).fetchone()[0]
+        if decided_us < registered_us:
+            # A decision signed before Core asked cannot answer that challenge.
+            raise StorageError(
+                f"the attested decision for approval {decision.approval_id!r} was "
+                "signed before its challenge was registered"
+            )
+        if (
+            stored.expires_at is None
+            or verified_us < decided_us
+            or verified_us >= _instant_us(stored.expires_at)
+        ):
+            # decided_at is signed; verified_at is the verifier's own clock, so together
+            # they prove the approval was unexpired when verified, not only when signed.
+            raise StorageError(
+                f"approval {decision.approval_id!r} had expired when it was verified"
+            )
+        self._require_action_review_open(decision.approval_id, decision.run_id or "")
+        self.connection.execute(
+            f"INSERT INTO {_REVIEW_CONSUMPTIONS} (workspace_id, approval_id, "
+            "effect_intent_id, broker_decision_id, nonce, requesting_session_id, "
+            "broker_session_id, decision, trusted_presence_result, decided_at_us, "
+            "verified_at_us) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.workspace_id,
+                decision.approval_id,
+                decision.effect_intent_id,
+                decision.broker_decision_id,
+                decision.nonce,
+                decision.requesting_session_id,
+                decision.broker_session_id,
+                decision.decision,
+                decision.trusted_presence_result,
+                decided_us,
+                verified_us,
+            ),
+        )
+
     def _record_broker_decision(self, decision: BrokerDecision) -> None:
         """Record what the native broker decided for one action approval (B1).
 
@@ -1184,6 +1384,12 @@ class RuntimeWriter:
         the action that approval is bound to -- the same intent, the same request
         digest and the same target -- or nothing is recorded: Chat showed that action,
         and an edit to it needs a fresh approval.
+
+        Where 0100's tables exist, an action approval is decided only by a decision
+        carrying the whole signed payload and the verifier's `verified_at`: every field
+        is compared with the registered challenge and the challenge is consumed, in this
+        same transaction, before the decision is appended, so a mismatch or any later
+        failure rolls back both. The minimal decision is for a pre-0100 schema alone.
         """
         stored = read_approval(
             self.connection,
@@ -1212,6 +1418,20 @@ class RuntimeWriter:
             raise StorageError(
                 f"approval {decision.approval_id!r} already has an action lifecycle "
                 "fact; a later broker decision cannot reopen it"
+            )
+        if _has_action_review(self.connection):
+            # Under 0100 every action decision answers a registered challenge; the
+            # minimal shape is only for a schema that predates the challenge tables.
+            if decision.nonce is None:
+                raise StorageError(
+                    f"approval {decision.approval_id!r}: this workspace requires a "
+                    "complete attested decision that answers a registered review "
+                    "challenge"
+                )
+            self._consume_action_review(decision, stored)
+        elif decision.nonce is not None:
+            raise StorageError(
+                "this workspace predates 0100 and cannot consume an attested decision"
             )
         self._record_approval_decision(
             replace(
@@ -2131,17 +2351,127 @@ class BrokerDecision:
     decided_by: str
     decided_at: str
     audit_reference: str
+    # The rest of the verified signed payload plus `verified_at`. A decision answering a
+    # registered review challenge carries all of it; one that carries none is the older
+    # minimal shape, accepted only on a schema that predates 0100.
+    target_revision: str | None = None
+    effect_fingerprint: str | None = None
+    workspace_id: str | None = None
+    run_id: str | None = None
+    attempt_id: str | None = None
+    destination_id: str | None = None
+    requesting_session_id: str | None = None
+    broker_session_id: str | None = None
+    nonce: str | None = None
+    trusted_presence_result: str | None = None
+    #: The instant the verifier ran (UTC `Z`). Not signed and not compared with the
+    #: challenge; it is the trusted record-time fact that the approval was unexpired.
+    verified_at: str | None = None
+    team_id: str | None = None
+    broker_bundle_id: str | None = None
+    broker_generation: str | None = None
+    protocol: str | None = None
+    algorithm: str | None = None
+
+    def __post_init__(self) -> None:
+        carried = [getattr(self, name) is not None for name in _ATTESTED_FIELDS]
+        if any(carried) and not all(carried):
+            raise StorageError(
+                "an attested broker decision carries every payload field"
+            )
+
+
+_ATTESTED_FIELDS: Final = (
+    "target_revision",
+    "effect_fingerprint",
+    "workspace_id",
+    "run_id",
+    "attempt_id",
+    "destination_id",
+    "requesting_session_id",
+    "broker_session_id",
+    "nonce",
+    "trusted_presence_result",
+    "verified_at",
+    "team_id",
+    "broker_bundle_id",
+    "broker_generation",
+    "protocol",
+    "algorithm",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerActionReviewChallenge:
+    """The closed review challenge Core registers before the native broker is asked.
+
+    Every field is a Core-owned fact fixed here and compared exactly with the signed
+    response: the approval and the intent, digest and target it is bound to, the
+    target revision and effect fingerprint the broker will show, the run and attempt,
+    the destination, the two sessions, the nonce and the frozen broker identity.
+    ``target_revision`` and ``effect_fingerprint`` are their own facts, not aliases of
+    the digest or the target. ``registered_at`` is an RFC 3339 UTC instant.
+    """
+
+    approval_id: str
+    effect_intent_id: str
+    request_digest: str
+    target_key: str
+    target_revision: str
+    effect_fingerprint: str
+    run_id: str
+    attempt_id: str
+    destination_id: str
+    requesting_session_id: str
+    broker_session_id: str
+    nonce: str
+    team_id: str
+    broker_bundle_id: str
+    broker_generation: str
+    registered_at: str
+    protocol: str = _REVIEW_PROTOCOL
+    algorithm: str = _REVIEW_ALGORITHM
+
+    def __post_init__(self) -> None:
+        for item in fields(self):
+            value = getattr(self, item.name)
+            if not isinstance(value, str) or not value:
+                raise StorageError(f"{item.name}: non-empty string required")
 
 
 class BrokerDecisionVerifier(Protocol):
     """Turns one broker attestation into the decision it attests, or raises.
 
     The seam the B1-0 gate fills: whatever proves an attestation came from the
-    qualified native broker (its signing identity and entitlement) lives behind it. No
-    production implementation exists, so no broker decision is recorded in production.
+    qualified native broker (its signing identity and entitlement) lives behind it. A
+    production adapter exists (`BrokerActionReviewVerifier`) but is deliberately
+    unwired and default-off, so no broker decision is recorded in production until a
+    later, explicitly approved step wires it in.
     """
 
     def verify(self, attestation: bytes) -> BrokerDecision: ...
+
+
+def register_broker_action_review_challenge(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    challenge: BrokerActionReviewChallenge,
+) -> None:
+    """Register one action approval's review challenge, in its own fenced transaction.
+
+    Validated against the approval, intent, run and attempt Core already stored, and
+    immutable from then on. Nothing is registered unless every check passes.
+    """
+    with runtime_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        writer.register_action_review_challenge(challenge)
 
 
 def record_broker_decision(
@@ -2939,6 +3269,17 @@ def _has_action_lifecycle(connection: sqlite3.Connection) -> bool:
     )
 
 
+def _has_action_review(connection: sqlite3.Connection) -> bool:
+    """Whether this workspace has 0100's review challenge and consumption tables."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (_REVIEW_CHALLENGES,),
+        ).fetchone()
+        is not None
+    )
+
+
 def _derived_action_id(kind: str, source_id: str) -> str:
     """A deterministic bounded settlement id for an immutable action event."""
     digest = sha256(f"{kind}:{source_id}".encode()).hexdigest()[:32]
@@ -3168,6 +3509,7 @@ def read_workspace_run_ids(
 
 __all__ = [
     "BlobAvailability",
+    "BrokerActionReviewChallenge",
     "BrokerDecision",
     "BrokerDecisionVerifier",
     "RunAdmission",
@@ -3217,6 +3559,7 @@ __all__ = [
     "record_broker_decision",
     "record_local_effect",
     "record_step_status",
+    "register_broker_action_review_challenge",
     "request_approval",
     "runtime_writer",
     "start_attempt",

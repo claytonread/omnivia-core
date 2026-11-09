@@ -29,8 +29,9 @@ from omnivia_core_runtime.service.broker_action_attestation import (
 from omnivia_core.contracts.v1.canonical_json import canonical_bytes
 
 NOW = datetime(2026, 11, 9, 12, 0, 0, tzinfo=UTC)
-DIGEST_A = hashlib.sha256(b"request").hexdigest()
+DIGEST_A = "sha256:" + hashlib.sha256(b"request").hexdigest()
 DIGEST_B = hashlib.sha256(b"effect").hexdigest()
+BARE_A = DIGEST_A.removeprefix("sha256:")
 
 
 def _key(label: bytes) -> ec.EllipticCurvePrivateKey:
@@ -144,6 +145,8 @@ def test_frozen_wire_contract() -> None:
     )
     assert action_review.ENVELOPE_FIELDS == ("payload", "signature")
     assert action_review.DECISIONS == ("approved", "denied")
+    assert action_review.TRUSTED_PRESENCE_RESULTS == ("present",)
+    assert len(DIGEST_A) == 71 and len(DIGEST_B) == 64
     assert set(_payload()) == set(PAYLOAD_FIELDS)
 
 
@@ -382,14 +385,47 @@ def test_instant_must_be_timezone_aware_rfc3339(instant: str) -> None:
         parse_action_review_envelope(_envelope(_payload(decided_at=instant)))
 
 
-@pytest.mark.parametrize("field", ["request_digest", "effect_fingerprint"])
 @pytest.mark.parametrize(
     "bad",
-    [DIGEST_A.upper(), DIGEST_A[:-1], DIGEST_A + "0", "g" * 64, "sha256:" + DIGEST_A],
+    [
+        BARE_A,  # the bare grammar belongs to the fingerprint only
+        DIGEST_A.upper(),
+        DIGEST_A[:-1],
+        DIGEST_A + "0",
+        "sha256:" + "g" * 64,
+        "SHA256:" + BARE_A,
+        "sha256:" + BARE_A.upper(),
+        "sha512:" + BARE_A,
+        " " + DIGEST_A,
+    ],
 )
-def test_invalid_digest_or_fingerprint_is_refused(field: str, bad: str) -> None:
-    with pytest.raises(BrokerEnvelopeError, match=f"{field}: lowercase 64-hex"):
-        parse_action_review_envelope(_envelope(_payload(**{field: bad})))
+def test_invalid_request_digest_is_refused(bad: str) -> None:
+    with pytest.raises(BrokerEnvelopeError, match="request_digest: sha256: plus"):
+        parse_action_review_envelope(_envelope(_payload(request_digest=bad)))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        DIGEST_B.upper(),
+        DIGEST_B[:-1],
+        DIGEST_B + "0",
+        "g" * 64,
+        "sha256:" + DIGEST_B,  # the prefixed grammar belongs to the request digest only
+    ],
+)
+def test_invalid_effect_fingerprint_is_refused(bad: str) -> None:
+    with pytest.raises(BrokerEnvelopeError, match="effect_fingerprint: lowercase"):
+        parse_action_review_envelope(_envelope(_payload(effect_fingerprint=bad)))
+
+
+@pytest.mark.parametrize("bad", ["absent", "failed", "Present", "unknown", " present"])
+@pytest.mark.parametrize("decision", ["approved", "denied"])
+def test_trusted_presence_is_a_closed_vocabulary(bad: str, decision: str) -> None:
+    raw = _envelope(_payload(decision=decision, trusted_presence_result=bad))
+    with pytest.raises(BrokerEnvelopeError, match="trusted_presence_result"):
+        parse_action_review_envelope(raw)
+    assert _refused(raw) == "envelope_invalid"
 
 
 @pytest.mark.parametrize("bad", ["Approved", "approve", "deny", "pending", " approved"])

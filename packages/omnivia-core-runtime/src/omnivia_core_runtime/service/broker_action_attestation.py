@@ -5,15 +5,18 @@ SubjectPublicKeyInfo DER trust anchor and checks every configured binding and
 the clock window before returning a typed value. The envelope schema is closed,
 so a response cannot carry a key; none is ever read from it.
 
-Deliberately pure and unwired: no replay persistence, no storage, no caller in
-production composition. Replay protection on ``nonce`` / ``broker_decision_id``
-is a later checkpoint and this module must not be treated as activatable alone.
+`verify_broker_action_review` is pure: no storage and no replay state.
+`BrokerActionReviewVerifier` adapts it to the storage `BrokerDecisionVerifier` seam; the
+registered challenge comparison and replay consumption happen later, inside
+`record_broker_decision`'s transaction. Unwired: no caller in production composition,
+and this module must not be treated as activatable alone.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -35,6 +38,7 @@ from omnivia_core_runtime.contracts.broker.v1.action_review import (
     BrokerEnvelopeError,
     parse_action_review_envelope,
 )
+from omnivia_core_runtime.storage.agent_runtime import BrokerDecision
 
 
 class BrokerAttestationRefused(ValueError):
@@ -144,3 +148,56 @@ def verify_broker_action_review(
     if decided > now + config.max_future_skew:
         raise BrokerAttestationRefused("decision_in_future")
     return VerifiedBrokerActionReview(payload, signed, envelope.signature)
+
+
+class BrokerActionReviewVerifier:
+    """Production `BrokerDecisionVerifier`: the pure verifier plus a supplied clock.
+
+    The trust anchor is the configured key alone; a response never supplies one. Every
+    signed payload field is carried into the `BrokerDecision` so storage can compare it
+    with the registered challenge. `decided_by` names the attested broker identity (the
+    payload carries no human principal), and ``denied`` maps to the approval
+    vocabulary's ``rejected``.
+    """
+
+    def __init__(
+        self, config: BrokerAttestationConfig, clock: Callable[[], datetime]
+    ) -> None:
+        self._config = config
+        self._clock = clock
+
+    def verify(self, attestation: bytes) -> BrokerDecision:
+        # One reading of the clock: the same instant checks staleness and is carried as
+        # `verified_at`, so storage can prove the approval was unexpired at this moment.
+        now = self._clock()
+        p = verify_broker_action_review(attestation, self._config, now=now).payload
+        return BrokerDecision(
+            broker_decision_id=p.broker_decision_id,
+            approval_id=p.approval_id,
+            effect_intent_id=p.effect_intent_id,
+            request_digest=p.request_digest,
+            target_key=p.target_key,
+            decision="approved" if p.decision == "approved" else "rejected",
+            decided_by=f"broker:{p.team_id}:{p.broker_bundle_id}",
+            # The approval contract spells instants as UTC `Z`; the same instant.
+            decided_at=p.decided_at_instant.astimezone(UTC).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            ),
+            audit_reference=p.audit_reference,
+            target_revision=p.target_revision,
+            effect_fingerprint=p.effect_fingerprint,
+            workspace_id=p.workspace_id,
+            run_id=p.run_id,
+            attempt_id=p.attempt_id,
+            destination_id=p.destination_id,
+            requesting_session_id=p.requesting_session_id,
+            broker_session_id=p.broker_session_id,
+            nonce=p.nonce,
+            trusted_presence_result=p.trusted_presence_result,
+            verified_at=now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            team_id=p.team_id,
+            broker_bundle_id=p.broker_bundle_id,
+            broker_generation=p.broker_generation,
+            protocol=p.protocol,
+            algorithm=p.algorithm,
+        )

@@ -191,6 +191,7 @@ def test_foreign_action_identity_cannot_inhibit_this_action(
 
 
 def test_denial_and_not_committed_roll_back_together(action: m1.Owned) -> None:
+    a.register_challenge(action)  # 0100 admits a challenge only before any settlement
     with a.l2a.writer(action) as writer:
         writer.settle_effect_not_issued(
             effect_intent_id=a.iid(1),

@@ -25,6 +25,9 @@ from omnivia_core.contracts.v1.canonical_json import (
 PROTOCOL = "omnivia.b1.action-review.v1"
 ALGORITHM = "ecdsa-p256-sha256-der"
 DECISIONS = ("approved", "denied")
+#: The one presence result either decision may carry: the broker attests a trusted
+#: presence check succeeded before it signed. Anything else is refused, not judged.
+TRUSTED_PRESENCE_RESULTS = ("present",)
 ENVELOPE_FIELDS = ("payload", "signature")
 PAYLOAD_FIELDS = (
     "broker_decision_id",
@@ -51,8 +54,8 @@ PAYLOAD_FIELDS = (
     "protocol",
     "algorithm",
 )
-_DIGEST_FIELDS = ("request_digest", "effect_fingerprint")
 _HEX = frozenset("0123456789abcdef")
+_CHECKSUM_PREFIX = "sha256:"
 _RFC3339 = re.compile(
     r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})"
 )
@@ -106,12 +109,23 @@ class ActionReviewPayload:
             value = getattr(self, name)
             if not isinstance(value, str) or not value:
                 raise BrokerEnvelopeError(f"{name}: non-empty string required")
-        for name in _DIGEST_FIELDS:
-            value = getattr(self, name)
-            if len(value) != 64 or not _HEX.issuperset(value):
-                raise BrokerEnvelopeError(f"{name}: lowercase 64-hex required")
+        # Core's canonical checksum grammar for the request; the fingerprint is bare.
+        digest = self.request_digest
+        if (
+            len(digest) != len(_CHECKSUM_PREFIX) + 64
+            or not digest.startswith(_CHECKSUM_PREFIX)
+            or not _HEX.issuperset(digest[len(_CHECKSUM_PREFIX) :])
+        ):
+            raise BrokerEnvelopeError(
+                "request_digest: sha256: plus lowercase 64-hex required"
+            )
+        fingerprint = self.effect_fingerprint
+        if len(fingerprint) != 64 or not _HEX.issuperset(fingerprint):
+            raise BrokerEnvelopeError("effect_fingerprint: lowercase 64-hex required")
         if self.decision not in DECISIONS:
             raise BrokerEnvelopeError("decision: must be approved or denied")
+        if self.trusted_presence_result not in TRUSTED_PRESENCE_RESULTS:
+            raise BrokerEnvelopeError("trusted_presence_result: must be present")
         parse_instant(self.decided_at)
 
     @property
