@@ -39,8 +39,10 @@ from omnivia_core_runtime.service.capability_gateway import (
     RuntimeAuthority,
     authorize_invocation,
 )
-from omnivia_core_runtime.service.effect_reconciliation import read_action_effect_state
-from omnivia_core_runtime.service.material_dispatch_safety import EFFECT_PREDECLARED
+from omnivia_core_runtime.service.effect_reconciliation import (
+    ACTION_EFFECT_SETTLED_NOT_APPLIED,
+    read_action_effect_state,
+)
 from omnivia_core_runtime.storage.agent_runtime import (
     BrokerDecision,
     read_approval,
@@ -205,7 +207,6 @@ def count(holder: m1.Owned, table: str) -> int:
 def test_0092_is_applied_and_recorded_exactly(owned: m1.Owned) -> None:
     found = [m for m in load_migrations() if m.version == MIGRATION_VERSION]
     assert [m.name for m in found] == [MIGRATION_NAME]
-    assert [m.version for m in load_migrations()][-1] == MIGRATION_VERSION
     assert applied_migrations(owned.connection)[MIGRATION_VERSION] == found[0].checksum
 
 
@@ -467,6 +468,7 @@ def test_a_new_approval_waits_while_the_same_effect_is_issued_unknown(
     seeded: m1.Owned,
 ) -> None:
     ask(seeded)
+    broker_decides(seeded, broker_decision())
     l2a.issue(seeded, 1)
     with pytest.raises(StorageError, match="unresolved or branched"):
         second_ask(seeded)
@@ -480,6 +482,7 @@ def test_a_new_approval_is_admitted_once_the_same_effect_settles(
     if settle == "declined":
         l2a.decline(seeded, 1)
     else:
+        broker_decides(seeded, broker_decision())
         l2a.issue(seeded, 1)
         l2a.retain(seeded, 1)
         l2a.link(seeded, 1)
@@ -688,7 +691,7 @@ def test_approved_through_the_broker_the_stored_records_authorize_that_intent(
     assert invocation.approval_id == "apr-0001"  # type: ignore[attr-defined]
 
 
-def test_a_denial_authorizes_nothing_and_leaves_the_intent_untouched(
+def test_a_denial_authorizes_nothing_and_settles_the_intent_not_committed(
     seeded: m1.Owned,
 ) -> None:
     ask(seeded)
@@ -699,7 +702,7 @@ def test_a_denial_authorizes_nothing_and_leaves_the_intent_untouched(
         read_action_effect_state(
             seeded.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(1)
         )
-        == EFFECT_PREDECLARED
+        == ACTION_EFFECT_SETTLED_NOT_APPLIED
     )
 
 
@@ -955,7 +958,8 @@ def test_a_populated_0091_workspace_reaches_0092_with_every_prior_fact_intact(
     assert legacy_intents == {1: l2a.intent(1), 3: l2a.intent(3)}
     assert legacy_approval == r203.decided(decision="rejected")
 
-    applied = [m.version for m in t34.apply_remaining_migrations(path)]
+    with m1.migration_catalogue_through(MIGRATION_VERSION):
+        applied = [m.version for m in t34.apply_remaining_migrations(path)]
     assert applied == [MIGRATION_VERSION]
 
     (migration,) = [m for m in load_migrations() if m.version == MIGRATION_VERSION]
@@ -980,7 +984,9 @@ def test_a_populated_0091_workspace_reaches_0092_with_every_prior_fact_intact(
     )
     assert entry["sha256"] == migration.checksum
 
-    with closing(open_database(path, OpenMode.EPHEMERAL)) as upgraded:
+    with m1.migration_catalogue_through(MIGRATION_VERSION), closing(
+        open_database(path, OpenMode.EPHEMERAL)
+    ) as upgraded:
         assert applied_migrations(upgraded)[MIGRATION_VERSION] == migration.checksum
         after = capture_inventory(upgraded)
         ledger = {"omnivia_migration_attempts", "omnivia_schema_migrations"}

@@ -156,6 +156,7 @@ _STEP_STATUS_WAITING: Final = "waiting"
 #: `unknown` written before dispatch) and committed from a retained receipt.
 _REASON_EFFECT_ISSUED: Final = "effect.issued"
 _REASON_RECEIPT_OBSERVED: Final = "effect.receipt_observed"
+_REASON_ACTION_DENIED: Final = "action.denied"
 _ATTEMPT_STATUS_FAILED: Final = "failed"
 
 #: The correlation kind a canonical run's durable job is recorded under. Correlation
@@ -179,6 +180,7 @@ _BUDGET_SNAPSHOT_COLUMNS: Final = (
 
 #: 0092's table of the resolved target an action intent declares. Absent before 0092.
 _INTENT_TARGETS: Final = "omnivia_runtime_effect_intent_targets"
+_ACTION_LIFECYCLE: Final = "omnivia_runtime_action_lifecycle"
 
 _CAPABILITY_GRANT_COLUMNS: Final = (
     "capability_grant_id, run_id, policy_snapshot_id, granted_at_us, grant_json, "
@@ -1202,6 +1204,15 @@ class RuntimeWriter:
                 f"the broker decided an action other than the one approval "
                 f"{decision.approval_id!r} is bound to; an edit needs a fresh approval"
             )
+        if _has_action_lifecycle(self.connection) and self._exists(
+            f"SELECT 1 FROM {_ACTION_LIFECYCLE} "
+            "WHERE workspace_id = ? AND approval_id = ?",
+            (self.workspace_id, decision.approval_id),
+        ):
+            raise StorageError(
+                f"approval {decision.approval_id!r} already has an action lifecycle "
+                "fact; a later broker decision cannot reopen it"
+            )
         self._record_approval_decision(
             replace(
                 stored,
@@ -1212,6 +1223,16 @@ class RuntimeWriter:
                 broker_decision_id=decision.broker_decision_id,
             )
         )
+        if decision.decision == "rejected":
+            self.settle_effect_not_issued(
+                effect_intent_id=decision.effect_intent_id,
+                effect_settlement_id=_derived_action_id(
+                    "denied", decision.broker_decision_id
+                ),
+                settled_at_us=_instant_us(decision.decided_at),
+                reason=_REASON_ACTION_DENIED,
+                audit_ref=decision.audit_reference,
+            )
 
     def issue_capability_grant(self, grant: CapabilityGrant) -> None:
         """Issue one capability to one run, backed by the policy in force right now.
@@ -1354,6 +1375,35 @@ class RuntimeWriter:
             raise StorageError(
                 f"effect intent {effect_intent_id!r} is not declared in this workspace"
             )
+        if _has_action_lifecycle(self.connection):
+            action = self.connection.execute(
+                "SELECT a.approval_id, a.expires_at_us, d.decision, l.lifecycle_kind "
+                "FROM omnivia_runtime_approval_intents b "
+                "JOIN omnivia_runtime_approvals a "
+                "ON a.workspace_id = b.workspace_id AND a.approval_id = b.approval_id "
+                "LEFT JOIN omnivia_runtime_approval_decisions d "
+                "ON d.workspace_id = b.workspace_id AND d.approval_id = b.approval_id "
+                f"LEFT JOIN {_ACTION_LIFECYCLE} l "
+                "ON l.workspace_id = b.workspace_id AND l.approval_id = b.approval_id "
+                "WHERE b.workspace_id = ? AND b.effect_intent_id = ?",
+                (self.workspace_id, effect_intent_id),
+            ).fetchone()
+            if action is not None:
+                if action[2] != "approved":
+                    raise StorageError(
+                        f"action approval {action[0]!r} is not approved; its effect "
+                        "cannot be issued"
+                    )
+                if action[1] is None or int(action[1]) <= issued_at_us:
+                    raise StorageError(
+                        f"action approval {action[0]!r} has expired; its effect cannot "
+                        "be issued"
+                    )
+                if action[3] is not None:
+                    raise StorageError(
+                        f"action approval {action[0]!r} has lifecycle "
+                        f"{action[3]!r}; its effect cannot be issued"
+                    )
         if self._exists(
             "SELECT 1 FROM omnivia_runtime_attempt_outcomes "
             "WHERE workspace_id = ? AND attempt_id = ?",
@@ -2876,6 +2926,23 @@ def _declares_intent_targets(connection: sqlite3.Connection) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def _has_action_lifecycle(connection: sqlite3.Connection) -> bool:
+    """Whether this workspace has 0099's durable action-lifecycle table."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (_ACTION_LIFECYCLE,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _derived_action_id(kind: str, source_id: str) -> str:
+    """A deterministic bounded settlement id for an immutable action event."""
+    digest = sha256(f"{kind}:{source_id}".encode()).hexdigest()[:32]
+    return f"action-{kind}-{digest}"
 
 
 @dataclass(frozen=True, slots=True)
