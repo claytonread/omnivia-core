@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,8 +18,10 @@ from omnivia_core_runtime.contracts.broker.v1.action_review import (
     ALGORITHM,
     PAYLOAD_FIELDS,
     PROTOCOL,
+    ActionReviewPayload,
     BrokerEnvelopeError,
     parse_action_review_envelope,
+    parse_instant,
 )
 from omnivia_core_runtime.service.broker_action_attestation import (
     BrokerAttestationConfig,
@@ -439,3 +442,122 @@ def test_naive_now_is_a_caller_error() -> None:
         verify_broker_action_review(
             _envelope(), _config(), now=NOW.replace(tzinfo=None)
         )
+
+
+# Cross-repository canonical fixture (Platform e07e0de1). The checked-in copy is
+# byte-pinned; any drift from Platform must change this hash in the same commit.
+FIXTURE_PATH = (
+    Path(__file__).resolve().parents[5]
+    / "contracts/broker/v1/fixtures/broker-action-review-v1.canonical-fixture.json"
+)
+FIXTURE_SHA256 = "f91b300f995328e80cf49f45d882f776a140995129c0a22c3c9b3d7a990c674f"
+FIXTURE_BYTES = FIXTURE_PATH.read_bytes()
+FIXTURE: dict[str, Any] = json.loads(FIXTURE_BYTES)
+HOSTILE = FIXTURE["hostile"]
+
+
+def _hostile_payload(case: dict[str, Any]) -> dict[str, Any]:
+    payload = dict(FIXTURE["valid"]["payload"])
+    for name in case.get("remove", []):
+        del payload[name]
+    payload.update(case.get("set", {}))
+    return payload
+
+
+def test_fixture_file_is_byte_pinned() -> None:
+    assert hashlib.sha256(FIXTURE_BYTES).hexdigest() == FIXTURE_SHA256
+
+
+def test_fixture_constants_match_core_contract() -> None:
+    constants = FIXTURE["constants"]
+    assert constants["protocol"] == PROTOCOL
+    assert constants["algorithm"] == ALGORITHM
+    assert tuple(constants["decisions"]) == action_review.DECISIONS
+    assert (
+        tuple(constants["trustedPresenceResults"])
+        == action_review.TRUSTED_PRESENCE_RESULTS
+    )
+    assert tuple(constants["envelopeFields"]) == action_review.ENVELOPE_FIELDS
+    assert tuple(constants["payloadFields"]) == PAYLOAD_FIELDS
+    assert len(PAYLOAD_FIELDS) == 23 and len(set(PAYLOAD_FIELDS)) == 23
+    assert list(FIXTURE["valid"]["payload"]) == list(PAYLOAD_FIELDS)
+
+
+def test_fixture_valid_payload_canonical_encoding() -> None:
+    valid = FIXTURE["valid"]
+    payload = ActionReviewPayload(**valid["payload"])
+    signed = payload.signed_bytes()
+    assert signed == valid["canonicalPayload"].encode("utf-8")
+    assert signed.hex() == valid["canonicalPayloadUtf8Hex"]
+    assert hashlib.sha256(signed).hexdigest() == valid["canonicalPayloadSha256"]
+    assert signed == canonical_bytes(valid["payload"])
+    # The same bytes round-trip through the full envelope parser and verifier.
+    raw = _envelope(valid["payload"])
+    verified = verify_broker_action_review(
+        raw, _config(), now=datetime(2026, 11, 9, 12, 0, 0, tzinfo=UTC)
+    )
+    assert verified.signed_bytes == signed
+    assert verified.payload.to_wire() == valid["payload"]
+
+
+@pytest.mark.parametrize("instant", FIXTURE["decidedAt"]["accepted"])
+def test_fixture_decided_at_accepted(instant: str) -> None:
+    assert parse_instant(instant).tzinfo is not None
+    payload = _payload(decided_at=instant)
+    parsed = parse_action_review_envelope(_envelope(payload))
+    assert parsed.payload.decided_at == instant
+
+
+@pytest.mark.parametrize("instant", FIXTURE["decidedAt"]["refused"])
+def test_fixture_decided_at_refused(instant: str) -> None:
+    with pytest.raises(BrokerEnvelopeError):
+        parse_instant(instant)
+    with pytest.raises(BrokerEnvelopeError, match="^decided_at"):
+        parse_action_review_envelope(_envelope(_payload(decided_at=instant)))
+
+
+@pytest.mark.parametrize(
+    "case", [c for c in HOSTILE if c["coreStage"] == "parse"], ids=lambda c: c["name"]
+)
+def test_fixture_hostile_parse_cases_are_refused_at_the_recorded_boundary(
+    case: dict[str, Any],
+) -> None:
+    raw = _envelope(_hostile_payload(case))
+    with pytest.raises(BrokerEnvelopeError) as caught:
+        parse_action_review_envelope(raw)
+    assert str(caught.value).startswith(f"{case['refused']}:")
+    assert _refused(raw) == "envelope_invalid"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [c for c in HOSTILE if c["coreStage"] == "verifier"],
+    ids=lambda c: c["name"],
+)
+def test_fixture_hostile_verifier_cases_parse_then_are_refused_by_constants(
+    case: dict[str, Any],
+) -> None:
+    raw = _envelope(_hostile_payload(case))
+    parse_action_review_envelope(raw)
+    assert _refused(raw) == f"{case['refused']}_mismatch"
+
+
+def test_fixture_hostile_cases_cover_only_known_stages() -> None:
+    assert {c["coreStage"] for c in HOSTILE} == {"parse", "verifier"}
+    assert len({c["name"] for c in HOSTILE}) == len(HOSTILE)
+
+
+def test_no_response_supplied_key_field_enters_the_closed_shape() -> None:
+    key_cases = [
+        c
+        for c in HOSTILE
+        if c["name"] in {"unknown_field_public_key", "unknown_field_publicKey"}
+    ]
+    assert len(key_cases) == 2
+    for case in key_cases:
+        (name,) = case["set"]
+        assert name not in PAYLOAD_FIELDS and name not in action_review.ENVELOPE_FIELDS
+        with pytest.raises(BrokerEnvelopeError, match="payload: unknown keys"):
+            parse_action_review_envelope(_envelope(_hostile_payload(case)))
+        with pytest.raises(BrokerEnvelopeError, match="envelope: unknown keys"):
+            parse_action_review_envelope(_envelope(**{name: "x"}))
