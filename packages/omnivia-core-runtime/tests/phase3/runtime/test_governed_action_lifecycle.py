@@ -127,6 +127,7 @@ def test_issue_before_cancellation_retains_unknown_and_receipt_can_settle(
     action: m1.Owned,
 ) -> None:
     approve(action)
+    a.allow_dispatch(action)
     issue(action)
     record = service(action).record(command(), core_now_us=a.BASE_US + 3 * MS)
     assert record.disposition == "requested_after_issue"
@@ -184,6 +185,7 @@ def test_foreign_action_identity_cannot_inhibit_this_action(
     with pytest.raises(StorageError):
         service(action).record(command("revoked", **overrides), core_now_us=a.BASE_US + 3 * MS)
     assert rows(action) == []
+    a.allow_dispatch(action)
     issue(action)
     assert read_effect_head(
         action.connection, workspace_id=a.WORKSPACE_ID, effect_intent_id=a.iid(1)

@@ -120,6 +120,39 @@ def declare(holder: m1.Owned, n: int, target: str = TARGET) -> None:
     l2a.declare(holder, n, target_key=target)
 
 
+def allow_dispatch(holder: m1.Owned) -> None:
+    """Append approval 1's allowed dispatch audit row, which 0101 requires before its issue."""
+    with guarded(holder):
+        l2a.insert(
+            holder,
+            "omnivia_runtime_action_dispatch_audit",
+            {
+                "workspace_id": WORKSPACE_ID,
+                "audit_event_id": "test-allow-1",
+                "allowed": 1,
+                "reason": "current_permission_allows_dispatch",
+                "transport_kind": "authenticated_local_ipc",
+                "process_id": "process-1",
+                "worker_id": "worker-1",
+                "tenant_id": "tenant-1",
+                "project_id": "project-1",
+                "run_id": RUN_ID,
+                "attempt_id": m18.ATTEMPT_ID,
+                "capability_id": "memory.read",
+                "binding_id": "binding-1",
+                "approval_id": "apr-0001",
+                "effect_intent_id": iid(1),
+                "request_digest": DIGEST,
+                "target_key": TARGET,
+                "effect_kind": "memory.write",
+                "destination_origin": "https://api.example.com",
+                "decision_id": "broker-0001",
+                "permission_revision": "perm-1",
+                "recorded_at_us": BASE_US + 10_000,
+            },
+        )
+
+
 def wait_id(n: int) -> str:
     return m18.WAIT_ID if n == 1 else f"wait-{n:04d}"
 
@@ -611,6 +644,7 @@ def test_a_new_approval_waits_while_the_same_effect_is_issued_unknown(
 ) -> None:
     ask(seeded)
     broker_decides(seeded, broker_decision())
+    allow_dispatch(seeded)
     l2a.issue(seeded, 1)
     with pytest.raises(StorageError, match="unresolved or branched"):
         second_ask(seeded)
@@ -625,6 +659,7 @@ def test_a_new_approval_is_admitted_once_the_same_effect_settles(
         l2a.decline(seeded, 1)
     else:
         broker_decides(seeded, broker_decision())
+        allow_dispatch(seeded)
         l2a.issue(seeded, 1)
         l2a.retain(seeded, 1)
         l2a.link(seeded, 1)
