@@ -497,3 +497,60 @@ def test_a_branched_effect_head_is_not_projected_as_unknown(
         project_governed_action(
             owned.connection, workspace_id=a.WORKSPACE_ID, approval_id="apr-0001"
         )
+
+
+# --- one read boundary -----------------------------------------------------------------
+
+
+def _record_in_transaction(
+    monkeypatch: pytest.MonkeyPatch, seen: list[bool], names: tuple[str, ...]
+) -> None:
+    for name in names:
+        real = getattr(settlement_module, name)
+
+        def spy(*args: Any, _real: Any = real, **kwargs: Any) -> Any:
+            seen.append(args[0].in_transaction)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(settlement_module, name, spy)
+
+
+READS = ("read_approval", "read_action_lifecycle", "read_effect_head")
+
+
+def test_projection_reads_share_one_transaction_it_opens_and_commits(
+    owned: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    issue(owned)
+    seen: list[bool] = []
+    _record_in_transaction(monkeypatch, seen, READS)
+    assert not owned.connection.in_transaction
+    projection(owned)
+    assert seen == [True, True, True]
+    assert not owned.connection.in_transaction
+
+
+def test_a_caller_owned_transaction_is_left_open(owned: m1.Owned) -> None:
+    issue(owned)
+    owned.connection.execute("BEGIN")
+    assert projection(owned)["outcome"] == "outcome_unknown"
+    assert owned.connection.in_transaction
+
+
+def test_a_failure_rolls_back_only_a_transaction_the_projection_opened(
+    owned: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    issue(owned)
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(settlement_module, "read_effect_head", boom)
+    with pytest.raises(KeyboardInterrupt):
+        projection(owned)
+    assert not owned.connection.in_transaction
+
+    owned.connection.execute("BEGIN")
+    with pytest.raises(KeyboardInterrupt):
+        projection(owned)
+    assert owned.connection.in_transaction

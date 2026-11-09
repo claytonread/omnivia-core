@@ -482,7 +482,27 @@ def project_governed_action(
 
     Review state comes from the approval's decision; the outcome comes from the effect
     head alone, so neither approval nor a lifecycle request ever reads as terminal.
+
+    Every read happens in one SQLite snapshot: a transaction opened here is committed or
+    rolled back here; one the caller already owns is left untouched.
     """
+    owns_transaction = not connection.in_transaction
+    if owns_transaction:
+        connection.execute("BEGIN")
+    try:
+        projection = _project(connection, workspace_id, approval_id)
+    except BaseException:
+        if owns_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    if owns_transaction:
+        connection.execute("COMMIT")
+    return projection
+
+
+def _project(
+    connection: sqlite3.Connection, workspace_id: str, approval_id: str
+) -> ActionProjection | None:
     approval = read_approval(connection, workspace_id=workspace_id, approval_id=approval_id)
     if (
         approval is None
