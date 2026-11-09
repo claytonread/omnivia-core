@@ -920,6 +920,17 @@
       "sha256": "b8321d62aff2dc5e9af5d68b0cab14dda13fba4ef6f65c3dba1f1a521a0aab6d",
       "introduced_commit": "446d81cab886765659598179bc4e294fe65a6097",
       "accepted_commit": null
+    },
+    {
+      "number": 101,
+      "filename": "0101_runtime_action_dispatch_audit.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 100,
+      "sha256": "3d94876fa4a93bff149666a33d926ede4b4a44b5eafce6b0474ba51868b3142b",
+      "introduced_commit": "488682eee576c3dacb14ee1ce929a593d1af2b51",
+      "accepted_commit": null
     }
   ]
 }
