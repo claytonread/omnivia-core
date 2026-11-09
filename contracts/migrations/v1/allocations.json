@@ -909,6 +909,17 @@
       "sha256": "ff67408c11c13ff66b17ad56791ac7e682e4679c424b62bef9a792b87d26f1a1",
       "introduced_commit": "827f6daa2566986c26b47c8098405e68566877fb",
       "accepted_commit": null
+    },
+    {
+      "number": 100,
+      "filename": "0100_runtime_broker_action_attestations.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 99,
+      "sha256": "b8321d62aff2dc5e9af5d68b0cab14dda13fba4ef6f65c3dba1f1a521a0aab6d",
+      "introduced_commit": "446d81cab886765659598179bc4e294fe65a6097",
+      "accepted_commit": null
     }
   ]
 }

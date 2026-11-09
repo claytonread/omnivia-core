@@ -211,6 +211,7 @@ EXPECTED_ALLOCATION = (
     (97, "0097_chat_b2_admitted_input_qualifications.sql", "Chat", "candidate"),
     (98, "0098_chat_b2_run_deadline_expiries.sql", "Chat", "candidate"),
     (99, "0099_runtime_action_lifecycle.sql", "Agent Runtime", "candidate"),
+    (100, "0100_runtime_broker_action_attestations.sql", "Agent Runtime", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
@@ -328,6 +329,8 @@ CANDIDATE_INTRODUCED_COMMITS = {
     97: "79654d1dc4eb92978e3c567141414e50ce42d994",
     # 0098 records the start of truthful local handling at B2's durable deadline.
     98: "169c029bf85067d5577c84d3fa603c1eba335c5a",
+    # 0100 binds native broker action attestations to the exact action.
+    100: "446d81cab886765659598179bc4e294fe65a6097",
 }
 
 # The Agent Runtime lane's three introducing commits, each preserved as a
