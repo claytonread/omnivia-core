@@ -213,6 +213,7 @@ EXPECTED_ALLOCATION = (
     (99, "0099_runtime_action_lifecycle.sql", "Agent Runtime", "candidate"),
     (100, "0100_runtime_broker_action_attestations.sql", "Agent Runtime", "candidate"),
     (101, "0101_runtime_action_dispatch_audit.sql", "Agent Runtime", "candidate"),
+    (102, "0102_runtime_local_effect_and_task_record.sql", "Agent Runtime", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
@@ -334,6 +335,8 @@ CANDIDATE_INTRODUCED_COMMITS = {
     100: "446d81cab886765659598179bc4e294fe65a6097",
     # 0101 audits the governed action dispatch authorization.
     101: "488682eee576c3dacb14ee1ce929a593d1af2b51",
+    # 0102 declares the two intent settlement paths and the Core-local task record.
+    102: "af65bb0e769004a4ad244894dec33f1ceaddd261",
 }
 
 # The Agent Runtime lane's three introducing commits, each preserved as a

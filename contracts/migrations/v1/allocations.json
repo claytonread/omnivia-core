@@ -931,6 +931,17 @@
       "sha256": "3d94876fa4a93bff149666a33d926ede4b4a44b5eafce6b0474ba51868b3142b",
       "introduced_commit": "488682eee576c3dacb14ee1ce929a593d1af2b51",
       "accepted_commit": null
+    },
+    {
+      "number": 102,
+      "filename": "0102_runtime_local_effect_and_task_record.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 101,
+      "sha256": "587741fa460d41b96e383a62a4d4f9810250e294ab6269e7948d5f6a030922b0",
+      "introduced_commit": "af65bb0e769004a4ad244894dec33f1ceaddd261",
+      "accepted_commit": null
     }
   ]
 }
