@@ -322,8 +322,9 @@ CANDIDATE_INTRODUCED_COMMITS = {
     95: "af6377a6245b6595145a4755657fc046a343f15b",
     # 0096 accounts generated text and tool arguments at the persistence boundary.
     96: "0412704d619a68eb7fb1c9b425ec15cce39bfe2b",
-    # 0097 maps one workspace-scoped artifact reference and its revisions to 0019 rows.
-    97: "bcf28f559a050382977ccc466f9b23e4ebf5982d",
+    # 0097 maps one workspace-scoped artifact reference and its revisions to 0019 rows;
+    # repinned to the title-unsafe-set repair ff3fe9b9, which is where its content lives.
+    97: "ff3fe9b91960f9ba92f73ef0b6afa61d6bd8df2e",
 }
 
 # The Agent Runtime lane's three introducing commits, each preserved as a
