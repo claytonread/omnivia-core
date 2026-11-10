@@ -876,6 +876,17 @@
       "sha256": "bf52c07b49e08536539aefa967460a18e06ec333c1c84994081de962452d0047",
       "introduced_commit": "0412704d619a68eb7fb1c9b425ec15cce39bfe2b",
       "accepted_commit": null
+    },
+    {
+      "number": 97,
+      "filename": "0097_chat_artifact_references.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 96,
+      "sha256": "aa28f7e8f31481f11aab251220ddfb5f80d1142cee710bba34ce02aa778b2682",
+      "introduced_commit": "bcf28f559a050382977ccc466f9b23e4ebf5982d",
+      "accepted_commit": null
     }
   ]
 }

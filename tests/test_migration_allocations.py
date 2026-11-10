@@ -208,6 +208,7 @@ EXPECTED_ALLOCATION = (
     (94, "0094_chat_provider_token_reservations.sql", "Chat", "candidate"),
     (95, "0095_chat_b2_run_dispatch_reservations.sql", "Chat", "candidate"),
     (96, "0096_chat_b2_generated_content_observations.sql", "Chat", "candidate"),
+    (97, "0097_chat_artifact_references.sql", "Chat", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
@@ -321,6 +322,8 @@ CANDIDATE_INTRODUCED_COMMITS = {
     95: "af6377a6245b6595145a4755657fc046a343f15b",
     # 0096 accounts generated text and tool arguments at the persistence boundary.
     96: "0412704d619a68eb7fb1c9b425ec15cce39bfe2b",
+    # 0097 maps one workspace-scoped artifact reference and its revisions to 0019 rows.
+    97: "bcf28f559a050382977ccc466f9b23e4ebf5982d",
 }
 
 # The Agent Runtime lane's three introducing commits, each preserved as a
