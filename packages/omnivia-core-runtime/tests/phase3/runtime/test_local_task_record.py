@@ -95,6 +95,7 @@ LIFECYCLE = "omnivia_runtime_action_lifecycle"
 INTENTS = "omnivia_runtime_effect_intents"
 
 ISSUE_RULE = "issued only after its allowed dispatch audit"
+RAW_DIGEST = "sha256:" + "a" * 64
 
 PAYLOAD: dict[str, Any] = {
     "title": "Plan the launch",
@@ -354,13 +355,47 @@ def raw_task_row(**overrides: Any) -> dict[str, Any]:
     return values
 
 
+def raw_receipt_row(**overrides: Any) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        "workspace_id": WORKSPACE_ID,
+        "effect_receipt_id": "raw-receipt-0001",
+        "run_id": RUN_ID,
+        "effect_intent_id": l2a.iid(1),
+        "observed_at_us": NOW_US,
+        "response_digest": "sha256:" + "c" * 64,
+        "external_reference_json": None,
+        "external_reference_digest": None,
+        "external_reference_byte_length": None,
+    }
+    values.update(overrides)
+    return values
+
+
+def raw_committed_row(**overrides: Any) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        "workspace_id": WORKSPACE_ID,
+        "effect_settlement_id": "raw-commit-0001",
+        "run_id": RUN_ID,
+        "effect_intent_id": l2a.iid(1),
+        "outcome": "committed",
+        "effect_receipt_id": "raw-receipt-0001",
+        "settled_at_us": NOW_US,
+        "reason": "effect.receipt_observed",
+        "audit_ref": AUDIT_REF,
+    }
+    values.update(overrides)
+    return values
+
+
 def raw_local_intent(
     holder: m1.Owned, n: int = 1, effect_kind: str = "memory.write"
 ) -> None:
     """A local-path intent written by raw guarded SQL, bypassing the dedicated declarer.
 
     Used only to prove the issue trigger's allowlist refuses the local path outside
-    `task.create`; no production path can create this state.
+    `task.create`; no production path can create this state. Its target is the fixed
+    destination token so it can also be approval-bound when a test needs to pass the
+    0103 approval guard and reach the allowlist refusal.
     """
     with a.guarded(holder):
         a.l2a.insert(
@@ -376,9 +411,18 @@ def raw_local_intent(
                 "capability_grant_id": r203.GRANT_ID,
                 "effect_kind": effect_kind,
                 "idempotency_key": f"effect-key-{n:04d}",
-                "request_digest": "sha256:" + "a" * 64,
+                "request_digest": RAW_DIGEST,
                 "declared_at_us": BASE_US + 1000,
                 "settlement_path": LOCAL_SAME_DATABASE,
+            },
+        )
+        a.l2a.insert(
+            holder,
+            "omnivia_runtime_effect_intent_targets",
+            {
+                "workspace_id": WORKSPACE_ID,
+                "effect_intent_id": l2a.iid(n),
+                "target_key": WORKSPACE_TASK_DESTINATION,
             },
         )
 
@@ -787,14 +831,88 @@ def test_a_task_insert_before_its_issue_fact_is_refused(seeded: m1.Owned) -> Non
     assert count(seeded, TASKS) == 0
 
 
-def test_a_task_without_an_approved_binding_is_refused(seeded: m1.Owned) -> None:
+def test_a_local_task_create_cannot_be_issued_without_its_approval_binding(
+    seeded: m1.Owned,
+) -> None:
+    """0103: the first local `unknown` settlement needs the 0092 approval binding."""
     declare_task(seeded)  # declared, never requested or approved
     with (
-        pytest.raises(sqlite3.IntegrityError, match="approved, unexpired binding"),
+        pytest.raises(
+            sqlite3.IntegrityError,
+            match="local_same_database issue requires its approval binding",
+        ),
         a.guarded(seeded),
     ):
         a.l2a.insert(seeded, SETTLEMENTS, raw_settlement_row())
-        a.l2a.insert(seeded, TASKS, raw_task_row())
+    assert settlements(seeded) == []
+    assert count(seeded, TASKS) == 0
+
+
+def test_the_local_composite_refuses_an_unbound_allowlisted_intent(
+    seeded: m1.Owned,
+) -> None:
+    """The Python seam refuses before the transaction, not only at the schema."""
+    declare_task(seeded)
+    with pytest.raises(StorageError, match="requires its approval binding"):
+        record_local_effect(
+            seeded.connection,
+            seeded.identity,
+            workspace_id=WORKSPACE_ID,
+            fencing_generation=seeded.generation,
+            receipt=l2a.receipt(1),
+            issue_settlement_id="issue-0001",
+            effect_settlement_id="commit-0001",
+            effect_reconciliation_id="reconcile-0001",
+            applied_at_us=NOW_US,
+            reconciled_by="test",
+            audit_ref=AUDIT_REF,
+            before_issue=lambda candidate: None,
+            local_write=lambda candidate: None,
+        )
+    assert settlements(seeded) == []
+
+
+def test_the_local_composite_requires_its_recheck_and_local_write(
+    seeded: m1.Owned,
+) -> None:
+    """An allowlisted local kind cannot be committed through the bare composite."""
+    reviewed_digest = declare_task(seeded)
+    ask_and_approve(seeded, reviewed_digest)
+    with pytest.raises(StorageError, match="requires its issue recheck and local write"):
+        record_local_effect(
+            seeded.connection,
+            seeded.identity,
+            workspace_id=WORKSPACE_ID,
+            fencing_generation=seeded.generation,
+            receipt=l2a.receipt(1),
+            issue_settlement_id="issue-0001",
+            effect_settlement_id="commit-0001",
+            effect_reconciliation_id="reconcile-0001",
+            applied_at_us=NOW_US,
+            reconciled_by="test",
+            audit_ref=AUDIT_REF,
+        )
+    assert settlements(seeded) == []
+
+
+def test_a_local_task_create_cannot_be_committed_without_its_task_and_receipt(
+    seeded: m1.Owned,
+) -> None:
+    """0103: `committed` needs the task row and the receipt, in the writer's order."""
+    reviewed_digest = declare_task(seeded)
+    ask_and_approve(seeded, reviewed_digest)
+    with (
+        pytest.raises(
+            sqlite3.IntegrityError,
+            match="task.create effect commits only with its task and receipt",
+        ),
+        a.guarded(seeded),
+    ):
+        a.l2a.insert(seeded, SETTLEMENTS, raw_settlement_row())
+        a.l2a.insert(seeded, RECEIPTS, raw_receipt_row())
+        a.l2a.insert(seeded, SETTLEMENTS, raw_committed_row())
+    assert settlements(seeded) == []
+    assert count(seeded, RECEIPTS) == 0
     assert count(seeded, TASKS) == 0
 
 
@@ -1491,8 +1609,9 @@ def test_a_pending_approval_creates_nothing(seeded: m1.Owned) -> None:
 
 
 def test_a_missing_approval_creates_nothing(seeded: m1.Owned) -> None:
+    """No binding exists at all: the composite refuses before it opens a transaction."""
     declare_task(seeded)
-    with pytest.raises(TaskRecordRefused, match="not in this workspace"):
+    with pytest.raises(StorageError, match="requires its approval binding"):
         create(seeded)
     assert_nothing_visible(seeded)
 
@@ -1540,7 +1659,10 @@ def test_an_unsettled_stop_creates_nothing(seeded: m1.Owned) -> None:
 
 
 def test_an_approval_bound_to_another_action_creates_nothing(seeded: m1.Owned) -> None:
-    declare_task(seeded, 1)
+    first_digest = declare_task(seeded, 1)
+    # Intent 1 needs its own (still pending) binding so the composite opens its
+    # transaction; the approval handed to the create is the one bound to intent 2.
+    a.ask(seeded, 1, request_digest=first_digest, target_key=WORKSPACE_TASK_DESTINATION)
     other_target = "task-store:other"
     other_digest = declare_task(seeded, 2, target_key=other_target)
     a.ask(seeded, 2, request_digest=other_digest, target_key=other_target)
@@ -1603,6 +1725,15 @@ def test_the_issue_trigger_refuses_a_local_intent_outside_the_allowlist(
     seeded: m1.Owned,
 ) -> None:
     raw_local_intent(seeded, 1, effect_kind="memory.write")
+    # Bind and approve it so the 0103 approval guard passes and the 0102 allowlist
+    # refusal is the one under test.
+    a.ask(seeded, 1, request_digest=RAW_DIGEST, target_key=WORKSPACE_TASK_DESTINATION)
+    a.broker_decides(
+        seeded,
+        a.broker_decision(
+            1, request_digest=RAW_DIGEST, target_key=WORKSPACE_TASK_DESTINATION
+        ),
+    )
     with (
         pytest.raises(
             sqlite3.IntegrityError,

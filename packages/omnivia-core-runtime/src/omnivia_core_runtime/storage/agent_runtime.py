@@ -2715,6 +2715,14 @@ def record_local_effect(
     back. Neither callback is a second transaction or a second settlement path; they
     are the two gaps the local composite had left for the local write and its
     rechecks.
+
+    For an allowlisted local kind (`task.create`) both callbacks are required and the
+    intent must also carry its 0092 approval binding: 0103 refuses the first `unknown`
+    settlement of an unbound local intent at the schema, and this seam refuses it here
+    before the transaction so the reason is visible. 0103's inverse guard likewise
+    refuses a `committed` `task.create` without its task row and receipt, so a caller
+    cannot use this composite for the allowlisted kind without writing the effect the
+    settlement claims.
     """
     settlement_path = read_effect_intent_settlement_path(
         connection,
@@ -2737,6 +2745,24 @@ def record_local_effect(
             "the local_same_database settlement path is confined to the allowlisted "
             f"effect kinds {sorted(LOCAL_EFFECT_KINDS)}"
         )
+    if intent.effect_kind in LOCAL_EFFECT_KINDS:
+        if before_issue is None or local_write is None:
+            raise StorageError(
+                "an allowlisted local effect requires its issue recheck and local "
+                "write callbacks; the local composite does not write the effect itself"
+            )
+        if (
+            connection.execute(
+                "SELECT 1 FROM omnivia_runtime_approval_intents "
+                "WHERE workspace_id = ? AND effect_intent_id = ?",
+                (workspace_id, receipt.effect_intent_id),
+            ).fetchone()
+            is None
+        ):
+            raise StorageError(
+                "an allowlisted local effect requires its approval binding; a local "
+                "task.create is issued only for an approved governed action"
+            )
     if _has_dispatch_audit(connection) and connection.execute(
         f"SELECT 1 FROM {_DISPATCH_AUDIT} WHERE workspace_id = ? "
         "AND effect_intent_id = ?",

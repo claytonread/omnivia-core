@@ -265,6 +265,7 @@ def test_the_writers_legal_sequences_and_0024_history_are_admitted(
             l2a.declare_local(owned, n)
         else:
             l2a.declare(owned, n)
+    l2a.approve_local(owned, 3)
     l2a.issue(owned, 1)
     l2a.retain(owned, 1)
     l2a.link(owned, 1)

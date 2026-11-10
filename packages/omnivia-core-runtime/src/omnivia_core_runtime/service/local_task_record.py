@@ -29,12 +29,20 @@ actions packet section 5.2.2 eight-member envelope digest -- not a task-content 
 (`{assignee, due, title}`); `requestDigest` is the SHA-256 over the canonical JSON of
 exactly `{conversationId, effectKind, payloadDigest, proposalId, revision, targetRef,
 targetRevision, workspaceId}`, stored in Core's columns as `sha256:` plus 64 lowercase hex.
-Both reuse the repository's RFC 8785 canonical-JSON helper, whose input domain already
-refuses floats, `NaN`, `Infinity`, duplicate keys and lone surrogates. The same intent and
-digest return the existing task; a changed proposal identity, revision, conversation,
-target or payload changes the digest and conflicts, which needs a new intent and a fresh
-approval; one intent creates at most one task. The task row stores no second content
-digest: its reviewed content is bound through `payloadDigest` inside the envelope digest.
+Both reuse the repository's RFC 8785 canonical-JSON helper. That helper is a serializer
+over the I-JSON input domain: it refuses `NaN`, `Infinity`, integers that do not convert
+losslessly to binary64, lone surrogates, non-string member names and duplicate member names,
+but it deliberately renders finite floats, so it is *not* by itself the packet's closed
+canonical form. The packet's remaining rules are enforced before hashing by this module's
+validators: `_mapping`/`_exact` accept only a plain string-keyed object with exactly the
+closed member set (Python mappings cannot carry a duplicate key, and the closed sets leave
+no room for one), every payload leaf is a closed tag, string or `null` so no float can be
+reached, the title's UTF-8 encode refuses a lone surrogate, and the instant is validated and
+canonicalised before it enters the document. The same intent and digest return the existing
+task; a changed proposal identity, revision, conversation, target or payload changes the
+digest and conflicts, which needs a new intent and a fresh approval; one intent creates at
+most one task. The task row stores no second content digest: its reviewed content is bound
+through `payloadDigest` inside the envelope digest.
 
 **The transaction.** :func:`create_local_task` rechecks the approval-to-intent binding,
 digest and issue-time freshness, the absence of a lifecycle (revocation) fact and of an
