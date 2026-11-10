@@ -45,10 +45,20 @@ five frozen B2 pilot ceilings are carried unchanged from the 4 November resoluti
 scheduled run needs its own accepted profile (O5), so these pilot values are documented
 carried limits, not a claim that scheduling is qualified.
 
-Residuals owned outside this module: real B2 step admission and run driver, artifact
-custody/byte writer, the provider summariser, producer-first registration and decoder
-parity, empty-window behaviour (still an open owner/engineering decision), title-emptiness
-parity with the display/wire, and live evidence.
+Residuals owned outside this module:
+
+- real B2 step admission and run driver (including the producing step's own terminal write),
+  artifact custody/byte writer, the provider summariser, producer-first registration and
+  decoder parity, empty-window behaviour (still an open owner/engineering decision),
+  title-emptiness parity with the display/wire, and live evidence;
+- multi-transaction crash and idempotent admission: the occurrence row, run admission, the
+  reference declaration and the 0019 row are separate fenced transactions, so a crash after
+  admission can leave the occurrence `pending` and a retry re-asks the admission port. That
+  port must be idempotent for the deterministic occurrence id, which is what the later B2
+  composition must guarantee;
+- the schedule packet's "previous run still pending or unresolved -> dead-letter/skip"
+  overlap rule is not implemented here; the real B2 step gate must enforce it before this
+  composition is invoked.
 """
 
 from __future__ import annotations

@@ -401,6 +401,39 @@ def test_a_missed_occurrence_is_never_admitted_late(owned: m1.Owned) -> None:
         )
 
 
+def test_admission_must_lie_inside_the_occurrence_window(owned: m1.Owned) -> None:
+    seed_run(owned, run_id="run-admission-0001", final_status="running")
+    with m18.guarded(owned):
+        m18._insert(owned, OCCURRENCES, occurrence_row(owned))
+    with (
+        pytest.raises(
+            sqlite3.IntegrityError, match="never admitted before its scheduled instant"
+        ),
+        m18.guarded(owned),
+    ):
+        owned.connection.execute(
+            f"UPDATE {OCCURRENCES} SET state = 'admitted', run_id = ?, "
+            "admitted_at_us = ?",
+            ("run-admission-0001", DST_SLOT - 1),
+        )
+    assert (
+        owned.connection.execute(f"SELECT state FROM {OCCURRENCES}").fetchone()[0]
+        == "pending"
+    )
+    with m18.guarded(owned):
+        owned.connection.execute(
+            f"UPDATE {OCCURRENCES} SET state = 'admitted', run_id = ?, "
+            "admitted_at_us = ?",
+            ("run-admission-0001", DST_SLOT + 3_600_000_000),
+        )
+    assert (
+        owned.connection.execute(
+            f"SELECT state, run_id FROM {OCCURRENCES}"
+        ).fetchone()
+        == ("admitted", "run-admission-0001")
+    )
+
+
 def test_the_rolling_24_hour_budget_is_enforced_at_the_schema(owned: m1.Owned) -> None:
     with m18.guarded(owned):
         m18._insert(owned, OCCURRENCES, occurrence_row(owned))

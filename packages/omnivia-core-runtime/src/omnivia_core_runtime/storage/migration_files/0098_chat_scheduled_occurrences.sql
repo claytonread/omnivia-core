@@ -15,10 +15,11 @@
 -- enforces the owner's occurrence budget at the schema: two occurrences of the same agent
 -- must be at least one rolling 24 hours apart, and one scheduled instant has one row.
 --
--- Zero catch-up. A missed occurrence is never admitted late: the only forward transition
--- out of `pending` that names a run requires admission inside the 24-hour occurrence
--- window, and after that window the only truthful end is `skipped`. A recorded terminal
--- occurrence never transitions again, so a later pass cannot resurrect or retro-run it.
+-- Zero catch-up. The only forward transition out of `pending` that names a run requires
+-- the admission instant to lie inside `[scheduled_for_us, scheduled_for_us + 24 hours]`:
+-- an admission recorded before the slot, or later than the occurrence window, is refused,
+-- and after that window the only truthful end is `skipped`. A recorded terminal occurrence
+-- never transitions again, so a later pass cannot resurrect or retro-run it.
 --
 -- One run per occurrence, one occurrence per run. `run_id` is a single nullable column and
 -- `UNIQUE (workspace_id, run_id)` means a run is claimed by at most one occurrence; a
@@ -136,6 +137,9 @@ BEGIN
     SELECT RAISE(ABORT, 'omnivia: a committed scheduled occurrence is never rewritten')
     WHERE OLD.state IS NOT 'pending'
        OR NEW.state NOT IN ('admitted', 'skipped', 'failed', 'cancelled');
+    SELECT RAISE(ABORT, 'omnivia: a scheduled occurrence is never admitted before its scheduled instant')
+    WHERE NEW.state = 'admitted'
+      AND NEW.admitted_at_us < NEW.scheduled_for_us;
     SELECT RAISE(ABORT, 'omnivia: a missed occurrence is never admitted late; it is skipped')
     WHERE NEW.state = 'admitted'
       AND NEW.admitted_at_us > NEW.scheduled_for_us + 86400000000;
