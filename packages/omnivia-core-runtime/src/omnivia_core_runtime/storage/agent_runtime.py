@@ -75,6 +75,13 @@ reads exactly as before, so every target read first asks `sqlite_master` whether
 table is there -- the presence check `storage.governed` already makes for its later
 tables -- and an intent with no target row is a legacy one that states none.
 
+0102 adds one durable settlement path to an intent. `externally_dispatched` is the
+generic declaration's default and keeps 0101's allowed dispatch-audit requirement;
+`local_same_database` is written only by :meth:`RuntimeWriter.declare_local_effect_intent`
+from the closed :data:`LOCAL_EFFECT_KINDS` allowlist, and is admitted by the successor
+issue guard only with no dispatch-audit row. The path is immutable, and a workspace that
+predates 0102 reads every intent as external and cannot declare a local one.
+
 Two limits of accepted v1 are worth stating rather than papering over. It records no
 requester identity, so this module stores none. And it gives an `Approval` no field
 naming a grant it authorised, so no such edge is stored either -- inventing either
@@ -99,7 +106,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
@@ -190,6 +197,23 @@ _BUDGET_SNAPSHOT_COLUMNS: Final = (
 #: 0092's table of the resolved target an action intent declares. Absent before 0092.
 _INTENT_TARGETS: Final = "omnivia_runtime_effect_intent_targets"
 _ACTION_LIFECYCLE: Final = "omnivia_runtime_action_lifecycle"
+#: 0102's column on `omnivia_runtime_effect_intents`. Absent before 0102.
+_SETTLEMENT_PATHS_TABLE: Final = "omnivia_runtime_effect_intents"
+_SETTLEMENT_PATH_COLUMN: Final = "settlement_path"
+#: The two closed settlement paths (PM ADR-056 amendment, candidate A of the 10
+#: November local-effect handoff). Every intent declares exactly one; the generic
+#: declaration path can only write the external one, and the dedicated local
+#: declarer below is the only way to write the local one.
+EXTERNALLY_DISPATCHED: Final = "externally_dispatched"
+LOCAL_SAME_DATABASE: Final = "local_same_database"
+SETTLEMENT_PATHS: Final = (EXTERNALLY_DISPATCHED, LOCAL_SAME_DATABASE)
+#: The closed allowlist of effect kinds the local settlement path admits (PM ADR-056
+#: amendment 2, refute F5). Its first and only entry is `task.create`; a local
+#: declaration of any other kind is refused, and adding an entry requires a reviewed
+#: contract amendment rather than a schema change here.
+LOCAL_EFFECT_KINDS: Final = frozenset({"task.create"})
+#: 0101's dispatch-audit table; absent before 0101.
+_DISPATCH_AUDIT: Final = "omnivia_runtime_action_dispatch_audit"
 #: 0100's review challenge and its single consumption. Absent before 0100.
 _REVIEW_CHALLENGES: Final = "omnivia_runtime_action_review_challenges"
 _REVIEW_CONSUMPTIONS: Final = "omnivia_runtime_action_review_consumptions"
@@ -1513,7 +1537,39 @@ class RuntimeWriter:
         capability is the contract validator's, checked here against the stored
         grant before the statement is issued. An action intent's resolved target lands
         in 0092's table in the same transaction.
+
+        This is the generic declaration path, and it declares the intent
+        `externally_dispatched`: it takes no settlement path argument, so a caller
+        cannot choose the Core-local path here. The one declared, closed alternative
+        is :meth:`declare_local_effect_intent`, which only Core-internal local-effect
+        composition and its tests use.
         """
+        self._declare_effect_intent(intent, settlement_path=EXTERNALLY_DISPATCHED)
+
+    def declare_local_effect_intent(self, intent: EffectIntent) -> None:
+        """Declare one intent on the `local_same_database` settlement path.
+
+        Core-internal: the effect is a write in this same Core database, so nothing is
+        dispatched and no dispatch-audit row exists or is fabricated for it. The
+        durable path declaration is the explicit successor control for 0101's issue
+        guard on this path (0102). A workspace that predates 0102 records no path and
+        cannot declare a local one, and the path is confined to the closed effect-kind
+        allowlist: any other kind is refused here, so an external effect can never be
+        mis-declared local to bypass the dispatch audit.
+        """
+        if intent.effect_kind not in LOCAL_EFFECT_KINDS:
+            raise StorageError(
+                "the local_same_database settlement path is confined to the "
+                f"allowlisted effect kinds {sorted(LOCAL_EFFECT_KINDS)}"
+            )
+        self._declare_effect_intent(intent, settlement_path=LOCAL_SAME_DATABASE)
+
+    def _declare_effect_intent(
+        self, intent: EffectIntent, *, settlement_path: str
+    ) -> None:
+        """The one declaration statement, for the one path the caller is entitled to."""
+        if settlement_path not in SETTLEMENT_PATHS:
+            raise StorageError(f"an unknown effect settlement path {settlement_path!r}")
         grant = read_capability_grant(
             self.connection,
             workspace_id=self.workspace_id,
@@ -1532,24 +1588,37 @@ class RuntimeWriter:
                 "this workspace predates 0092 and stores no intent target; an action "
                 "intent is declared only once it can be stored whole"
             )
-        self.connection.execute(
-            "INSERT INTO omnivia_runtime_effect_intents "
-            "(workspace_id, effect_intent_id, run_id, run_step_id, attempt_id, "
+        stores_path = _declares_intent_settlement_path(self.connection)
+        if not stores_path and settlement_path != EXTERNALLY_DISPATCHED:
+            raise StorageError(
+                "this workspace predates 0102 and records no settlement path; a "
+                "local effect cannot be declared here"
+            )
+        columns = (
+            "workspace_id, effect_intent_id, run_id, run_step_id, attempt_id, "
             "capability_id, capability_grant_id, effect_kind, idempotency_key, "
-            "request_digest, declared_at_us) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                self.workspace_id,
-                intent.effect_intent_id,
-                intent.run_id,
-                intent.run_step_id,
-                intent.attempt_id,
-                intent.capability_id,
-                intent.capability_grant_id,
-                intent.effect_kind,
-                intent.idempotency_key,
-                intent.request_digest,
-                _instant_us(intent.declared_at),
-            ),
+            "request_digest, declared_at_us"
+        )
+        values: tuple[object, ...] = (
+            self.workspace_id,
+            intent.effect_intent_id,
+            intent.run_id,
+            intent.run_step_id,
+            intent.attempt_id,
+            intent.capability_id,
+            intent.capability_grant_id,
+            intent.effect_kind,
+            intent.idempotency_key,
+            intent.request_digest,
+            _instant_us(intent.declared_at),
+        )
+        if stores_path:
+            columns += f", {_SETTLEMENT_PATH_COLUMN}"
+            values += (settlement_path,)
+        self.connection.execute(
+            f"INSERT INTO {_SETTLEMENT_PATHS_TABLE} ({columns}) "
+            f"VALUES ({', '.join('?' for _ in values)})",
+            values,
         )
         if intent.target_key is not None:
             self.connection.execute(
@@ -2537,6 +2606,30 @@ def issue_capability_grant(
         writer.issue_capability_grant(grant)
 
 
+def declare_local_effect_intent(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    intent: EffectIntent,
+) -> None:
+    """Declare one Core-local effect intent, in its own fenced transaction.
+
+    Core-internal, and deliberately separate from the generic declaration path: this
+    is the only seam that writes the `local_same_database` settlement path. It exists
+    for the Core-local writer's composition and its tests; no route, command, renderer
+    or proposal calls it, and nothing here activates the path.
+    """
+    with runtime_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        writer.declare_local_effect_intent(intent)
+
+
 def issue_effect(
     connection: sqlite3.Connection,
     identity: ServiceInstanceIdentity,
@@ -2553,11 +2646,28 @@ def issue_effect(
     The dispatch path. A caller still inside a transaction is refused rather than
     joined: an `unknown` that could still roll back is not a record that anything
     was issued, and an effect dispatched on it would be one nobody can reconcile.
+
+    A `local_same_database` intent is refused here. It is issued only by the
+    local-effect writer, in the same fenced transaction as the local write, its
+    receipt and its APPLIED link; issuing it alone would expose an `unknown` the
+    local path promises never to expose.
     """
     if connection.in_transaction:
         raise StorageError(
             "an effect is issued only in its own transaction; commit the caller's "
             "transaction first, then issue, then dispatch"
+        )
+    if (
+        read_effect_intent_settlement_path(
+            connection,
+            workspace_id=workspace_id,
+            effect_intent_id=effect_intent_id,
+        )
+        == LOCAL_SAME_DATABASE
+    ):
+        raise StorageError(
+            "a local_same_database effect is issued only by the local-effect writer, "
+            "in the same transaction as its local write"
         )
     with runtime_writer(
         connection,
@@ -2586,27 +2696,72 @@ def record_local_effect(
     applied_at_us: int,
     reconciled_by: str,
     audit_ref: str,
+    before_issue: Callable[[sqlite3.Connection], None] | None = None,
+    local_write: Callable[[sqlite3.Connection], None] | None = None,
 ) -> None:
-    """Issue, retain the receipt and link APPLIED for one local effect, in one transaction.
+    """Issue, write the local fact, retain the receipt and link APPLIED in one transaction.
 
     For an effect whose write lands in this same Core database: nothing is
     dispatched, so the `unknown` it is issued as is never visible on its own --
-    every fact commits together or none does. The intent is the receipt's.
+    every fact commits together or none does. The intent is the receipt's, and it
+    must be declared on the `local_same_database` settlement path: an externally
+    dispatched intent is settled only through the governed dispatch path.
+
+    `before_issue` runs inside the fenced transaction and before the issue fact, so a
+    composition's approval, digest, freshness, revocation and stop rechecks happen
+    under the write lock rather than beside it. `local_write` then runs after the
+    issue fact and before the receipt, which is the one ordering ADR-056 section 6
+    names for the local write. A callback that raises rolls the whole transaction
+    back. Neither callback is a second transaction or a second settlement path; they
+    are the two gaps the local composite had left for the local write and its
+    rechecks.
     """
-    # ponytail: the local write itself (a task row) is not in this transaction yet;
-    # slice 5 adds it, with the approval, revocation and stop-request checks.
+    settlement_path = read_effect_intent_settlement_path(
+        connection,
+        workspace_id=workspace_id,
+        effect_intent_id=receipt.effect_intent_id,
+    )
+    if settlement_path != LOCAL_SAME_DATABASE:
+        raise StorageError(
+            "an externally_dispatched effect intent is never settled by the "
+            "local-effect writer; it is issued and dispatched through the governed "
+            "dispatch path"
+        )
+    intent = read_effect_intent(
+        connection,
+        workspace_id=workspace_id,
+        effect_intent_id=receipt.effect_intent_id,
+    )
+    if intent is None or intent.effect_kind not in LOCAL_EFFECT_KINDS:
+        raise StorageError(
+            "the local_same_database settlement path is confined to the allowlisted "
+            f"effect kinds {sorted(LOCAL_EFFECT_KINDS)}"
+        )
+    if _has_dispatch_audit(connection) and connection.execute(
+        f"SELECT 1 FROM {_DISPATCH_AUDIT} WHERE workspace_id = ? "
+        "AND effect_intent_id = ?",
+        (workspace_id, receipt.effect_intent_id),
+    ).fetchone():
+        raise StorageError(
+            "a local_same_database effect intent carries a dispatch audit; the two "
+            "settlement paths are mutually exclusive"
+        )
     with runtime_writer(
         connection,
         identity,
         workspace_id=workspace_id,
         fencing_generation=fencing_generation,
     ) as writer:
+        if before_issue is not None:
+            before_issue(connection)
         writer._issue_effect(
             effect_intent_id=receipt.effect_intent_id,
             effect_settlement_id=issue_settlement_id,
             issued_at_us=applied_at_us,
             audit_ref=audit_ref,
         )
+        if local_write is not None:
+            local_write(connection)
         writer.retain_effect_receipt(receipt)
         writer.link_effect_applied(
             effect_intent_id=receipt.effect_intent_id,
@@ -3258,6 +3413,70 @@ def _declares_intent_targets(connection: sqlite3.Connection) -> bool:
     )
 
 
+def _declares_intent_settlement_path(connection: sqlite3.Connection) -> bool:
+    """Whether this workspace has 0102's settlement-path column on intents.
+
+    A workspace stopped before 0102 stores no path. Every intent it holds predates the
+    successor control and is therefore externally dispatched, and it cannot declare a
+    local one.
+    """
+    return any(
+        str(row[1]) == _SETTLEMENT_PATH_COLUMN
+        for row in connection.execute(
+            f"PRAGMA table_info({_SETTLEMENT_PATHS_TABLE})"
+        ).fetchall()
+    )
+
+
+def read_effect_intent_settlement_path(
+    connection: sqlite3.Connection, *, workspace_id: str, effect_intent_id: str
+) -> str:
+    """The one closed settlement path an intent declared, or `StorageError`.
+
+    A workspace stopped before 0102 reads every intent as `externally_dispatched`: that
+    is what the successor control's default means for the intents it predates.
+    """
+    if not _declares_intent_settlement_path(connection):
+        if (
+            read_effect_intent(
+                connection,
+                workspace_id=workspace_id,
+                effect_intent_id=effect_intent_id,
+            )
+            is None
+        ):
+            raise StorageError(
+                f"effect intent {effect_intent_id!r} is not declared in this workspace"
+            )
+        return EXTERNALLY_DISPATCHED
+    row = connection.execute(
+        f"SELECT {_SETTLEMENT_PATH_COLUMN} FROM {_SETTLEMENT_PATHS_TABLE} "
+        "WHERE workspace_id = ? AND effect_intent_id = ?",
+        (workspace_id, effect_intent_id),
+    ).fetchone()
+    if row is None:
+        raise StorageError(
+            f"effect intent {effect_intent_id!r} is not declared in this workspace"
+        )
+    path = str(row[0])
+    if path not in SETTLEMENT_PATHS:
+        raise StorageError(
+            f"effect intent {effect_intent_id!r} carries an unknown settlement path"
+        )
+    return path
+
+
+def _has_dispatch_audit(connection: sqlite3.Connection) -> bool:
+    """Whether this workspace has 0101's dispatch-audit table."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (_DISPATCH_AUDIT,),
+        ).fetchone()
+        is not None
+    )
+
+
 def _has_action_lifecycle(connection: sqlite3.Connection) -> bool:
     """Whether this workspace has 0099's durable action-lifecycle table."""
     return (
@@ -3508,6 +3727,10 @@ def read_workspace_run_ids(
 
 
 __all__ = [
+    "EXTERNALLY_DISPATCHED",
+    "LOCAL_EFFECT_KINDS",
+    "LOCAL_SAME_DATABASE",
+    "SETTLEMENT_PATHS",
     "BlobAvailability",
     "BrokerActionReviewChallenge",
     "BrokerDecision",
@@ -3527,6 +3750,7 @@ __all__ = [
     "append_run_event",
     "append_run_step",
     "close_wait",
+    "declare_local_effect_intent",
     "finish_attempt",
     "issue_capability_grant",
     "issue_effect",
@@ -3538,6 +3762,7 @@ __all__ = [
     "read_capability_grant",
     "read_cleanup_receipt",
     "read_effect_intent",
+    "read_effect_intent_settlement_path",
     "read_evidence_item",
     "read_policy_snapshot",
     "read_run",

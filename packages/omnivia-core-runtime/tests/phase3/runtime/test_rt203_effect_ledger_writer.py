@@ -42,6 +42,7 @@ from omnivia_core_runtime.service.material_dispatch_safety import (
 )
 from omnivia_core_runtime.storage.agent_runtime import (
     RuntimeWriter,
+    declare_local_effect_intent,
     issue_effect,
     read_effect_intent,
     record_local_effect,
@@ -184,6 +185,23 @@ def writer(holder: m1.Owned) -> Any:
 def declare(holder: m1.Owned, n: int = 1, **overrides: Any) -> None:
     with writer(holder) as w:
         w.declare_effect_intent(intent(n, **overrides))
+
+
+def declare_local(holder: m1.Owned, n: int = 1, **overrides: Any) -> None:
+    """Declare intent `n` on the Core-local settlement path the local composite writes.
+
+    `task.create` is the closed local allowlist's first and only entry (PM ADR-056
+    amendment 2, refute F5), so these generic ledger tests use that effect kind.
+    """
+    values: dict[str, Any] = {"effect_kind": "task.create"}
+    values.update(overrides)
+    declare_local_effect_intent(
+        holder.connection,
+        holder.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=holder.generation,
+        intent=intent(n, **values),
+    )
 
 
 def issue(holder: m1.Owned, n: int = 1, settlement_id: str | None = None) -> None:
@@ -478,7 +496,10 @@ def test_nothing_is_issued_past_the_stop_gate(
     owned: m1.Owned, gate: str, path: str
 ) -> None:
     seed(owned)
-    declare(owned)
+    if path == "record_local_effect":
+        declare_local(owned)
+    else:
+        declare(owned)
     close, refusal = STOP_GATE[gate]
     close(owned)
 
@@ -712,7 +733,7 @@ def test_a_local_effect_makes_nothing_visible_until_its_one_commit(
     owned: m1.Owned, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seed(owned)
-    declare(owned)
+    declare_local(owned)
     images: list[Path] = []
     hook_before_commit(monkeypatch, lambda: images.append(crash_image(owned, tmp_path)))
     local(owned)
@@ -739,7 +760,7 @@ def test_a_local_effect_makes_nothing_visible_until_its_one_commit(
 
 def test_a_local_effect_that_fails_part_way_leaves_no_unknown(owned: m1.Owned) -> None:
     seed(owned)
-    declare(owned)
+    declare_local(owned)
 
     # Issued first inside the transaction, then the receipt is refused: all of it goes.
     with pytest.raises(ContractSemanticError, match="observed_at"):
