@@ -326,8 +326,9 @@ CANDIDATE_INTRODUCED_COMMITS = {
     # 0097 maps one workspace-scoped artifact reference and its revisions to 0019 rows;
     # repinned to the title-unsafe-set repair ff3fe9b9, which is where its content lives.
     97: "ff3fe9b91960f9ba92f73ef0b6afa61d6bd8df2e",
-    # 0098 records the Workspace Activity Summary occurrence schedule and its budget.
-    98: "1ff36a7bee2c53de65e3042f9f580cb7789e1526",
+    # 0098 records the Workspace Activity Summary occurrence schedule and its budget;
+    # repinned to the admission-window repair 5587154d, which carries its content.
+    98: "5587154ddc721680b1bd7e4994e92b36aa6f3f30",
 }
 
 # The Agent Runtime lane's three introducing commits, each preserved as a
