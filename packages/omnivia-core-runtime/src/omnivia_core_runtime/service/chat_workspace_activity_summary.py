@@ -834,8 +834,13 @@ def _previous_exposure(
 # --- the composition -------------------------------------------------------------------
 
 
-def _valid_admission(value: object) -> bool:
-    """One structurally usable admission from the port (run, step and title provenance)."""
+def _valid_admission(value: object, *, require_title: bool = False) -> bool:
+    """One usable admission from the port: run, step and title provenance.
+
+    The structural check and the title check are one validator so the fresh and recovered
+    paths agree. `step_title is None` is the declared-none provenance; an empty string is
+    never a usable title, on either path.
+    """
     if type(value) is not SummaryAdmission:
         return False
     assert isinstance(value, SummaryAdmission)
@@ -846,7 +851,11 @@ def _valid_admission(value: object) -> bool:
         or _IDENTIFIER.fullmatch(value.run_step_id) is None
     ):
         return False
-    return value.step_title is None or type(value.step_title) is str
+    if value.step_title is None:
+        return True
+    if type(value.step_title) is not str:
+        return False
+    return not (require_title and value.step_title == "")
 
 
 def run_summary_occurrence(
@@ -972,6 +981,8 @@ def run_summary_occurrence(
         if not _valid_admission(recovered):
             raise SummaryRefused("admission_conflict")
         assert isinstance(recovered, SummaryAdmission)
+        if not _valid_admission(recovered, require_title=True):
+            raise SummaryRefused("step_title_unavailable")
         if now - slot.scheduled_for_us > OCCURRENCE_WINDOW_US:
             # Recovery outside the occurrence window would be a late admission; 0098
             # forbids it and zero catch-up means the real dispatcher must settle it.
@@ -1006,9 +1017,7 @@ def run_summary_occurrence(
                 settled_at_us=now,
             )
             raise SummaryRefused("run_admission_failed") from error
-        if not _valid_admission(admission) or (
-            isinstance(admission, SummaryAdmission) and admission.step_title == ""
-        ):
+        if not _valid_admission(admission, require_title=True):
             _mark_terminal(
                 connection,
                 identity,

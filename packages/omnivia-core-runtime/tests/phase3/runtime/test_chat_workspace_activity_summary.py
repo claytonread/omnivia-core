@@ -872,6 +872,50 @@ def test_crash_after_admission_recovers_the_existing_run(owned: m1.Owned) -> Non
     )
 
 
+def test_a_recovered_empty_step_title_is_a_bounded_refusal(owned: m1.Owned) -> None:
+    seed_run(owned, run_id="run-completed-0001")
+    current = occurrence_row(owned)
+    occurrence_id = current["occurrence_id"]
+    with m18.guarded(owned):
+        m18._insert(owned, OCCURRENCES, current)
+    seeder = FakeAdmission(
+        owned, run_id="run-recovered-0001", run_step_id="step-recovered-0001"
+    )
+    seeder.admit(
+        owned.connection,
+        workspace_id=WORKSPACE_ID,
+        occurrence_id=occurrence_id,
+        scheduled_for_us=DST_SLOT,
+    )
+    admission = FakeAdmission(
+        owned,
+        existing=summary.SummaryAdmission(
+            run_id="run-recovered-0001",
+            run_step_id="step-recovered-0001",
+            step_title="",
+        ),
+    )
+    with pytest.raises(summary.SummaryRefused, match="step_title_unavailable"):
+        run(
+            owned,
+            admission=admission,
+            summariser=FakeSummariser(),
+            writer=FakeWriter(owned),
+        )
+    assert admission.calls == 0
+    assert admission.find_calls == 1
+    assert (
+        owned.connection.execute(
+            f"SELECT state, run_id, admitted_at_us FROM {OCCURRENCES} "
+            "WHERE occurrence_id = ?",
+            (occurrence_id,),
+        ).fetchone()
+        == ("pending", None, None)
+    )
+    assert count(owned, ARTIFACTS) == 0
+    assert count(owned, REFERENCES) == 0
+
+
 def test_duplicate_invoke_returns_the_same_run_and_artifact(owned: m1.Owned) -> None:
     admission, summariser, writer = ready_fixture(owned)
     first = run(owned, admission=admission, summariser=summariser, writer=writer)
