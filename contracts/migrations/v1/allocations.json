@@ -887,6 +887,17 @@
       "sha256": "cc1e7ba7126bb3ff031221a563e3d51b5aaa74b867bb51646123a169a40fb53d",
       "introduced_commit": "ff3fe9b91960f9ba92f73ef0b6afa61d6bd8df2e",
       "accepted_commit": null
+    },
+    {
+      "number": 98,
+      "filename": "0098_chat_scheduled_occurrences.sql",
+      "owner": "Chat",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 97,
+      "sha256": "308d38dd2b449806329ff5234834313af213c3c8a69054c676c6f3ac8f2f1d36",
+      "introduced_commit": "1ff36a7bee2c53de65e3042f9f580cb7789e1526",
+      "accepted_commit": null
     }
   ]
 }
