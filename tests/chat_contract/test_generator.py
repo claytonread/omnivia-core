@@ -188,6 +188,8 @@ def test_the_validation_metadata_covers_every_bounded_record() -> None:
     assert set(generator.VALIDATION_ROOTS) == {
         "AttachmentListQuery",
         "AttachmentListResult",
+        "BackgroundRunListQuery",
+        "BackgroundRunListResult",
         "BranchListQuery",
         "BranchListResult",
         "ChatEvent",
