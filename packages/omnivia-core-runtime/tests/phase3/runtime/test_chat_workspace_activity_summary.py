@@ -133,6 +133,9 @@ class FakeAdmission:
         step_title: str | None = "Weekly activity summary",
         scheduled_for_us: int = DST_SLOT,
         failed: bool = False,
+        existing: summary.SummaryAdmission | None = None,
+        conflict: bool = False,
+        unprovable: bool = False,
     ) -> None:
         self.holder = holder
         self.run_id = run_id
@@ -140,7 +143,25 @@ class FakeAdmission:
         self.step_title = step_title
         self.scheduled_for_us = scheduled_for_us
         self.failed = failed
+        self.existing = existing
+        self.conflict = conflict
+        self.unprovable = unprovable
         self.calls = 0
+        self.find_calls = 0
+
+    def find_existing(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        workspace_id: str,
+        occurrence_id: str,
+    ) -> summary.SummaryAdmission | None:
+        self.find_calls += 1
+        if self.conflict:
+            raise summary.AdmissionConflict("two runs for one occurrence")
+        if self.unprovable:
+            raise summary.AdmissionUnprovable("cannot prove whether a run exists")
+        return self.existing
 
     def admit(
         self,
@@ -203,6 +224,47 @@ class FakeAdmission:
             run_step_id=self.run_step_id,
             step_title=self.step_title,
         )
+
+
+class FakeRunState:
+    """The injected run-state/exposure port for the previous-occurrence overlap rule."""
+
+    def __init__(
+        self,
+        *,
+        exposures: dict[str, str] | None = None,
+        existing: dict[str, str] | None = None,
+        unprovable: bool = False,
+    ) -> None:
+        self.exposures = exposures or {}
+        self.existing = existing or {}
+        self.unprovable = unprovable
+        self.find_calls = 0
+        self.exposure_calls = 0
+
+    def find_run(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        workspace_id: str,
+        occurrence_id: str,
+    ) -> str | None:
+        self.find_calls += 1
+        if self.unprovable:
+            raise RuntimeError("cannot prove whether the previous occurrence has a run")
+        return self.existing.get(occurrence_id)
+
+    def exposure(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        workspace_id: str,
+        run_id: str,
+    ) -> str:
+        self.exposure_calls += 1
+        if self.unprovable:
+            raise RuntimeError("cannot prove whether the exposure ended")
+        return self.exposures.get(run_id, "not_found")
 
 
 class FakeSummariser:
@@ -310,6 +372,7 @@ def run(
     admission: FakeAdmission | None = None,
     summariser: FakeSummariser | None = None,
     writer: FakeWriter | None = None,
+    previous_run_state: FakeRunState | None = None,
     viewer: str | None = VIEWER,
     gates: bool = True,
 ) -> summary.SummaryOutcome:
@@ -323,6 +386,9 @@ def run(
         run_admission=admission,
         summariser=summariser,
         artifact_writer=writer,
+        previous_run_state=previous_run_state
+        if previous_run_state is not None
+        else FakeRunState(),
         b2_step6_enforced=gates,
         d15_profile_supported=gates,
         scheduled_for_us=scheduled_for_us,
@@ -341,6 +407,27 @@ def ready_fixture(
         FakeSummariser(text=text),
         FakeWriter(holder, produced_at_us=slot + 2_000),
     )
+
+
+PREVIOUS_SLOT = DST_SLOT - 7 * 86_400_000_000  # the Monday one week before
+
+
+def seed_previous_admitted(
+    holder: m1.Owned, *, slot: int = PREVIOUS_SLOT, run_id: str = "run-previous-0001"
+) -> str:
+    """One already-admitted previous occurrence, with its run row in 0018."""
+    seed_run(holder, run_id=run_id, final_status="running")
+    previous = occurrence_row(holder, slot)
+    previous_id = previous["occurrence_id"]
+    with m18.guarded(holder):
+        m18._insert(holder, OCCURRENCES, previous)
+    with m18.guarded(holder):
+        holder.connection.execute(
+            f"UPDATE {OCCURRENCES} SET state = 'admitted', run_id = ?, "
+            "admitted_at_us = ? WHERE occurrence_id = ?",
+            (run_id, slot + 1, previous_id),
+        )
+    return previous_id
 
 
 # --- the migration ---------------------------------------------------------------------
@@ -624,6 +711,249 @@ def test_a_second_occurrence_inside_the_rolling_window_is_refused(
             writer=FakeWriter(owned),
         )
     assert count(owned, OCCURRENCES) == 1
+
+
+# --- previous-occurrence overlap and idempotent admission -------------------------------
+
+
+@pytest.mark.parametrize(
+    "exposure",
+    [
+        pytest.param("active", id="pending_or_in_progress"),
+        pytest.param("unresolved", id="uncertain_or_delivery_uncertain"),
+        pytest.param("not_found", id="admitted_but_no_run_crash"),
+    ],
+)
+def test_a_previous_unsettled_run_defers_dispatch(
+    owned: m1.Owned, exposure: str
+) -> None:
+    seed_previous_admitted(owned)
+    admission, summariser, writer = ready_fixture(owned)
+    state = FakeRunState(exposures={"run-previous-0001": exposure})
+    with pytest.raises(summary.SummaryRefused, match="automation_concurrency"):
+        run(
+            owned,
+            admission=admission,
+            summariser=summariser,
+            writer=writer,
+            previous_run_state=state,
+        )
+    assert admission.calls == 0
+    # Only the previous occurrence exists: the deferred occurrence is not recorded as
+    # skipped, because no durable dead-letter reason can be stored yet.
+    assert count(owned, OCCURRENCES) == 1
+    assert count(owned, ARTIFACTS) == 0
+    assert count(owned, REFERENCES) == 0
+
+
+def test_a_crashed_previous_occurrence_with_its_run_defers(owned: m1.Owned) -> None:
+    previous = occurrence_row(owned, PREVIOUS_SLOT)
+    previous_id = previous["occurrence_id"]
+    with m18.guarded(owned):
+        m18._insert(owned, OCCURRENCES, previous)
+    seed_run(owned, run_id="run-previous-0001", final_status="running")
+    admission, summariser, writer = ready_fixture(owned)
+    state = FakeRunState(
+        existing={previous_id: "run-previous-0001"},
+        exposures={"run-previous-0001": "active"},
+    )
+    with pytest.raises(summary.SummaryRefused, match="automation_concurrency"):
+        run(
+            owned,
+            admission=admission,
+            summariser=summariser,
+            writer=writer,
+            previous_run_state=state,
+        )
+    assert admission.calls == 0
+    assert state.find_calls == 1
+    assert count(owned, OCCURRENCES) == 1
+
+
+def test_a_pending_previous_occurrence_proved_to_have_no_run_proceeds(
+    owned: m1.Owned,
+) -> None:
+    with m18.guarded(owned):
+        m18._insert(owned, OCCURRENCES, occurrence_row(owned, PREVIOUS_SLOT))
+    admission, summariser, writer = ready_fixture(owned)
+    state = FakeRunState()
+    outcome = run(
+        owned,
+        admission=admission,
+        summariser=summariser,
+        writer=writer,
+        previous_run_state=state,
+    )
+    assert outcome.reference_state == "ready"
+    assert state.find_calls == 1
+    assert admission.calls == 1
+    assert count(owned, ARTIFACTS) == 1
+
+
+def test_a_conclusively_ended_previous_run_allows_dispatch(owned: m1.Owned) -> None:
+    seed_previous_admitted(owned)
+    admission, summariser, writer = ready_fixture(owned)
+    state = FakeRunState(exposures={"run-previous-0001": "ended"})
+    outcome = run(
+        owned,
+        admission=admission,
+        summariser=summariser,
+        writer=writer,
+        previous_run_state=state,
+    )
+    assert outcome.reference_state == "ready"
+    assert admission.calls == 1
+
+
+def test_dispatch_fails_closed_without_the_run_state_port(owned: m1.Owned) -> None:
+    admission, summariser, writer = ready_fixture(owned)
+    with pytest.raises(summary.SummaryRefused, match="automation_concurrency"):
+        summary.run_summary_occurrence(
+            owned.connection,
+            owned.identity,
+            workspace_id=WORKSPACE_ID,
+            fencing_generation=owned.generation,
+            viewer_id=VIEWER,
+            now_us=NOW,
+            run_admission=admission,
+            summariser=summariser,
+            artifact_writer=writer,
+            previous_run_state=None,
+            b2_step6_enforced=True,
+            d15_profile_supported=True,
+            scheduled_for_us=DST_SLOT,
+        )
+    assert admission.calls == 0
+    assert count(owned, OCCURRENCES) == 0
+
+
+def test_crash_after_admission_recovers_the_existing_run(owned: m1.Owned) -> None:
+    seed_run(owned, run_id="run-completed-0001")
+    current = occurrence_row(owned)
+    occurrence_id = current["occurrence_id"]
+    with m18.guarded(owned):
+        m18._insert(owned, OCCURRENCES, current)
+    # The run the admission port had already created before the composition crashed.
+    seeder = FakeAdmission(
+        owned,
+        run_id="run-recovered-0001",
+        run_step_id="step-recovered-0001",
+    )
+    seeder.admit(
+        owned.connection,
+        workspace_id=WORKSPACE_ID,
+        occurrence_id=occurrence_id,
+        scheduled_for_us=DST_SLOT,
+    )
+    recovered = summary.SummaryAdmission(
+        run_id="run-recovered-0001",
+        run_step_id="step-recovered-0001",
+        step_title="Weekly activity summary",
+    )
+    admission = FakeAdmission(owned, existing=recovered)
+    writer = FakeWriter(owned)
+    outcome = run(
+        owned,
+        admission=admission,
+        summariser=FakeSummariser(),
+        writer=writer,
+    )
+    assert (outcome.state, outcome.run_id) == ("admitted", "run-recovered-0001")
+    assert outcome.reference_state == "ready"
+    assert admission.calls == 0
+    assert admission.find_calls == 1
+    assert count(owned, ARTIFACTS) == 1
+    assert (
+        owned.connection.execute(
+            f"SELECT state, run_id FROM {OCCURRENCES} WHERE occurrence_id = ?",
+            (occurrence_id,),
+        ).fetchone()
+        == ("admitted", "run-recovered-0001")
+    )
+
+
+def test_duplicate_invoke_returns_the_same_run_and_artifact(owned: m1.Owned) -> None:
+    admission, summariser, writer = ready_fixture(owned)
+    first = run(owned, admission=admission, summariser=summariser, writer=writer)
+    second = run(owned, admission=admission, summariser=summariser, writer=writer)
+    assert (second.run_id, second.reference_id) == (first.run_id, first.reference_id)
+    assert second.revision == 1
+    assert admission.calls == 1
+    assert admission.find_calls == 1
+    assert writer.calls == 1
+    assert count(owned, ARTIFACTS) == 1
+    assert count(owned, REFERENCES) == 1
+
+
+def test_conflicting_run_ids_are_a_bounded_refusal(owned: m1.Owned) -> None:
+    admission, summariser, writer = ready_fixture(owned)
+    admission.conflict = True
+    with pytest.raises(summary.SummaryRefused, match="admission_conflict"):
+        run(owned, admission=admission, summariser=summariser, writer=writer)
+    assert admission.calls == 0
+    assert count(owned, ARTIFACTS) == 0
+    assert count(owned, REFERENCES) == 0
+    assert (
+        owned.connection.execute(f"SELECT state FROM {OCCURRENCES}").fetchone()[0]
+        == "pending"
+    )
+
+
+def test_unprovable_admission_is_a_bounded_refusal(owned: m1.Owned) -> None:
+    admission, summariser, writer = ready_fixture(owned)
+    admission.unprovable = True
+    with pytest.raises(summary.SummaryRefused, match="admission_unprovable"):
+        run(owned, admission=admission, summariser=summariser, writer=writer)
+    assert admission.calls == 0
+    assert count(owned, ARTIFACTS) == 0
+    assert (
+        owned.connection.execute(f"SELECT state FROM {OCCURRENCES}").fetchone()[0]
+        == "pending"
+    )
+
+
+def test_an_aborted_recovery_mark_leaves_the_occurrence_pending(
+    owned: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_run(owned, run_id="run-completed-0001")
+    current = occurrence_row(owned)
+    occurrence_id = current["occurrence_id"]
+    with m18.guarded(owned):
+        m18._insert(owned, OCCURRENCES, current)
+    seeder = FakeAdmission(
+        owned, run_id="run-recovered-0001", run_step_id="step-recovered-0001"
+    )
+    seeder.admit(
+        owned.connection,
+        workspace_id=WORKSPACE_ID,
+        occurrence_id=occurrence_id,
+        scheduled_for_us=DST_SLOT,
+    )
+    admission = FakeAdmission(
+        owned,
+        existing=summary.SummaryAdmission(
+            run_id="run-recovered-0001",
+            run_step_id="step-recovered-0001",
+            step_title="Weekly activity summary",
+        ),
+    )
+
+    def boom() -> None:
+        raise Injected("before commit")
+
+    l2a.hook_before_commit(monkeypatch, boom)
+    with pytest.raises(Injected):
+        run(owned, admission=admission, summariser=FakeSummariser(), writer=FakeWriter(owned))
+    monkeypatch.undo()
+    assert (
+        owned.connection.execute(
+            f"SELECT state, run_id FROM {OCCURRENCES} WHERE occurrence_id = ?",
+            (occurrence_id,),
+        ).fetchone()
+        == ("pending", None)
+    )
+    assert count(owned, ARTIFACTS) == 0
+    assert count(owned, REFERENCES) == 0
 
 
 # --- read scope ------------------------------------------------------------------------

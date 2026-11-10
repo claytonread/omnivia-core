@@ -12,15 +12,25 @@ and at most one private summary artifact:
 
 1. the occurrence is recorded from the schedule, with zero automatic catch-up -- a missed
    window is recorded `skipped` and never run later;
-2. the read scope is only completed (`succeeded`/`partially_completed`) Workflow Runs
+2. the schedule packet's previous-occurrence Overlap/N5 rule is applied first: an injected
+   run-state port reports the immediately preceding occurrence's exposure, and a run that
+   is still active or whose outcome is unresolved defers this occurrence with the bounded
+   `automation_concurrency` outcome. The occurrence stays `pending` rather than being
+   mislabelled `skipped`, because no durable dead-letter reason exists in 0098 yet; that
+   durable reason belongs to the real dispatcher/B2 and may need a later migration;
+3. the read scope is only completed (`succeeded`/`partially_completed`) Workflow Runs
    already visible to the initiating user in that Workspace, rechecked here, with no other
    data source;
-3. a run-admission port admits the occurrence's B2 step (a port only; no real B2 wiring);
-4. a summariser port produces the summary text (a port only; this module never calls a
+4. a run-admission port admits the occurrence's B2 step (a port only; no real B2 wiring).
+   The boundary is idempotent per deterministic occurrence id: a pending occurrence whose
+   port reports an existing run (a crash after admission) adopts that run and proceeds, so
+   no second run is created; conflicting or unprovable port answers are bounded refusals
+   that leave the pending occurrence uncorrupted;
+5. a summariser port produces the summary text (a port only; this module never calls a
    provider and makes no network request);
-5. the produced text is written as the one 0019 artifact row through an artifact-writer
+6. the produced text is written as the one 0019 artifact row through an artifact-writer
    port (custody remains open; the port is not implemented here);
-6. the 0097 reference declares the revision with the named step's authoritative title and
+7. the 0097 reference declares the revision with the named step's authoritative title and
    the measured word count, then completes to `ready`. Summariser failure or cancellation
    records a `failed`/`cancelled` reference with no 0019 row; no content, title, word
    count or success is fabricated.
@@ -56,9 +66,14 @@ Residuals owned outside this module:
   admission can leave the occurrence `pending` and a retry re-asks the admission port. That
   port must be idempotent for the deterministic occurrence id, which is what the later B2
   composition must guarantee;
-- the schedule packet's "previous run still pending or unresolved -> dead-letter/skip"
-  overlap rule is not implemented here; the real B2 step gate must enforce it before this
-  composition is invoked.
+- the Overlap/N5 rule is implemented as a deferral with the bounded `automation_concurrency`
+  outcome and a `pending` occurrence, not as a durable dead-letter: 0098 has no reason
+  column, so the durable reason (and any operator-visible dead-letter) belongs to the real
+  dispatcher/B2 and would need a later migration before it can be claimed;
+- a crash *inside* the artifact effect (after the custody writer wrote the 0019 row but
+  before the reference completed) is not recovered here beyond idempotent reference
+  declaration; the custody writer port must be write-idempotent for the deterministic
+  artifact identity, which the later B2/custody contract must guarantee.
 """
 
 from __future__ import annotations
@@ -123,6 +138,9 @@ SUMMARY_REFUSALS: Final = (
     "empty_summary",
     "artifact_write_failed",
     "artifact_mapping_failed",
+    "automation_concurrency",
+    "admission_conflict",
+    "admission_unprovable",
 )
 
 _OCCURRENCES: Final = "chat_scheduled_occurrences"
@@ -172,8 +190,38 @@ class SummaryContent:
     text: str
 
 
+class AdmissionConflict(Exception):
+    """The admission port reports conflicting run ids for one deterministic occurrence."""
+
+
+class AdmissionUnprovable(Exception):
+    """The admission port cannot prove whether the occurrence already has a run."""
+
+
+#: The closed exposure vocabulary the previous-occurrence overlap rule reads. `ended` means
+#: terminal *and* no unresolved external exposure; `not_found` is an admitted occurrence
+#: whose run row the port does not hold (a crash before the run was durable) and therefore
+#: an unresolved fact, never a licence to run.
+RUN_EXPOSURES: Final = ("ended", "active", "unresolved", "not_found")
+
+
 class RunAdmissionPort(Protocol):
-    """Admits the occurrence's named B2 Run step. Implemented by B2 composition, not here."""
+    """Admits the occurrence's named B2 Run step. Implemented by B2 composition, not here.
+
+    The boundary is idempotent per deterministic occurrence id: `find_existing` is the
+    recovery probe a crash-restarted composition uses before admitting anything, and a
+    port that cannot prove whether a run exists raises :class:`AdmissionUnprovable`; one
+    that finds conflicting runs for one occurrence raises :class:`AdmissionConflict`.
+    Neither is guessed at here.
+    """
+
+    def find_existing(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        workspace_id: str,
+        occurrence_id: str,
+    ) -> SummaryAdmission | None: ...
 
     def admit(
         self,
@@ -183,6 +231,33 @@ class RunAdmissionPort(Protocol):
         occurrence_id: str,
         scheduled_for_us: int,
     ) -> SummaryAdmission: ...
+
+
+class RunStatePort(Protocol):
+    """The owning authority's exposure reading for one run (schedules packet Overlap/N5).
+
+    `exposure` is the closed :data:`RUN_EXPOSURES` answer: a terminal local run status
+    alone is not proof the exposure ended, so the authority that owns the dispatch must say
+    `ended`. `find_run` is the deterministic-occurrence lookup used only for a previous
+    occurrence left `pending` by a crash, so a run admitted before the local row was marked
+    cannot be mistaken for "never admitted".
+    """
+
+    def find_run(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        workspace_id: str,
+        occurrence_id: str,
+    ) -> str | None: ...
+
+    def exposure(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        workspace_id: str,
+        run_id: str,
+    ) -> str: ...
 
 
 class SummariserPort(Protocol):
@@ -694,7 +769,84 @@ def _replay(
     )
 
 
+# --- previous-occurrence overlap ---------------------------------------------------------
+
+
+def _previous_occurrence(
+    connection: sqlite3.Connection, *, workspace_id: str, scheduled_for_us: int
+) -> OccurrenceRecord | None:
+    """The immediately preceding occurrence of the fixed agent, if one is recorded."""
+    row = connection.execute(
+        f"SELECT {_OCCURRENCE_COLUMNS} FROM {_OCCURRENCES} "
+        "WHERE workspace_id = ? AND agent_id = ? AND scheduled_for_us < ? "
+        "ORDER BY scheduled_for_us DESC LIMIT 1",
+        (workspace_id, AGENT_ID, scheduled_for_us),
+    ).fetchone()
+    return None if row is None else _occurrence_row(tuple(row))
+
+
+def _previous_exposure(
+    connection: sqlite3.Connection,
+    port: RunStatePort,
+    previous: OccurrenceRecord,
+) -> str:
+    """The previous occurrence's run exposure, in the closed vocabulary.
+
+    An admitted occurrence with no recorded run, a pending occurrence whose deterministic
+    id the port cannot resolve to a run or cannot resolve at all, and a port answer outside
+    the closed vocabulary are all treated as unresolved: the composition only proceeds when
+    the owning authority says the exposure `ended`, or when the previous occurrence
+    provably never admitted a run (a terminal occurrence, or a pending one the port proves
+    has no run). A skipped/failed/cancelled occurrence has no run by schema.
+    """
+    run_id: str | None
+    if previous.state == "admitted":
+        if previous.run_id is None:  # pragma: no cover - the schema CHECK forbids it
+            return "not_found"
+        run_id = previous.run_id
+    elif previous.state == "pending":
+        try:
+            run_id = port.find_run(
+                connection,
+                workspace_id=previous.workspace_id,
+                occurrence_id=previous.occurrence_id,
+            )
+        except Exception:  # noqa: BLE001 - an unprovable port answer is unresolved
+            return "unresolved"
+        if run_id is None:
+            return "ended"
+    else:
+        # skipped/failed/cancelled recorded no run, so there was no exposure.
+        return "ended"
+    if type(run_id) is not str or _IDENTIFIER.fullmatch(run_id) is None:
+        return "unresolved"
+    try:
+        exposure = port.exposure(
+            connection, workspace_id=previous.workspace_id, run_id=run_id
+        )
+    except Exception:  # noqa: BLE001 - an unprovable port answer is unresolved
+        return "unresolved"
+    if exposure not in RUN_EXPOSURES:
+        return "unresolved"
+    return exposure
+
+
 # --- the composition -------------------------------------------------------------------
+
+
+def _valid_admission(value: object) -> bool:
+    """One structurally usable admission from the port (run, step and title provenance)."""
+    if type(value) is not SummaryAdmission:
+        return False
+    assert isinstance(value, SummaryAdmission)
+    if type(value.run_id) is not str or _IDENTIFIER.fullmatch(value.run_id) is None:
+        return False
+    if (
+        type(value.run_step_id) is not str
+        or _IDENTIFIER.fullmatch(value.run_step_id) is None
+    ):
+        return False
+    return value.step_title is None or type(value.step_title) is str
 
 
 def run_summary_occurrence(
@@ -708,6 +860,7 @@ def run_summary_occurrence(
     run_admission: RunAdmissionPort | None,
     summariser: SummariserPort | None,
     artifact_writer: ArtifactWriterPort | None,
+    previous_run_state: RunStatePort | None = None,
     b2_step6_enforced: bool = False,
     d15_profile_supported: bool = False,
     scheduled_for_us: int | None = None,
@@ -733,6 +886,10 @@ def run_summary_occurrence(
             state="disabled",
             refusal="activation_gate",
         )
+    if previous_run_state is None:
+        # Fail closed: without the owning authority's exposure reading the overlap rule
+        # cannot be proved, and "cannot prove the previous run ended" never means "run".
+        raise SummaryRefused("automation_concurrency")
     slot = (
         _slot(workspace, now)
         if scheduled_for_us is None
@@ -772,6 +929,18 @@ def run_summary_occurrence(
             state=settled.state,
             refusal="catch_up_refused",
         )
+    previous = _previous_occurrence(
+        connection, workspace_id=workspace, scheduled_for_us=slot.scheduled_for_us
+    )
+    if previous is not None and _previous_exposure(
+        connection, previous_run_state, previous
+    ) in ("active", "unresolved", "not_found"):
+        # The packet's Overlap/N5 rule. No durable dead-letter reason exists in 0098 yet,
+        # so the occurrence is left pending rather than mislabelled skipped: this is a
+        # deferral, and a later pass inside the occurrence window may proceed once the
+        # owning authority reports the exposure ended. A missed window still becomes
+        # `skipped` above and is never retro-run.
+        raise SummaryRefused("automation_concurrency")
     record = existing or _insert_pending(
         connection,
         identity,
@@ -786,47 +955,78 @@ def run_summary_occurrence(
     if not visible:
         raise SummaryRefused("empty_activity_window")
     try:
-        admission = run_admission.admit(
+        recovered = run_admission.find_existing(
             connection,
             workspace_id=workspace,
             occurrence_id=record.occurrence_id,
-            scheduled_for_us=record.scheduled_for_us,
         )
+    except AdmissionConflict as error:
+        raise SummaryRefused("admission_conflict") from error
+    except AdmissionUnprovable as error:
+        raise SummaryRefused("admission_unprovable") from error
     except Exception as error:
-        _mark_terminal(
+        raise SummaryRefused("admission_unprovable") from error
+    if recovered is not None:
+        # Crash-after-admission recovery: the deterministic occurrence id already owns a
+        # run, so this pass adopts it and never asks for a second run or artifact.
+        if not _valid_admission(recovered):
+            raise SummaryRefused("admission_conflict")
+        assert isinstance(recovered, SummaryAdmission)
+        if now - slot.scheduled_for_us > OCCURRENCE_WINDOW_US:
+            # Recovery outside the occurrence window would be a late admission; 0098
+            # forbids it and zero catch-up means the real dispatcher must settle it.
+            raise SummaryRefused("catch_up_refused")
+        admission = recovered
+        try:
+            record = _mark_admitted(
+                connection,
+                identity,
+                record=record,
+                fencing_generation=fencing_generation,
+                run_id=admission.run_id,
+                admitted_at_us=now,
+            )
+        except sqlite3.IntegrityError as error:
+            raise SummaryRefused("admission_conflict") from error
+    else:
+        try:
+            admission = run_admission.admit(
+                connection,
+                workspace_id=workspace,
+                occurrence_id=record.occurrence_id,
+                scheduled_for_us=record.scheduled_for_us,
+            )
+        except Exception as error:
+            _mark_terminal(
+                connection,
+                identity,
+                record=record,
+                fencing_generation=fencing_generation,
+                state="failed",
+                settled_at_us=now,
+            )
+            raise SummaryRefused("run_admission_failed") from error
+        if not _valid_admission(admission) or (
+            isinstance(admission, SummaryAdmission) and admission.step_title == ""
+        ):
+            _mark_terminal(
+                connection,
+                identity,
+                record=record,
+                fencing_generation=fencing_generation,
+                state="failed",
+                settled_at_us=now,
+            )
+            raise SummaryRefused("step_title_unavailable")
+        assert isinstance(admission, SummaryAdmission)
+        record = _mark_admitted(
             connection,
             identity,
             record=record,
             fencing_generation=fencing_generation,
-            state="failed",
-            settled_at_us=now,
+            run_id=admission.run_id,
+            admitted_at_us=now,
         )
-        raise SummaryRefused("run_admission_failed") from error
-    if (
-        type(admission) is not SummaryAdmission
-        or type(admission.run_id) is not str
-        or _IDENTIFIER.fullmatch(admission.run_id) is None
-        or type(admission.run_step_id) is not str
-        or _IDENTIFIER.fullmatch(admission.run_step_id) is None
-        or admission.step_title == ""
-    ):
-        _mark_terminal(
-            connection,
-            identity,
-            record=record,
-            fencing_generation=fencing_generation,
-            state="failed",
-            settled_at_us=now,
-        )
-        raise SummaryRefused("step_title_unavailable")
-    record = _mark_admitted(
-        connection,
-        identity,
-        record=record,
-        fencing_generation=fencing_generation,
-        run_id=admission.run_id,
-        admitted_at_us=now,
-    )
     try:
         content = summariser.summarise(
             workspace_id=workspace,
@@ -998,11 +1198,15 @@ __all__ = [
     "OCCURRENCE_STATES",
     "OCCURRENCE_TERMINAL_STATES",
     "OCCURRENCE_WINDOW_US",
+    "RUN_EXPOSURES",
     "SCHEDULE_LABEL",
     "SUMMARY_REFUSALS",
     "TIME_ZONE",
+    "AdmissionConflict",
+    "AdmissionUnprovable",
     "ArtifactWriterPort",
     "RunAdmissionPort",
+    "RunStatePort",
     "ScheduledSlot",
     "SummariserPort",
     "SummaryAdmission",
