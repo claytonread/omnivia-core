@@ -106,6 +106,13 @@ ARTIFACT_REFERENCE_REFUSALS: Final = (
 TITLE_DECLARED: Final = "declared"
 TITLE_DECLARED_NONE: Final = "declared_none"
 
+#: The Platform `artifact.card` display/wire unsafe-text set, mirrored by the writer so a
+#: committed title is always drawable: control (Cc), format (Cf), surrogate (Cs), line
+#: separator (Zl) and paragraph separator (Zp). SQL cannot express Unicode categories, so
+#: this check is writer-fronted and the migration's column CHECK deliberately keeps only
+#: the structural bound (see migration 0097).
+_TITLE_UNSAFE_CATEGORIES: Final = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
 MAX_ARTIFACT_REFERENCE_REVISION: Final = 2_147_483_647
 MAX_ARTIFACT_WORD_COUNT: Final = 100_000_000
 MAX_ARTIFACT_TITLE_BYTES: Final = 256
@@ -221,14 +228,23 @@ def _declared_title(title: object) -> tuple[str, str]:
 
     `None` is the producer's explicit "the named step declared no title" fact and stores
     the empty string under `declared_none`. A string is the declared title: trimmed,
-    NFC-normalised, 1-256 UTF-8 bytes, no prohibited controls. A raw empty or
-    whitespace-only string is refused because it cannot say which provenance it means.
+    NFC-normalised, 1-256 UTF-8 bytes, and no character from the display/wire unsafe set
+    (Cc/Cf/Cs/Zl/Zp, the same classes the Platform `artifact.card` projection refuses).
+    A raw empty or whitespace-only string is refused because it cannot say which
+    provenance it means.
+
+    Residual: the Platform display/wire still deliberately requires a non-empty title, so
+    the `declared_none` empty-title path is not yet drawable; cross-repo title-emptiness
+    parity lands with the producer-first/registration display change.
     """
     if title is None:
         return "", TITLE_DECLARED_NONE
     text = _text(title).strip()
     normalized = unicodedata.normalize("NFC", text)
-    if any(unicodedata.category(character) == "Cc" for character in normalized):
+    if any(
+        unicodedata.category(character) in _TITLE_UNSAFE_CATEGORIES
+        for character in normalized
+    ):
         raise ArtifactReferenceRefused("invalid_payload")
     unencodable = False
     try:

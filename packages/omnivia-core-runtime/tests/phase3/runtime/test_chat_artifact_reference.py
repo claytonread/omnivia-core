@@ -492,6 +492,24 @@ def test_the_title_is_trimmed_nfc_normalised_and_bounded(seeded: m1.Owned) -> No
         declare(seeded, reference_id=OTHER_REFERENCE, title="two\nlines")
 
 
+@pytest.mark.parametrize(
+    "unsafe",
+    [
+        pytest.param("\u202e", id="bidi_override_Cf"),
+        pytest.param("\u200d", id="zero_width_joiner_Cf"),
+        pytest.param("\u2028", id="line_separator_Zl"),
+        pytest.param("\u2029", id="paragraph_separator_Zp"),
+        pytest.param("\ud800", id="lone_surrogate_Cs"),
+        pytest.param("\u0007", id="bell_Cc"),
+    ],
+)
+def test_a_display_unsafe_title_is_refused(seeded: m1.Owned, unsafe: str) -> None:
+    """The writer mirrors the Platform artifact.card display/wire unsafe-text set."""
+    with refused("invalid_payload"):
+        declare(seeded, reference_id="artifact-ref-unsafe", title=f"Activity{unsafe}summary")
+    assert row_count(seeded) == 0
+
+
 def test_an_explicit_declared_none_title_is_the_only_empty_title(
     seeded: m1.Owned,
 ) -> None:

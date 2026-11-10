@@ -40,6 +40,15 @@
 -- or whitespace-only title because it cannot distinguish the two, and the pair of columns
 -- is what makes the "fixed empty-title presentation" truthful rather than an accident.
 --
+-- Title text enforcement is writer-fronted. SQLite's GLOB cannot express Unicode general
+-- categories, so the column CHECKs below deliberately enforce only the structural part the
+-- database can state: for a declared title the 1-256-byte bound, and for every stored title
+-- the NUL, LF and CR exclusions. The service writer
+-- (`service/chat_artifact_reference.py`) additionally enforces trim, NFC normalisation and
+-- the display/wire unsafe-text set Cc/Cf/Cs/Zl/Zp, and it is the only insert path -- a
+-- title a Platform display would refuse is refused here before it is committed. No fragile
+-- SQL Unicode check is attempted.
+--
 -- What is deliberately absent: any filesystem path, URL, bucket, provider id, credential,
 -- byte-store locator, raw content or conversation/message id. `media_type` and
 -- `content_length_bytes` are copied from the 0019 row only to derive the bounded `meta`
