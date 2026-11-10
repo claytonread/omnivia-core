@@ -30,7 +30,11 @@ import test_rt203_effect_ledger_writer as l2a
 from omnivia_core_runtime.service import chat_artifact_reference as artifact
 from omnivia_core_runtime.service import chat_workspace_activity_summary as summary
 from omnivia_core_runtime.storage.agent_runtime import append_artifact
-from omnivia_core_runtime.storage.connection import OpenMode, open_database
+from omnivia_core_runtime.storage.connection import (
+    OpenMode,
+    StorageError,
+    open_database,
+)
 from omnivia_core_runtime.storage.migrations import (
     applied_migrations,
     load_migrations,
@@ -1023,15 +1027,99 @@ def test_the_read_scope_is_completed_visible_workflow_runs_only(owned: m1.Owned)
         )
 
 
-def test_an_empty_activity_window_creates_no_artifact(owned: m1.Owned) -> None:
+def test_empty_activity_window_is_terminal_with_no_effect(owned: m1.Owned) -> None:
+    """D1: a successful authorised query over zero Runs is terminal and effect-free."""
     admission = FakeAdmission(owned)
     summariser = FakeSummariser()
     writer = FakeWriter(owned)
-    with pytest.raises(summary.SummaryRefused, match="empty_activity_window"):
+    outcome = run(owned, admission=admission, summariser=summariser, writer=writer)
+    assert (outcome.state, outcome.refusal) == ("skipped", "empty_activity_window")
+    assert outcome.run_id is None
+    assert outcome.reference_id is None
+    # No admission, no provider call, no custody write and no content.
+    assert admission.calls == 0
+    assert summariser.calls == 0
+    assert writer.calls == 0
+    assert count(owned, OCCURRENCES) == 1
+    assert count(owned, ARTIFACTS) == 0
+    assert count(owned, REFERENCES) == 0
+    row = owned.connection.execute(
+        f"SELECT state, run_id, admitted_at_us, settled_at_us FROM {OCCURRENCES}"
+    ).fetchone()
+    assert row == ("skipped", None, None, NOW)
+
+
+def test_a_retry_after_empty_window_returns_the_same_terminal_result(
+    owned: m1.Owned,
+) -> None:
+    admission = FakeAdmission(owned)
+    summariser = FakeSummariser()
+    writer = FakeWriter(owned)
+    first = run(owned, admission=admission, summariser=summariser, writer=writer)
+    second = run(owned, admission=admission, summariser=summariser, writer=writer)
+    assert second == first
+    assert (second.state, second.refusal) == ("skipped", "empty_activity_window")
+    assert admission.calls == 0
+    assert summariser.calls == 0
+    assert writer.calls == 0
+    assert count(owned, OCCURRENCES) == 1
+    assert count(owned, ARTIFACTS) == 0
+    assert count(owned, REFERENCES) == 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(StorageError("the run query was incomplete"), id="incomplete"),
+        pytest.param(RuntimeError("the run query failed"), id="failed"),
+    ],
+)
+def test_a_failed_or_incomplete_query_cannot_establish_empty(
+    owned: m1.Owned, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def fail_query(*args: object, **kwargs: object) -> tuple[str, ...]:
+        raise error
+
+    monkeypatch.setattr(summary, "read_visible_completed_runs", fail_query)
+    admission = FakeAdmission(owned)
+    summariser = FakeSummariser()
+    writer = FakeWriter(owned)
+    with pytest.raises(summary.SummaryRefused, match="read_scope_unavailable"):
         run(owned, admission=admission, summariser=summariser, writer=writer)
     assert admission.calls == 0
-    assert count(owned, OCCURRENCES) == 1  # recorded pending; behaviour is still open
+    assert summariser.calls == 0
+    assert writer.calls == 0
+    row = owned.connection.execute(
+        f"SELECT state, run_id, settled_at_us FROM {OCCURRENCES}"
+    ).fetchone()
+    assert row[0] == "failed"
+    assert row[1] is None
+    assert row[2] == NOW
     assert count(owned, ARTIFACTS) == 0
+    assert count(owned, REFERENCES) == 0
+
+
+def test_an_unauthorised_query_cannot_establish_empty(owned: m1.Owned) -> None:
+    admission = FakeAdmission(owned)
+    summariser = FakeSummariser()
+    writer = FakeWriter(owned)
+    with pytest.raises(summary.SummaryRefused, match="unauthorised"):
+        run(
+            owned,
+            admission=admission,
+            summariser=summariser,
+            writer=writer,
+            viewer="someone-else",
+        )
+    assert admission.calls == 0
+    assert summariser.calls == 0
+    assert writer.calls == 0
+    row = owned.connection.execute(
+        f"SELECT state, run_id, settled_at_us FROM {OCCURRENCES}"
+    ).fetchone()
+    assert row == ("pending", None, None)
+    assert count(owned, ARTIFACTS) == 0
+    assert count(owned, REFERENCES) == 0
 
 
 def test_an_unauthorised_viewer_creates_no_artifact(owned: m1.Owned) -> None:

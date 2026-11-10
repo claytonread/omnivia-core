@@ -47,6 +47,17 @@ every call with `local_owner_label_grant` and Run records are filtered to Workfl
 whose current status is completed. A future authenticated multi-principal authority
 replaces that one check, not the refusal shape.
 
+**Owner decision D1 (11 November 2026).** A successful authorised read-scope query that
+finds zero completed visible Workflow Runs is a terminal outcome: the occurrence is
+recorded `skipped` (the only terminal 0098 state meaning no run and no content), settled
+inside its occurrence window, and nothing else is created — no 0097 reference, no 0019
+artifact row, no summary text, no provider call, no execution slot. The occurrence table
+has no durable reason column, so a replay derives the empty-window meaning from the
+stored instants (settled inside the window vs a missed occurrence settled outside it); a
+future dispatcher that adds another `skipped` source needs that reason column. A failed,
+incomplete or unauthorised read-scope query is never classified as empty: unauthorised
+stays the existing bounded refusal and a failed/incomplete query is a bounded failure.
+
 **Activation.** The producer is off by default and refuses with `activation_gate` unless
 B2 step 6 (enforced budget) and D15 (supported execution profile) are both present. The
 five frozen B2 pilot ceilings are carried unchanged from the 4 November resolution
@@ -59,7 +70,8 @@ Residuals owned outside this module:
 
 - real B2 step admission and run driver (including the producing step's own terminal write),
   artifact custody/byte writer, the provider summariser, producer-first registration and
-  decoder parity, empty-window behaviour (still an open owner/engineering decision),
+  decoder parity, empty-window presentation/parity (D1 is accepted and its Core terminal
+  no-effect outcome is implemented below; the UI parity evidence is still owed),
   title-emptiness parity with the display/wire, and live evidence;
 - multi-transaction crash and idempotent admission: the occurrence row, run admission, the
   reference declaration and the 0019 row are separate fenced transactions, so a crash after
@@ -130,6 +142,7 @@ SUMMARY_REFUSALS: Final = (
     "occurrence_in_rolling_window",
     "catch_up_refused",
     "empty_activity_window",
+    "read_scope_unavailable",
     "unauthorised",
     "step_title_unavailable",
     "run_admission_failed",
@@ -761,11 +774,29 @@ def _replay(
             reference_state=reference_state,
             words=words,
         )
+    if record.state == "skipped":
+        # 0098 has no durable reason column. The composition writes exactly two `skipped`
+        # sources, distinguishable from the stored instants: a missed occurrence is settled
+        # after its occurrence window (or outside it), while D1's empty-window terminal is
+        # settled inside the window by a successful authorised query. A future dispatcher
+        # that adds another skip source needs the durable reason column; this derivation is
+        # exact for the states this composition itself writes.
+        inside_window = (
+            record.settled_at_us is not None
+            and record.settled_at_us - record.scheduled_for_us
+            <= OCCURRENCE_WINDOW_US
+        )
+        return SummaryOutcome(
+            occurrence_id=record.occurrence_id,
+            scheduled_for_us=record.scheduled_for_us,
+            state=record.state,
+            refusal="empty_activity_window" if inside_window else "catch_up_refused",
+        )
     return SummaryOutcome(
         occurrence_id=record.occurrence_id,
         scheduled_for_us=record.scheduled_for_us,
         state=record.state,
-        refusal="catch_up_refused" if record.state == "skipped" else None,
+        refusal=None,
     )
 
 
@@ -958,11 +989,47 @@ def run_summary_occurrence(
         slot=slot,
         created_at_us=now,
     )
-    visible = read_visible_completed_runs(
-        connection, workspace_id=workspace, viewer_id=viewer_id
-    )
+    try:
+        visible = read_visible_completed_runs(
+            connection, workspace_id=workspace, viewer_id=viewer_id
+        )
+    except SummaryRefused:
+        # Unauthorised stays the existing bounded refusal (the occurrence is not terminal).
+        raise
+    except Exception as error:
+        # Owner decision D1: a failed or incomplete query cannot establish an empty window,
+        # so it is a bounded failure and never becomes the terminal empty outcome.
+        _mark_terminal(
+            connection,
+            identity,
+            record=record,
+            fencing_generation=fencing_generation,
+            state="failed",
+            settled_at_us=now,
+        )
+        raise SummaryRefused("read_scope_unavailable") from error
     if not visible:
-        raise SummaryRefused("empty_activity_window")
+        # Owner decision D1 (11 November 2026): a successful authorised query that finds
+        # zero completed visible Workflow Runs records the occurrence as terminal with no
+        # content or artifact effect. `skipped` is the only terminal 0098 state that means
+        # "no run was admitted and no content exists"; there is no durable reason column,
+        # so the empty-window meaning is derived on replay from the settlement instant
+        # falling inside the occurrence window. No reference, artifact row, summary text,
+        # provider call or execution slot is created or consumed beyond the bounded query.
+        settled = _mark_terminal(
+            connection,
+            identity,
+            record=record,
+            fencing_generation=fencing_generation,
+            state="skipped",
+            settled_at_us=now,
+        )
+        return SummaryOutcome(
+            occurrence_id=settled.occurrence_id,
+            scheduled_for_us=settled.scheduled_for_us,
+            state=settled.state,
+            refusal="empty_activity_window",
+        )
     try:
         recovered = run_admission.find_existing(
             connection,
