@@ -863,11 +863,14 @@ def test_another_workspace_never_resolves_this_reference(tmp_path: Path) -> None
 
 def test_the_module_is_not_registered_or_wired() -> None:
     root = Path(__file__).resolve().parents[5]
+    # The only module allowed to import the foundation is the disabled producer
+    # composition; neither is referenced by any route, handler, registry or wire module.
+    allowed_importers = {"chat_workspace_activity_summary.py"}
     hits = [
         path
         for path in root.joinpath("packages/omnivia-core-runtime/src").rglob("*.py")
         if "chat_artifact_reference" in path.read_text(encoding="utf-8")
-        and path.name != "chat_artifact_reference.py"
+        and path.name not in ({"chat_artifact_reference.py"} | allowed_importers)
     ]
     assert hits == []
     registry = root / "packages/omnivia-core-runtime/src/omnivia_core_runtime/service/chat_part_registry.py"
