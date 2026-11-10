@@ -29,16 +29,16 @@ actions packet section 5.2.2 eight-member envelope digest -- not a task-content 
 (`{assignee, due, title}`); `requestDigest` is the SHA-256 over the canonical JSON of
 exactly `{conversationId, effectKind, payloadDigest, proposalId, revision, targetRef,
 targetRevision, workspaceId}`, stored in Core's columns as `sha256:` plus 64 lowercase hex.
-Both reuse the repository's RFC 8785 canonical-JSON helper. That helper is a serializer
-over the I-JSON input domain: it refuses `NaN`, `Infinity`, integers that do not convert
-losslessly to binary64, lone surrogates, non-string member names and duplicate member names,
-but it deliberately renders finite floats, so it is *not* by itself the packet's closed
-canonical form. The packet's remaining rules are enforced before hashing by this module's
-validators: `_mapping`/`_exact` accept only a plain string-keyed object with exactly the
-closed member set (Python mappings cannot carry a duplicate key, and the closed sets leave
-no room for one), every payload leaf is a closed tag, string or `null` so no float can be
-reached, the title's UTF-8 encode refuses a lone surrogate, and the instant is validated and
-canonicalised before it enters the document. The same intent and digest return the existing
+Both reuse the repository's sorted compact JSON helper (`to_canonical_json`): sorted member
+names, fixed `,`/`:` separators, no insignificant whitespace, and `NaN`/`Infinity` refused.
+That helper is not a full RFC 8785 implementation and is not by itself the packet's closed
+canonical form: it renders finite floats, arbitrary integers, integer member names (coerced
+by `json`) and lone surrogates (until a later UTF-8 encode fails). The packet's remaining
+rules are enforced before hashing by this module's validators: `_mapping`/`_exact` accept
+only a plain string-keyed object with exactly the closed member set (so no member name is
+coerced and Python mappings cannot carry a duplicate key), every payload leaf is a closed
+tag, string or `null` so no float can be reached, the title's UTF-8 encode refuses a lone
+surrogate, and the instant is validated and canonicalised before it enters the document. The same intent and digest return the existing
 task; a changed proposal identity, revision, conversation, target or payload changes the
 digest and conflicts, which needs a new intent and a fresh approval; one intent creates at
 most one task. The task row stores no second content digest: its reviewed content is bound
@@ -399,10 +399,12 @@ def _payload_digest(content: TaskContent) -> str:
 def payload_digest(payload: object) -> str:
     """`payloadDigest`: 64-hex SHA-256 over the canonical closed payload (packet 5.2.2).
 
-    The canonical form is the repository's RFC 8785 helper: sorted members, no
-    insignificant whitespace, and its I-JSON input domain already refuses floats, `NaN`,
-    `Infinity`, duplicate keys and lone surrogates. The payload is the normalised closed
-    content, so a trim/NFC-equivalent title and an equivalent RFC3339 spelling of one
+    The canonical form is the repository's sorted compact JSON helper: sorted members,
+    fixed separators, no insignificant whitespace, and `NaN`/`Infinity` refused. The packet's
+    closed-input rules (no floats, closed member set, no duplicate members, valid UTF-8) are
+    enforced by :func:`decode_task_content` before anything is serialised, so an unnormalised
+    float or lone surrogate cannot reach the digest. The payload is hashed in its normalised
+    closed form, so a trim/NFC-equivalent title and an equivalent RFC3339 spelling of one
     instant hash the same.
     """
     return _payload_digest(decode_task_content(payload))
