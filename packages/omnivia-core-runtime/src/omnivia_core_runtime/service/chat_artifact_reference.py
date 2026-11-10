@@ -47,8 +47,10 @@ on a `generating` revision; absence is not zero, and a late measurement is not a
 to a committed revision.
 
 The bounded display projection is intentionally *not* produced here: the `meta` derivation
-below is the Core reference's deterministic input fact, and the exact `artifact.card`
-payload remains the later producer-first registration's contract.
+below is the Core reference's deterministic input fact, frozen by owner decision D2 as
+``<media_type> · <content_length_bytes> B`` and produced by the one shared
+:func:`format_artifact_meta`; the exact `artifact.card` payload remains the later
+producer-first registration's contract.
 """
 
 from __future__ import annotations
@@ -117,6 +119,14 @@ MAX_ARTIFACT_REFERENCE_REVISION: Final = 2_147_483_647
 MAX_ARTIFACT_WORD_COUNT: Final = 100_000_000
 MAX_ARTIFACT_TITLE_BYTES: Final = 256
 MAX_ARTIFACT_META_BYTES: Final = 1024
+
+#: Owner decision D2 (11 November 2026): the one frozen separator in the artifact meta
+#: string, and the canonical media-type grammar the formatter validates. The producer form
+#: is authoritative; the Platform display/fixture formatter mirrors it.
+META_SEPARATOR: Final = " · "
+_CANONICAL_MEDIA_TYPE: Final = re.compile(
+    r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$"
+)
 
 #: The existing 0019 table this module maps onto -- never a second byte store.
 _ARTIFACTS: Final = "omnivia_runtime_artifacts"
@@ -560,6 +570,11 @@ def complete_artifact_reference(
         if facts is None:
             raise ArtifactReferenceRefused("missing_object")
         run_id, run_step_id, media_type, checksum, byte_length = facts
+        canonical_media_type = _canonical_media_type(media_type)
+        canonical_byte_length = _content_length(byte_length)
+        if canonical_media_type is None or canonical_byte_length is None:
+            # D2: invalid meta input is not ready-able; no reference or artifact is created.
+            raise ArtifactReferenceRefused("invalid_payload")
         if (run_id, run_step_id) != (current.run_id, current.run_step_id):
             raise ArtifactReferenceRefused("missing_object")
         produced = connection.execute(
@@ -585,8 +600,8 @@ def complete_artifact_reference(
             (
                 artifact,
                 checksum,
-                byte_length,
-                media_type,
+                canonical_byte_length,
+                canonical_media_type,
                 completed_at,
                 workspace,
                 reference,
@@ -800,13 +815,38 @@ def _derive_state(
     raise ArtifactReferenceRefused("interrupted_unknown")
 
 
-def _meta(media_type: str | None, content_length_bytes: int | None) -> str:
-    """The bounded meta display fact derived only from the 0019 row's two columns."""
-    if media_type is None or content_length_bytes is None:
+def _canonical_media_type(value: object) -> str | None:
+    """The validated canonical media type: lower-case type/subtype, no parameters."""
+    if type(value) is not str or _CANONICAL_MEDIA_TYPE.fullmatch(value) is None:
+        return None
+    return value
+
+
+def _content_length(value: object) -> int | None:
+    """A non-negative integer byte count, booleans excluded."""
+    if type(value) is not int or isinstance(value, bool) or value < 0:
+        return None
+    return value
+
+
+def format_artifact_meta(
+    media_type: str | None, content_length_bytes: int | None
+) -> str:
+    """The owner-frozen D2 artifact meta string.
+
+    Exactly ``<media_type> · <content_length_bytes> B`` over the validated canonical media
+    type and a non-negative integer byte count: plain base-10 digits, no grouping, rounding,
+    KB/locale conversion, and zero renders as ``0 B``. Missing or invalid input returns the
+    empty string, which is this module's existing unavailable path -- no meta is invented.
+    The producer form is authoritative; the Platform display/fixture formatter mirrors it.
+    """
+    canonical = _canonical_media_type(media_type)
+    length = _content_length(content_length_bytes)
+    if canonical is None or length is None:
         return ""
-    meta = f"{media_type} ({content_length_bytes} bytes)"
+    meta = f"{canonical}{META_SEPARATOR}{length} B"
     if len(meta.encode("utf-8")) > MAX_ARTIFACT_META_BYTES:  # pragma: no cover - bounded inputs
-        raise ArtifactReferenceRefused("invalid_payload")
+        return ""
     return meta
 
 
@@ -844,7 +884,9 @@ def read_artifact_reference(
         revision=current.revision,
         state=state,
         title=current.title,
-        meta=_meta(current.media_type, current.content_length_bytes) if state == _READY else "",
+        meta=format_artifact_meta(current.media_type, current.content_length_bytes)
+        if state == _READY
+        else "",
         words=current.words if state == _GENERATING else None,
     )
 
@@ -857,6 +899,7 @@ __all__ = [
     "MAX_ARTIFACT_REFERENCE_REVISION",
     "MAX_ARTIFACT_TITLE_BYTES",
     "MAX_ARTIFACT_WORD_COUNT",
+    "META_SEPARATOR",
     "TITLE_DECLARED",
     "TITLE_DECLARED_NONE",
     "ArtifactReferenceRefused",
@@ -866,5 +909,6 @@ __all__ = [
     "complete_artifact_reference",
     "declare_artifact_reference",
     "fail_artifact_reference",
+    "format_artifact_meta",
     "read_artifact_reference",
 ]

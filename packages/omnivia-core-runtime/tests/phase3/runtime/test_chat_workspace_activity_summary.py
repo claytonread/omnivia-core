@@ -626,9 +626,25 @@ def test_one_occurrence_produces_one_private_summary_artifact(owned: m1.Owned) -
     assert (reference.state, reference.revision, reference.words) == ("ready", 1, None)
     assert outcome.words == 3
     assert reference.title == "Weekly activity summary"
-    assert reference.meta == "text/markdown (17 bytes)"
+    assert reference.meta == "text/markdown · 17 B"
+    assert outcome.meta == "text/markdown · 17 B"
     assert count(owned, OCCURRENCES) == 1
     assert count(owned, ARTIFACTS) == 1
+
+
+def test_the_composition_meta_uses_the_frozen_d2_format(owned: m1.Owned) -> None:
+    admission, summariser, writer = ready_fixture(owned, text="x" * 1024)
+    outcome = run(owned, admission=admission, summariser=summariser, writer=writer)
+    assert outcome.meta == "text/markdown · 1024 B"
+    reference = artifact.read_artifact_reference(
+        owned.connection,
+        workspace_id=WORKSPACE_ID,
+        reference_id=outcome.reference_id,
+        viewer_id=VIEWER,
+    )
+    assert reference.meta == outcome.meta
+    # The composition path uses the one shared Core formatter, not its own formatting.
+    assert outcome.meta == artifact.format_artifact_meta("text/markdown", 1024)
 
 
 def test_a_replay_resolves_to_the_same_run_and_artifact(owned: m1.Owned) -> None:
@@ -1150,6 +1166,7 @@ def test_a_summariser_failure_records_a_failed_reference_with_no_row(
     outcome = run(owned, admission=admission, summariser=summariser, writer=writer)
     assert (outcome.state, outcome.reference_state) == ("admitted", "failed")
     assert outcome.words is None
+    assert outcome.meta == ""  # no content: the existing unavailable path
     assert outcome.refusal == "summariser_failed"
     assert count(owned, ARTIFACTS) == 0
     replay = run(owned, admission=admission, summariser=summariser, writer=writer)

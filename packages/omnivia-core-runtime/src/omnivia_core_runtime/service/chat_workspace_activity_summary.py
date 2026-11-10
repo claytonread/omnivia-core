@@ -27,7 +27,9 @@ and at most one private summary artifact:
    no second run is created; conflicting or unprovable port answers are bounded refusals
    that leave the pending occurrence uncorrupted;
 5. a summariser port produces the summary text (a port only; this module never calls a
-   provider and makes no network request);
+   provider and makes no network request). Every returned meta is the owner-frozen D2
+   string from the foundation's one `format_artifact_meta` formatter -- never a second
+   Core-side formatting;
 6. the produced text is written as the one 0019 artifact row through an artifact-writer
    port (custody remains open; the port is not implemented here);
 7. the 0097 reference declares the revision with the named step's authoritative title and
@@ -325,6 +327,9 @@ class SummaryOutcome:
     reference_id: str | None = None
     revision: int | None = None
     reference_state: str | None = None
+    #: The owner-frozen D2 meta string from the foundation's one formatter; "" is the
+    #: existing unavailable path (no content, failed/cancelled or invalid meta input).
+    meta: str | None = None
     words: int | None = None
     refusal: str | None = None
 
@@ -749,6 +754,7 @@ def _replay(
     if record.state == "admitted":
         reference_state: str | None = None
         revision: int | None = None
+        meta: str | None = None
         words: int | None = None
         try:
             view = artifact.read_artifact_reference(
@@ -759,6 +765,7 @@ def _replay(
             )
             reference_state = view.state
             revision = view.revision
+            meta = view.meta
             words = view.words
         except artifact.ArtifactReferenceRefused as error:
             if error.reason in ("unauthorised", "invalid_reference"):
@@ -772,6 +779,7 @@ def _replay(
             reference_id=record.occurrence_id,
             revision=revision,
             reference_state=reference_state,
+            meta=meta,
             words=words,
         )
     if record.state == "skipped":
@@ -1246,6 +1254,9 @@ def _admitted_outcome(
         reference_id=reference.reference_id,
         revision=reference.revision,
         reference_state=reference.lifecycle,
+        meta=artifact.format_artifact_meta(
+            reference.media_type, reference.content_length_bytes
+        ),
         words=words,
         refusal=refusal,
     )

@@ -552,7 +552,7 @@ def test_completion_maps_the_0019_row_and_derives_meta(seeded: m1.Owned) -> None
         MEDIA_TYPE,
     )
     read = view(seeded)
-    assert (read.state, read.meta) == ("ready", f"{MEDIA_TYPE} ({LENGTH} bytes)")
+    assert (read.state, read.meta) == ("ready", f"{MEDIA_TYPE} · {LENGTH} B")
     assert read.words is None
     # The 0019 row itself is untouched and still append-only.
     assert (
@@ -562,6 +562,54 @@ def test_completion_maps_the_0019_row_and_derives_meta(seeded: m1.Owned) -> None
         ).fetchone()[0]
         == 1
     )
+
+
+def test_the_frozen_d2_meta_format_covers_1024_zero_and_large_plain_digits() -> None:
+    """Owner D2: `<media_type> · <content_length_bytes> B`, plain base-10, no locale."""
+    assert art.format_artifact_meta("text/markdown", 1024) == "text/markdown · 1024 B"
+    assert art.format_artifact_meta("text/markdown", 0) == "text/markdown · 0 B"
+    assert (
+        art.format_artifact_meta("application/ld+json", 9_007_199_254_740_993)
+        == "application/ld+json · 9007199254740993 B"
+    )
+    assert art.META_SEPARATOR == " · "
+
+
+def test_invalid_or_missing_meta_input_follows_the_unavailable_path() -> None:
+    for media_type, length in (
+        (None, 5),
+        (MEDIA_TYPE, None),
+        ("Text/Plain", 5),  # not canonical lower-case
+        ("text", 5),  # no subtype
+        ("text/", 5),
+        ("text/markdown; charset=utf-8", 5),  # parameters are not the canonical media type
+        (MEDIA_TYPE, -1),
+        (MEDIA_TYPE, True),
+        (MEDIA_TYPE, 5.0),
+    ):
+        assert art.format_artifact_meta(media_type, length) == ""  # type: ignore[arg-type]
+
+
+def test_invalid_meta_input_cannot_complete_a_ready_reference(seeded: m1.Owned) -> None:
+    """Invalid input follows the unavailable path; it never creates a ready reference."""
+    declare(seeded)
+    add_artifact(seeded, media_type="Text/Plain")  # 0019 admits upper-case; canonical input does not
+    with refused("invalid_payload"):
+        complete(seeded)
+    # The revision never became ready and maps no artifact row; the unmapped row leaves the
+    # derived answer truthfully interrupted, never a fabricated meta fact.
+    assert stored(seeded)[0] == "generating"
+    assert stored(seeded)[4] is None
+    assert stored(seeded)[7] is None
+    assert (
+        seeded.connection.execute(
+            f"SELECT COUNT(*) FROM {TABLES} WHERE workspace_id = ? AND artifact_id IS NOT NULL",
+            (WORKSPACE_ID,),
+        ).fetchone()[0]
+        == 0
+    )
+    with refused("interrupted_unknown"):
+        view(seeded)
 
 
 def test_completion_without_the_row_is_missing_object(seeded: m1.Owned) -> None:
@@ -835,7 +883,7 @@ def test_an_authorised_reopen_reads_the_committed_reference_back(
             viewer_id=VIEWER,
         )
         assert read.state == "ready"
-        assert read.meta == f"{MEDIA_TYPE} ({LENGTH} bytes)"
+        assert read.meta == f"{MEDIA_TYPE} · {LENGTH} B"
         with refused("unauthorised"):
             art.read_artifact_reference(
                 reopened,
