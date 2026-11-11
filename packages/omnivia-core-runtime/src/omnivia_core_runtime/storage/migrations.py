@@ -142,14 +142,18 @@ def canonical_schema_fingerprint() -> SchemaFingerprint:
     while no service held the workspace is accepted as canonical.
 
     Rebuilding the baseline and every migration in memory keeps the oracle where the
-    reviewed artifacts are. The cache is safe because those artifacts are packaged
-    files: they cannot change within a process lifetime.
+    reviewed artifacts are. It applies them through `execute_script`, the same
+    statement splitter the runtime uses: `executescript` retains inline SQL comments
+    in `sqlite_master` on the stored object SQL, while `execute_script` drops them,
+    so the two paths would otherwise derive different digests from one schema. The
+    cache is safe because those artifacts are packaged files: they cannot change
+    within a process lifetime.
     """
     connection = sqlite3.connect(":memory:")
     try:
-        connection.executescript(phase0_baseline_sql())
+        execute_script(connection, phase0_baseline_sql())
         for migration in load_migrations():
-            connection.executescript(migration.sql)
+            execute_script(connection, migration.sql)
         return fingerprint_schema(connection)
     finally:
         connection.close()
