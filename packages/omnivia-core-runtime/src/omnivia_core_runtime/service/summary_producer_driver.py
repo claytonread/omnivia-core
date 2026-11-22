@@ -31,8 +31,15 @@ from omnivia_core_runtime.service.chat_workspace_activity_summary import (
     read_visible_completed_runs,
 )
 from omnivia_core_runtime.service.runtime_scheduler import RuntimeClaim
+from omnivia_core_runtime.service.workflow_runtime import workflow_run_step_id
 from omnivia_core_runtime.service.workspace_summary_workflow import (
-    WORKSPACE_SUMMARY_STEP_KIND,
+    WORKSPACE_SUMMARY_COMPONENT_ID,
+    WORKSPACE_SUMMARY_COMPONENT_VERSION,
+    WORKSPACE_SUMMARY_STEP_ID,
+)
+from omnivia_core_runtime.storage.workflow_runs import (
+    read_workflow_plan,
+    read_workflow_run_binding,
 )
 
 #: Machine-readable outcomes; never a fabricated success.
@@ -40,7 +47,6 @@ OUTCOME_SUCCEEDED: Final = "succeeded"
 OUTCOME_EMPTY: Final = "empty"
 OUTCOME_NOT_NAMED_STEP: Final = "not_named_step"
 
-_SUMMARY_STEP_KIND: Final = WORKSPACE_SUMMARY_STEP_KIND
 _STEP_KIND_SQL: Final = (
     "SELECT step_kind FROM omnivia_runtime_run_steps "
     "WHERE workspace_id = ? AND run_id = ? AND run_step_id = ?"
@@ -80,15 +86,50 @@ class SummaryProducerOutcome:
 
 
 def _named_step(connection: sqlite3.Connection, claim: RuntimeClaim) -> bool:
+    """Whether the claim is this plan's named deterministic Write step.
+
+    The step's own route is `deterministic`; the owner-selected identity is the sealed
+    plan's step id/component. Both are checked, and the canonical runtime step id is
+    re-derived from the verified binding rather than trusted from the claim.
+    """
     row = connection.execute(
         _STEP_KIND_SQL, (claim.workspace_id, claim.run_id, claim.run_step_id)
     ).fetchone()
-    if row is None or str(row[0]) != _SUMMARY_STEP_KIND:
+    if row is None or str(row[0]) != "workflow.deterministic":
         return False
     definition = connection.execute(
         _RUN_DEFINITION_SQL, (claim.workspace_id, claim.run_id)
     ).fetchone()
-    return definition is not None and str(definition[0]) == "workflow"
+    if definition is None or str(definition[0]) != "workflow":
+        return False
+    binding = read_workflow_run_binding(
+        connection, workspace_id=claim.workspace_id, run_id=claim.run_id
+    )
+    if binding is None:
+        return False
+    plan = read_workflow_plan(
+        connection,
+        workspace_id=claim.workspace_id,
+        workflow_id=binding.workflow_id,
+        workflow_version=binding.workflow_version,
+    )
+    if plan is None:
+        return False
+    expected = workflow_run_step_id(
+        workspace_id=claim.workspace_id,
+        run_id=claim.run_id,
+        plan_hash=binding.plan_hash,
+        step_id=WORKSPACE_SUMMARY_STEP_ID,
+    )
+    if expected != claim.run_step_id:
+        return False
+    for step in plan.steps:
+        if step.step_id == WORKSPACE_SUMMARY_STEP_ID:
+            return (
+                step.component_id == WORKSPACE_SUMMARY_COMPONENT_ID
+                and step.component_version == WORKSPACE_SUMMARY_COMPONENT_VERSION
+            )
+    return False
 
 
 def dispatch_summary_claim(

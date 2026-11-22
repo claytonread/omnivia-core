@@ -6,9 +6,9 @@ DETERMINISTIC step naming the Core producer component. It does not seal, admit, 
 for dispatch or activate anything; B2's canonical plan sealing still has to choose the
 plan, and the deterministic implementation registry is not a production dispatcher.
 
-The step route is also the canonical `step_kind` suffix a B2 step row carries
-(`workflow.write-summary-artifact`), so the producer driver can prove it was handed the
-named step rather than any other deterministic work.
+The step route is the execution class (`deterministic`), so the canonical B2 step kind is
+`workflow.deterministic`; the producer driver proves the owner-selected step by the sealed
+plan's step id and component, not by the generic kind alone.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from omnivia_core_runtime.service.workflow_runtime import workflow_step_kind
 WORKSPACE_SUMMARY_WORKFLOW_ID: Final = "workspace.activity.summary"
 WORKSPACE_SUMMARY_WORKFLOW_VERSION: Final = "1.0.0"
 WORKSPACE_SUMMARY_STEP_ID: Final = "write_summary_artifact"
-WORKSPACE_SUMMARY_STEP_ROUTE: Final = "write_summary_artifact"
+WORKSPACE_SUMMARY_STEP_ROUTE: Final = "deterministic"
 WORKSPACE_SUMMARY_COMPONENT_ID: Final = "workspace.activity.summary.write"
 WORKSPACE_SUMMARY_COMPONENT_VERSION: Final = "1.0.0"
 #: The exact canonical `step_kind` B2 opens for this step.
