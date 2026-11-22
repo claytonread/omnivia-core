@@ -49,7 +49,13 @@ def seeded(tmp_path: Path) -> Iterator[m1.Owned]:
     holder.connection.close()
 
 
-def write(holder: m1.Owned, blobs_root: Path, content: bytes = b"# summary\nok\n", title: str | None = TITLE) -> summary.SummaryArtifactReceipt | None:
+def write(
+    holder: m1.Owned,
+    blobs_root: Path,
+    content: bytes = b"# summary\nok\n",
+    title: str | None = TITLE,
+    run_step_id: str = STEP_ID,
+) -> summary.SummaryArtifactReceipt | None:
     return summary.write_summary_artifact(
         holder.connection,
         holder.identity,
@@ -58,7 +64,7 @@ def write(holder: m1.Owned, blobs_root: Path, content: bytes = b"# summary\nok\n
         blobs_root=blobs_root,
         reference_id=REFERENCE,
         run_id=RUN_ID,
-        run_step_id=STEP_ID,
+        run_step_id=run_step_id,
         title=title,
         content=content,
         declared_at_us=BASE_US + 10_000,
@@ -178,6 +184,143 @@ def test_declared_none_is_preserved_and_words_stay_absent(seeded: m1.Owned, tmp_
         seeded.connection, workspace_id=WS, reference_id=REFERENCE, viewer_id=VIEWER
     )
     assert card["title"] == "" and "words" not in card
+
+
+def test_the_published_summary_is_registered_in_the_blob_catalogue(
+    seeded: m1.Owned, tmp_path: Path
+) -> None:
+    from omnivia_core_runtime.storage.agent_runtime import read_blob_availability
+
+    receipt = write(seeded, tmp_path / "blobs")
+    assert receipt is not None
+    available = read_blob_availability(
+        seeded.connection, workspace_id=WS, content_checksum=receipt.content_digest
+    )
+    assert available.available is True
+    assert available.content_length_bytes == receipt.content_length_bytes
+    # Actual authorised read-back proves the registered bytes are the published bytes.
+    read = summary.read_summary_artifact(
+        seeded.connection,
+        tmp_path / "blobs",
+        workspace_id=WS,
+        reference_id=REFERENCE,
+        viewer_id=VIEWER,
+    )
+    assert read.content == b"# summary\nok\n"
+
+
+def test_empty_composition_writes_no_artifact_or_reference(
+    seeded: m1.Owned, tmp_path: Path
+) -> None:
+    assert (
+        summary.write_activity_summary_artifact(
+            seeded.connection,
+            seeded.identity,
+            workspace_id=WS,
+            fencing_generation=seeded.generation,
+            blobs_root=tmp_path / "blobs",
+            reference_id=REFERENCE,
+            run_id=RUN_ID,
+            run_step_id=STEP_ID,
+            title=TITLE,
+            summary=b"",
+            declared_at_us=BASE_US + 10_000,
+        )
+        is None
+    )
+    assert (
+        seeded.connection.execute("SELECT COUNT(*) FROM chat_artifact_references").fetchone()[0]
+        == 0
+    )
+    assert (
+        seeded.connection.execute("SELECT COUNT(*) FROM omnivia_runtime_artifacts").fetchone()[0]
+        == 0
+    )
+    assert (
+        seeded.connection.execute(
+            "SELECT COUNT(*) FROM omnivia_blob_objects WHERE workspace_id = ?", (WS,)
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_aborted_after_the_0019_row_derives_interrupted_unknown(
+    seeded: m1.Owned, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("abort after the artifact row")
+
+    monkeypatch.setattr(art, "complete_artifact_reference", boom)
+    with pytest.raises(RuntimeError):
+        write(seeded, tmp_path / "blobs")
+    # The 0019 row exists and the revision is still generating: the truthful answer is
+    # interrupted_unknown, never ready.
+    with pytest.raises(art.ArtifactReferenceRefused, match="^interrupted_unknown$"):
+        art.read_artifact_reference(
+            seeded.connection, workspace_id=WS, reference_id=REFERENCE, viewer_id=VIEWER
+        )
+
+
+def _second_step(holder: m1.Owned) -> None:
+    second = "step-c11-second"
+    with m18.guarded(holder):
+        m18.insert_step(
+            holder, run_step_id=second, ordinal=2, step_kind="plan",
+            created_at_us=BASE_US + 3,
+        )
+    with l2a.writer(holder) as writer:
+        writer.record_step_status(
+            run_step_id=second, status="running", observed_at_us=BASE_US + 4
+        )
+
+
+def test_a_revision_two_needs_a_new_step_and_late_revision_cannot_win(
+    seeded: m1.Owned, tmp_path: Path
+) -> None:
+    first = write(seeded, tmp_path / "blobs")
+    assert first is not None
+    _second_step(seeded)
+    second = write(
+        seeded,
+        tmp_path / "blobs",
+        content=b"# summary\ntwo\n",
+        title=f"{TITLE} revised",
+        run_step_id="step-c11-second",
+    )
+    assert second is not None
+    assert (first.revision, second.revision) == (1, 2)
+    current = art.read_artifact_reference(
+        seeded.connection, workspace_id=WS, reference_id=REFERENCE, viewer_id=VIEWER
+    )
+    assert (current.state, current.revision, current.revision) == ("ready", 2, 2)
+    with pytest.raises(art.ArtifactReferenceRefused, match="^stale_revision$"):
+        art.read_artifact_reference(
+            seeded.connection,
+            workspace_id=WS,
+            reference_id=REFERENCE,
+            viewer_id=VIEWER,
+            revision=1,
+        )
+    assert (
+        summary.compose_artifact_card(
+            seeded.connection, workspace_id=WS, reference_id=REFERENCE, viewer_id=VIEWER
+        )["revision"]
+        == 2
+    )
+
+
+def test_read_back_rehashes_the_registered_bytes(seeded: m1.Owned, tmp_path: Path) -> None:
+    receipt = write(seeded, tmp_path / "blobs")
+    assert receipt is not None
+    receipt.blob_path.write_bytes(b"tampered")
+    with pytest.raises(summary.SummaryArtifactRefused, match="missing_object"):
+        summary.read_summary_artifact(
+            seeded.connection,
+            tmp_path / "blobs",
+            workspace_id=WS,
+            reference_id=REFERENCE,
+            viewer_id=VIEWER,
+        )
 
 
 def test_a_missing_blob_cannot_read_back(seeded: m1.Owned, tmp_path: Path) -> None:

@@ -43,7 +43,11 @@ from omnivia_core_runtime.service.chat_part_registry import (
     ARTIFACT_CARD_PART_TYPE,
     validate_registered_payload,
 )
-from omnivia_core_runtime.storage.agent_runtime import append_artifact
+from omnivia_core_runtime.storage.agent_runtime import (
+    append_artifact,
+    read_blob_availability,
+    runtime_writer,
+)
 from omnivia_core_runtime.workspace.blob_publication import (
     blob_is_intact,
     blob_path,
@@ -130,6 +134,85 @@ def _append_artifact_row(
     )
 
 
+def _register_blob_object(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    content_digest: str,
+    content_length_bytes: int,
+    now_us: int,
+) -> None:
+    """Register the published bytes in the immutable blob catalogue.
+
+    This is the smallest legitimate custody registration: a verified content identity in
+    `omnivia_blob_objects`, so `read_blob_availability` can answer for the summary bytes
+    and a later retention/integrity pass can see the object. Retention/quota/gc policy is
+    still a separate accepted slice; this row only records the identity that exists.
+    """
+    available = read_blob_availability(
+        connection, workspace_id=workspace_id, content_checksum=content_digest
+    )
+    if available.available:
+        if available.content_length_bytes != content_length_bytes:
+            raise SummaryArtifactRefused("invalid_payload")
+        return
+    with runtime_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        writer.connection.execute(
+            "INSERT INTO omnivia_blob_objects "
+            "(workspace_id, content_digest, content_length_bytes, created_at_us, "
+            "verified_at_us) VALUES (?, ?, ?, ?, ?)",
+            (
+                workspace_id,
+                content_digest,
+                content_length_bytes,
+                now_us,
+                now_us,
+            ),
+        )
+
+
+def write_activity_summary_artifact(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    blobs_root: Path,
+    reference_id: str,
+    run_id: str,
+    run_step_id: str,
+    title: str | None,
+    summary: bytes | None,
+    declared_at_us: int,
+) -> SummaryArtifactReceipt | None:
+    """The B2 Write summary artifact step's entry point.
+
+    An empty/absent authorised summary writes nothing at all (owner rule: no artifact).
+    """
+    if not summary:
+        return None
+    return write_summary_artifact(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+        blobs_root=blobs_root,
+        reference_id=reference_id,
+        run_id=run_id,
+        run_step_id=run_step_id,
+        title=title,
+        content=summary,
+        declared_at_us=declared_at_us,
+    )
+
+
 def write_summary_artifact(
     connection: sqlite3.Connection,
     identity: ServiceInstanceIdentity,
@@ -183,6 +266,15 @@ def write_summary_artifact(
     # owner-only if this is the first publication on the workspace.
     blobs_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     blob = publish_blob(blobs_root, digest, content)
+    _register_blob_object(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+        content_digest=digest,
+        content_length_bytes=len(content),
+        now_us=declared_at_us,
+    )
 
     declared = artifact.declare_artifact_reference(
         connection,
