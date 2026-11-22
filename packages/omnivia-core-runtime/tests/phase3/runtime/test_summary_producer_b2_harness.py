@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import test_application_audit_idempotency_migration as m1
@@ -22,6 +23,21 @@ from omnivia_core_runtime.service import summary_producer_driver as driver
 from omnivia_core_runtime.service import workspace_summary_workflow as plan
 from omnivia_core_runtime.service.chat_workspace_activity_summary import SummaryRefused
 from omnivia_core_runtime.service.handlers.workflow import WORKFLOW_START_OPERATION
+from omnivia_core_runtime.service.summary_release import (
+    ApprovedSummaryRelease,
+    CoreSystemSummaryReleaseAuthority,
+    SummaryReleaseInvalid,
+)
+from omnivia_core_runtime.service.summary_runtime_worker import (
+    SummaryImplementationRegistry,
+    SummaryImplementationUnresolved,
+    SummaryRuntimeWorker,
+)
+from omnivia_core_runtime.service.summary_text import (
+    ReportingWindow,
+    SummaryIncomplete,
+    summarise,
+)
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from omnivia_core_runtime.storage.retrieval import CONFIGURED_LOCAL_OWNER
 
@@ -210,6 +226,135 @@ def test_b2_harness_failure_settles_and_never_shows_ready(
         )
     scheduler.fail(claim, failure=live.FATAL)
     assert live.run_status(owned, run_id) == "failed"
+
+
+def test_the_core_summariser_emits_the_owner_format_and_empty_is_no_artifact(
+    owned: m1.Owned, tmp_path: Path
+) -> None:
+    served = dispatcher(owned)
+    source = start(served, app.WORKFLOW_ID, app.WORKFLOW_VERSION, "idem-summary-format")
+    complete_both(owned, source)
+    source_run = __import__("omnivia_core_runtime.storage.agent_runtime", fromlist=["read_run"]).read_run(
+        owned.connection, workspace_id=WS, run_id=source
+    )
+    assert source_run is not None and source_run.finished_at is not None
+    from datetime import datetime
+
+    finished_us = int(
+        datetime.fromisoformat(source_run.finished_at).timestamp()
+        * 1_000_000
+    )
+    window = ReportingWindow(start_us=finished_us - 1, end_us=finished_us + 1)
+    text = summarise(
+        owned.connection, workspace_id=WS, viewer_id=VIEWER, window=window
+    )
+    assert text is not None
+    assert text.startswith("# Workspace Activity Summary\n\nReporting window (UTC): ")
+    assert "Completed workflow runs: 1\n" in text
+    assert "| workflow-review" in text
+    assert text.endswith("\n")
+    empty_window = ReportingWindow(start_us=finished_us + 10, end_us=finished_us + 20)
+    assert summarise(
+        owned.connection, workspace_id=WS, viewer_id=VIEWER, window=empty_window
+    ) is None
+    with pytest.raises(SummaryIncomplete):
+        summarise(
+            owned.connection, workspace_id=WS, viewer_id="not-the-owner", window=window
+        )
+
+
+def test_the_release_authority_and_registry_refuse_unapproved_material() -> None:
+    summary_plan = plan.workspace_summary_plan()
+    missing = CoreSystemSummaryReleaseAuthority(None)
+    assert (
+        missing(
+            workflow_id=plan.WORKSPACE_SUMMARY_WORKFLOW_ID,
+            workflow_version=plan.WORKSPACE_SUMMARY_WORKFLOW_VERSION,
+        )
+        is None
+    )
+    bad = ApprovedSummaryRelease(
+        release_id="release-bad",
+        workflow_id=plan.WORKSPACE_SUMMARY_WORKFLOW_ID,
+        workflow_version=plan.WORKSPACE_SUMMARY_WORKFLOW_VERSION,
+        plan=summary_plan,
+        plan_digest="sha256:" + "0" * 64,
+        component_implementation_digest="sha256:" + "8" * 64,
+        execution_profile_digest="sha256:" + "9" * 64,
+        effective_policy_digest="sha256:" + "a" * 64,
+    )
+    with pytest.raises(SummaryReleaseInvalid):
+        CoreSystemSummaryReleaseAuthority(bad)(
+            workflow_id=plan.WORKSPACE_SUMMARY_WORKFLOW_ID,
+            workflow_version=plan.WORKSPACE_SUMMARY_WORKFLOW_VERSION,
+        )
+    registry = SummaryImplementationRegistry()
+    assert registry.resolve(plan.WORKSPACE_SUMMARY_COMPONENT_ID, "1.0.0") == (
+        plan.WORKSPACE_SUMMARY_COMPONENT_ID
+    )
+    with pytest.raises(SummaryImplementationUnresolved):
+        registry.resolve(plan.WORKSPACE_SUMMARY_COMPONENT_ID, "1.0.1")
+
+
+def test_production_release_authority_and_worker_qualify_the_exact_step(
+    owned: m1.Owned, tmp_path: Path
+) -> None:
+    summary_plan = plan.workspace_summary_plan()
+    manifest = ApprovedSummaryRelease(
+        release_id="release-c11-approved",
+        workflow_id=plan.WORKSPACE_SUMMARY_WORKFLOW_ID,
+        workflow_version=plan.WORKSPACE_SUMMARY_WORKFLOW_VERSION,
+        plan=summary_plan,
+        plan_digest=summary_plan.content_hash,
+        component_implementation_digest="sha256:" + "8" * 64,
+        execution_profile_digest="sha256:" + "9" * 64,
+        effective_policy_digest="sha256:" + "a" * 64,
+    )
+    authority = CoreSystemSummaryReleaseAuthority(manifest)
+    base = app.resolver(app.release())
+
+    def resolve(**kwargs: Any) -> Any:
+        return authority(**kwargs) or base(**kwargs)
+
+    served = app.dispatcher(owned, resolve_release=resolve)
+    source = start(served, app.WORKFLOW_ID, app.WORKFLOW_VERSION, "idem-qual-source")
+    complete_both(owned, source)
+    run_id = summary_run(served, "idem-qual-summary")
+    scheduler = live.scheduler(owned)
+    worker = SummaryRuntimeWorker(
+        scheduler=scheduler,
+        registry=SummaryImplementationRegistry(),
+        blobs_root=tmp_path / "blobs",
+        summariser=lambda runs, initiating_user_id: "# qualified summary\n",
+        initiating_user_id=VIEWER,
+        reference_id=REFERENCE,
+        title="Weekly activity summary",
+        declared_at_us=live.WALL_US + 1_000,
+        enabled=True,
+    )
+    assert worker.run_once(owned.connection, owned.identity) == "succeeded"
+    assert live.run_status(owned, run_id) == "succeeded"
+    view = art.read_artifact_reference(
+        owned.connection, workspace_id=WS, reference_id=REFERENCE, viewer_id=VIEWER
+    )
+    assert (view.state, view.revision) == ("ready", 1)
+    assert (
+        driver.read_summary_through_step(
+            owned.connection,
+            tmp_path / "blobs",
+            workspace_id=WS,
+            reference_id=REFERENCE,
+            initiating_user_id=VIEWER,
+        )
+        == b"# qualified summary\n"
+    )
+    # The exact decision record is the admitted release/plan on the canonical Run.
+    row = owned.connection.execute(
+        "SELECT definition_id, definition_version FROM omnivia_runtime_runs "
+        "WHERE workspace_id = ? AND run_id = ?",
+        (WS, run_id),
+    ).fetchone()
+    assert tuple(row) == (plan.WORKSPACE_SUMMARY_WORKFLOW_ID, plan.WORKSPACE_SUMMARY_WORKFLOW_VERSION)
 
 
 def test_b2_harness_evidence_shape() -> None:
