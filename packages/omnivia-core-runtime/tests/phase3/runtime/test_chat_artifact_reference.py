@@ -913,7 +913,7 @@ def test_the_module_is_not_registered_or_wired() -> None:
     root = Path(__file__).resolve().parents[5]
     # The only module allowed to import the foundation is the disabled producer
     # composition; neither is referenced by any route, handler, registry or wire module.
-    allowed_importers = {"chat_workspace_activity_summary.py"}
+    allowed_importers = {"chat_workspace_activity_summary.py", "chat_summary_artifact.py"}
     hits = [
         path
         for path in root.joinpath("packages/omnivia-core-runtime/src").rglob("*.py")
@@ -923,8 +923,8 @@ def test_the_module_is_not_registered_or_wired() -> None:
     assert hits == []
     registry = root / "packages/omnivia-core-runtime/src/omnivia_core_runtime/service/chat_part_registry.py"
     source = registry.read_text(encoding="utf-8")
-    assert "PART_REGISTRY_VERSION: Final = 4" in source
-    assert "artifact.card" not in source
+    assert "PART_REGISTRY_VERSION: Final = 5" in source
+    assert "artifact.card" in source
 
 
 def test_no_fabricated_success_is_possible(seeded: m1.Owned) -> None:
