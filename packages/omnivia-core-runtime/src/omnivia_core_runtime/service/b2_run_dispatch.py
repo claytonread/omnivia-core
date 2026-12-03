@@ -24,28 +24,22 @@ from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.service import workspace_execution_slot as shared
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
 from omnivia_core_runtime.storage import b2_run_dispatch
-<<<<<<< HEAD
-from omnivia_core_runtime.storage.workspace_execution_slots import WORKLOAD_CHAT_B2
-=======
 from omnivia_core_runtime.storage.projections.runtime_run_summary import (
     read_runtime_run_summary,
 )
 from omnivia_core_runtime.storage.runtime_effect_head import read_effect_heads
->>>>>>> codex/core-r151-task-record
+from omnivia_core_runtime.storage.workspace_execution_slots import WORKLOAD_CHAT_B2
 
 __all__ = [
     "REASON_ATTEMPTS_EXHAUSTED",
     "REASON_EFFECT_EXPOSURE_UNRESOLVED",
     "REASON_EXECUTION_WINDOW_EXPIRED",
-<<<<<<< HEAD
-    "REASON_WORKSPACE_SLOT_CONFLICT",
-=======
     "REASON_PROVIDER_EXPOSURE_UNRESOLVED",
     "REASON_RELEASE_PRECEDES_RECONCILIATION",
     "REASON_RUN_NOT_TERMINAL",
     "REASON_TOOL_EXPOSURE_UNRESOLVED",
     "REASON_WAIT_UNRESOLVED",
->>>>>>> codex/core-r151-task-record
+    "REASON_WORKSPACE_SLOT_CONFLICT",
     "REASON_WORKSPACE_SLOT_OCCUPIED",
     "REASON_WORKSPACE_SLOT_RELEASED",
     "B2RunDispatchRefused",
@@ -58,18 +52,14 @@ __all__ = [
 REASON_ATTEMPTS_EXHAUSTED: Final = "attempts_exhausted"
 REASON_EFFECT_EXPOSURE_UNRESOLVED: Final = "effect_exposure_unresolved"
 REASON_EXECUTION_WINDOW_EXPIRED: Final = "execution_window_expired"
-<<<<<<< HEAD
 REASON_WORKSPACE_SLOT_OCCUPIED: Final = shared.REASON_WORKSPACE_SLOT_OCCUPIED
 REASON_WORKSPACE_SLOT_RELEASED: Final = shared.REASON_WORKSPACE_SLOT_RELEASED
 REASON_WORKSPACE_SLOT_CONFLICT: Final = shared.REASON_WORKSPACE_SLOT_CONFLICT
-=======
 REASON_PROVIDER_EXPOSURE_UNRESOLVED: Final = "provider_exposure_unresolved"
 REASON_RELEASE_PRECEDES_RECONCILIATION: Final = "release_precedes_reconciliation"
 REASON_RUN_NOT_TERMINAL: Final = "run_not_terminal"
 REASON_TOOL_EXPOSURE_UNRESOLVED: Final = "tool_exposure_unresolved"
 REASON_WAIT_UNRESOLVED: Final = "wait_unresolved"
-REASON_WORKSPACE_SLOT_OCCUPIED: Final = "workspace_slot_occupied"
->>>>>>> codex/core-r151-task-record
 
 
 class B2RunDispatchRefused(ValueError):
