@@ -7,6 +7,9 @@ consultation itself: migration 0025's durable stop request, read at
 handed to something that executes it -- on a fresh claim, on the advance out of a step
 that just succeeded, and on a retry.
 
+A scheduler may also opt in to refusing settlement under the same unsettled request
+(`refuses_settlement_under_stop`); the last section holds that and its default.
+
 Real SQLite through the real migrator, the real lease and guard, and the real stop
 writer throughout. Nothing here stubs the ledger, because the whole claim under test is
 that the gate reads it.
@@ -15,6 +18,7 @@ that the gate reads it.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -26,14 +30,22 @@ from omnivia_core_runtime.ownership.lease import acquire_lease
 from omnivia_core_runtime.service.material_dispatch_safety import (
     STOP_RUN_STOP_REQUESTED,
 )
-from omnivia_core_runtime.service.runtime_scheduler import RuntimeStopRequested
-from omnivia_core_runtime.storage.agent_runtime import append_run_step
+from omnivia_core_runtime.service.runtime_scheduler import (
+    RuntimeClaim,
+    RuntimeScheduler,
+    RuntimeSchedulingError,
+    RuntimeStopRequested,
+)
+from omnivia_core_runtime.storage.agent_runtime import append_run_step, read_run
 from omnivia_core_runtime.storage.connection import OpenMode, open_database
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
 from omnivia_core_runtime.storage.runtime_stop import (
     RunStopRequest,
+    read_unsettled_stop_request,
     runtime_stop_writer,
 )
+
+from omnivia_core.contracts.v1 import ApiError
 
 WORKSPACE_ID = m18.WORKSPACE_ID
 BASE_US = m18.BASE_US
@@ -349,3 +361,135 @@ def test_a_restart_with_no_recorded_intent_still_claims(owned: m1.Owned) -> None
         assert _scheduler(restarted).claim_next() is not None
     finally:
         restarted.connection.close()
+
+
+# --- (e) settlement under a stop, for the scheduler that opts in ----------------------
+
+_SETTLEMENTS = pytest.mark.parametrize(
+    ("settlement", "settled_status"), [("complete", "succeeded"), ("fail", "failed")]
+)
+
+
+def _claimed(holder: m1.Owned, *, opted_in: bool) -> tuple[RuntimeScheduler, RuntimeClaim]:
+    """One single-step run, claimed, so either settlement of it is the final one."""
+    _seed_run(holder, job_id="job-gate-t", run_id="run-gate-t", step_id="step-gate-t")
+    scheduler = _scheduler(holder)
+    if opted_in:
+        scheduler = replace(scheduler, refuses_settlement_under_stop=True)
+    claim = scheduler.claim_next()
+    assert claim is not None
+    return scheduler, claim
+
+
+def _stop_claimed_run(holder: m1.Owned) -> None:
+    _record_stop_intent(
+        holder,
+        job_id="job-gate-t",
+        run_id="run-gate-t",
+        stop_request_id="stop-gate-t",
+    )
+
+
+def _settle(scheduler: RuntimeScheduler, claim: RuntimeClaim, settlement: str) -> None:
+    if settlement == "complete":
+        scheduler.complete(claim, result_kind="runtime_completion", result={"ok": True})
+    else:
+        scheduler.fail(
+            claim,
+            failure=ApiError(
+                code="internal_non_recoverable",
+                message="the step failed",
+                retry_class="non_retryable",
+            ),
+        )
+
+
+def _traced(
+    holder: m1.Owned, scheduler: RuntimeScheduler, claim: RuntimeClaim, settlement: str
+) -> list[str]:
+    """Every SQL statement one settlement issues, in order."""
+    statements: list[str] = []
+    holder.connection.set_trace_callback(statements.append)
+    try:
+        _settle(scheduler, claim, settlement)
+    finally:
+        holder.connection.set_trace_callback(None)
+    return statements
+
+
+def _transaction_bounds(statements: list[str]) -> list[str]:
+    return [s for s in statements if s.startswith(("BEGIN", "COMMIT", "ROLLBACK"))]
+
+
+def _first(statements: list[str], *needles: str) -> int:
+    return next(i for i, s in enumerate(statements) if any(n in s for n in needles))
+
+
+@_SETTLEMENTS
+def test_an_opted_in_settlement_reads_the_stop_in_the_transaction_that_writes(
+    owned: m1.Owned, settlement: str, settled_status: str
+) -> None:
+    scheduler, claim = _claimed(owned, opted_in=True)
+
+    statements = _traced(owned, scheduler, claim, settlement)
+
+    assert _transaction_bounds(statements) == ["BEGIN IMMEDIATE", "COMMIT"]
+    assert statements.index("BEGIN IMMEDIATE") < _first(
+        statements, "omnivia_runtime_stop_requests"
+    ) < _first(statements, "INSERT ", "UPDATE ")
+    run = read_run(owned.connection, workspace_id=WORKSPACE_ID, run_id=claim.run_id)
+    assert run is not None and run.status == settled_status
+
+
+@_SETTLEMENTS
+def test_an_opted_in_settlement_under_an_unsettled_stop_writes_nothing(
+    owned: m1.Owned, settlement: str, settled_status: str
+) -> None:
+    scheduler, claim = _claimed(owned, opted_in=True)
+    _stop_claimed_run(owned)
+    stored = list(owned.connection.iterdump())
+    statements: list[str] = []
+    owned.connection.set_trace_callback(statements.append)
+
+    try:
+        with pytest.raises(RuntimeStopRequested, match=STOP_RUN_STOP_REQUESTED):
+            _settle(scheduler, claim, settlement)
+    finally:
+        owned.connection.set_trace_callback(None)
+
+    assert _transaction_bounds(statements) == ["BEGIN IMMEDIATE", "ROLLBACK"]
+    assert not any(s.startswith(("INSERT ", "UPDATE ", "DELETE ")) for s in statements)
+    assert list(owned.connection.iterdump()) == stored
+
+
+@_SETTLEMENTS
+def test_a_mismatched_claim_under_a_stop_is_still_refused_as_a_mismatch(
+    owned: m1.Owned, settlement: str, settled_status: str
+) -> None:
+    scheduler, claim = _claimed(owned, opted_in=True)
+    _stop_claimed_run(owned)
+
+    with pytest.raises(RuntimeSchedulingError) as refusal:
+        _settle(scheduler, replace(claim, runtime_attempt_number=2), settlement)
+
+    assert not isinstance(refusal.value, RuntimeStopRequested)
+
+
+@_SETTLEMENTS
+def test_a_scheduler_that_did_not_opt_in_settles_over_the_stop_as_before(
+    owned: m1.Owned, settlement: str, settled_status: str
+) -> None:
+    """The scope pin: the dispatch gate does not redefine generic terminal settlement."""
+    scheduler, claim = _claimed(owned, opted_in=False)
+    _stop_claimed_run(owned)
+
+    _settle(scheduler, claim, settlement)
+
+    run = read_run(owned.connection, workspace_id=WORKSPACE_ID, run_id=claim.run_id)
+    assert run is not None and run.status == settled_status
+    assert (
+        read_unsettled_stop_request(
+            owned.connection, workspace_id=WORKSPACE_ID, run_id=claim.run_id
+        )
+        is not None
+    )

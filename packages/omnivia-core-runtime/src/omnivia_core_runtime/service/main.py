@@ -137,6 +137,10 @@ from omnivia_core_runtime.service.source_capture import (
     SourceCaptureResult,
     capture_local_source,
 )
+from omnivia_core_runtime.service.summary_release import (
+    FirstPublicationSummaryReleaseAuthority,
+    SummaryFirstPublication,
+)
 from omnivia_core_runtime.service.transport import (
     LOCAL_SCHEME,
     LocalEndpoint,
@@ -304,6 +308,7 @@ def _build_production_application_surface(
     workflow_wait_policy: WaitResolutionPolicy | None = None,
     project_authority: ProjectAuthority = NO_PROJECTS,
     admission_authority: OutcomeAdmissionAuthority = NO_OUTCOME_ADMISSIONS,
+    summary_first_publication: SummaryFirstPublication | None = None,
 ) -> ProductionApplicationSurface:
     """Compose the exact production route for one live service.
 
@@ -395,6 +400,12 @@ def _build_production_application_surface(
     # test and development override, and the console-script entry point exposes no flag
     # that could reach it -- see `main()`.
     #
+    # The App-Release first publication (owner disposition of 27 November) is the one
+    # recorded exception: the host carries the SIGNED manifest bytes and the approved
+    # anchors in, and the wrapper answers first for the summary workflow only when the
+    # owner has separately recorded activation (`enabled=True`). With the default the
+    # publication is inert and the recorded authority answers exactly as before.
+    #
     # *The wait policy is still injected*, because this repository ships no approval
     # store: absent, `workflow.control`'s `resolve_wait` refuses at the domain step with
     # `dependency_unavailable`, which is the honest answer for a build that cannot say
@@ -407,6 +418,13 @@ def _build_production_application_surface(
             service=started, workspace_id=started.workspace_id
         )
     )
+    if summary_first_publication is not None:
+        release_authority = FirstPublicationSummaryReleaseAuthority(
+            recorded=release_authority,
+            publication=summary_first_publication.publication(),
+            trust_anchors=summary_first_publication.trust_anchors,
+            enabled=summary_first_publication.enabled,
+        )
     workflow = build_workflow_application_dispatcher(
         service=started,
         principal_id=LOCAL_PRINCIPAL,

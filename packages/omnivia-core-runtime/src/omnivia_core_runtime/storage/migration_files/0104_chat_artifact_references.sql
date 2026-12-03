@@ -1,5 +1,5 @@
 -- Chat artifact references: one reference, monotonic revisions, one 0019 row each
--- (R151 Q8/P0.4, packet section 6, row 11; migration 0097).
+-- (R151 Q8/P0.4, packet section 6, row 11; migration 0104).
 --
 -- Additive only. One append-only table, two indexes and three statement triggers on top of
 -- the existing `omnivia_runtime_artifacts` rows migration 0019 records. Nothing here

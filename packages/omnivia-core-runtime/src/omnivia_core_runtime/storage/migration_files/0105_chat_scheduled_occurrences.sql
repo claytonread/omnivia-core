@@ -1,5 +1,5 @@
 -- Scheduled occurrence record for the Workspace Activity Summary (R151 Q3/P0.9, Q8/P0.4;
--- migration 0098).
+-- migration 0105).
 --
 -- Additive only. One append-only occurrence table on top of the workflow-run substrate
 -- (0018 runs, steps and events). Nothing here creates a run, an artifact or a summary; the
@@ -35,7 +35,7 @@
 --
 -- What is deliberately absent: any path, URL, credential, provider, conversation or
 -- message content, and any summary text. The summary artifact itself lives in the existing
--- 0097 reference and 0019 artifact records, never here.
+-- 0104 reference and 0019 artifact records, never here.
 --
 -- Every comment in this file sits between statements and never inside one, for the same
 -- fingerprint-loader reason 0018 states.

@@ -77,6 +77,8 @@ class ScheduledRunProfile:
     runs_per_day: int | None = None
     #: Owner input: the longest catch-up window any schedule may use, in milliseconds.
     catch_up_window_ms: int | None = None
+    #: The profile's versioned name. The default keeps v1's digest exactly as published.
+    profile_id: str = SCHEDULED_RUN_PROFILE_ID
 
     def __post_init__(self) -> None:
         if not isinstance(self.run, PilotPolicy):
@@ -93,7 +95,7 @@ class ScheduledRunProfile:
         return tuple(
             field.name
             for field in fields(self)
-            if field.name != "run" and getattr(self, field.name) is None
+            if field.name not in ("run", "profile_id") and getattr(self, field.name) is None
         )
 
     def digest(self) -> str:
@@ -102,7 +104,7 @@ class ScheduledRunProfile:
         """
         canonical = json.dumps(
             {
-                "profileId": SCHEDULED_RUN_PROFILE_ID,
+                "profileId": self.profile_id,
                 "run": self.run.digest(),
                 "runsPerDay": self.runs_per_day,
                 "runsWindowUs": DAY_US,
@@ -116,6 +118,14 @@ class ScheduledRunProfile:
 
 #: The proposal, as Core publishes it: B2's numbers, and both owner inputs open.
 SCHEDULED_RUN_V1: Final = ScheduledRunProfile()
+
+#: The versioned candidate with the owner's decided values (11 Nov Q3: one occurrence per
+#: rolling 24 hours, zero automatic catch-up) over B2's per-Run ceilings. Decided values are
+#: not an approval: its digest is not in :data:`APPROVED_PROFILE_DIGESTS`, so nothing
+#: activates under it. The deterministic summary binds it through its candidate policy.
+SCHEDULED_RUN_V2: Final = ScheduledRunProfile(
+    profile_id="scheduled-run-v2", runs_per_day=1, catch_up_window_ms=0
+)
 
 #: The profiles the owner has approved to activate, by digest. Empty: there is nothing complete
 #: to approve while both owner inputs are open, and Core invents no value for them. An approval

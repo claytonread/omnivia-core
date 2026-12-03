@@ -7,6 +7,7 @@ ceiling.
 
 from __future__ import annotations
 
+import ast
 from dataclasses import replace
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from omnivia_core_runtime.service.scheduled_run_profile import (
     REASON_WINDOW_EXPIRED,
     SCHEDULED_RUN_PROFILE_ID,
     SCHEDULED_RUN_V1,
+    SCHEDULED_RUN_V2,
     ProfileNotApproved,
     RunUsage,
     ScheduledRunProfile,
@@ -205,10 +207,58 @@ def test_a_run_is_refused_its_next_dispatch_at_each_per_run_limit(
 
 
 def test_nothing_in_production_uses_the_profile_but_the_unwired_dispatcher() -> None:
+    """The unwired dispatcher may use the module; the disabled summary candidate may read
+    only the decided v2 values from it, and nothing approves or activates either."""
     source = Path(__file__).resolve().parents[3] / "src" / "omnivia_core_runtime"
     users = sorted(
         str(path.relative_to(source))
         for path in source.rglob("*.py")
         if path.name != "scheduled_run_profile.py" and "scheduled_run_profile" in path.read_text()
     )
-    assert users == ["service/trigger_dispatch.py"]
+    candidate_only = ["service/summary_execution_budget.py", "service/workspace_summary_workflow.py"]
+    assert users == sorted([*candidate_only, "service/trigger_dispatch.py"])
+    for user in candidate_only:
+        imported = [
+            (node.module, tuple(alias.name for alias in node.names))
+            for node in ast.walk(ast.parse((source / user).read_text()))
+            if isinstance(node, ast.ImportFrom)
+            and node.module is not None
+            and "scheduled_run_profile" in node.module
+        ]
+        assert imported == [
+            ("omnivia_core_runtime.service.scheduled_run_profile", ("SCHEDULED_RUN_V2",))
+        ], user
+    # Still nothing approved, so the dispatcher refuses to be built under either profile.
+    assert APPROVED_PROFILE_DIGESTS == frozenset()
+    for profile in (SCHEDULED_RUN_V1, SCHEDULED_RUN_V2):
+        with pytest.raises(ProfileNotApproved):
+            require_approved_profile(profile)
+
+
+#: The v2 candidate's digest, as a literal: one occurrence per rolling 24 hours, zero
+#: automatic catch-up, B2's per-Run policy (owner 4 Nov §5 and 11 Nov Q3). Not an approval.
+CANDIDATE_DIGEST = "148e59de1c7c6e72e55ef38887b606053da076625ed455f3191f71419911dfa1"
+
+
+def test_the_v1_proposal_digest_is_unchanged_by_the_versioned_profile_id() -> None:
+    assert SCHEDULED_RUN_V1.profile_id == SCHEDULED_RUN_PROFILE_ID == "scheduled-run-v1"
+    assert SCHEDULED_RUN_V1.digest() == PROPOSAL_DIGEST
+    assert SCHEDULED_RUN_V1.open_owner_inputs() == ("runs_per_day", "catch_up_window_ms")
+
+
+def test_the_v2_candidate_carries_the_owner_values_and_is_not_approved() -> None:
+    assert SCHEDULED_RUN_V2.profile_id == "scheduled-run-v2"
+    assert (SCHEDULED_RUN_V2.runs_per_day, SCHEDULED_RUN_V2.catch_up_window_ms) == (1, 0)
+    assert SCHEDULED_RUN_V2.run is B2_PILOT_V1
+    assert (
+        B2_PILOT_V1.execution_window_ms,
+        B2_PILOT_V1.generation_attempts,
+        B2_PILOT_V1.generated_content_bytes,
+        B2_PILOT_V1.provider_tokens,
+        B2_PILOT_V1.execution_slots,
+    ) == (300_000, 8, 262_144, 65_536, 1)
+    assert SCHEDULED_RUN_V2.open_owner_inputs() == ()
+    assert SCHEDULED_RUN_V2.digest() == CANDIDATE_DIGEST
+    assert CANDIDATE_DIGEST not in APPROVED_PROFILE_DIGESTS
+    # Zero catch-up: however long a schedule declares, nothing late is posted.
+    assert catch_up_us(SCHEDULED_RUN_V2, 3_600_000_000) == 0

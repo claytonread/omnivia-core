@@ -4,6 +4,12 @@ This is an available but inactive prerequisite. It has no production caller and 
 change the current observed-only Chat binding. Final B2 wiring must combine it with adapter
 qualification, trustworthy input counting, token reservation, generated-content accounting,
 and reconciled slot release before it may authorise an external call.
+
+The workspace slot is the shared one (:mod:`workspace_execution_slot`, migration 0100):
+a new window acquires it in this same fenced transaction before 0095 records anything,
+and a later attempt needs it still held. 0095's own window and attempt rows remain
+subordinate Chat accounting, and migration 0100 refuses either without the shared slot
+whatever writer issues it.
 """
 
 from __future__ import annotations
@@ -14,13 +20,17 @@ from typing import Final
 
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
+from omnivia_core_runtime.service import workspace_execution_slot as shared
 from omnivia_core_runtime.service.b2_pilot_policy import B2_PILOT_V1
 from omnivia_core_runtime.storage import b2_run_dispatch
+from omnivia_core_runtime.storage.workspace_execution_slots import WORKLOAD_CHAT_B2
 
 __all__ = [
     "REASON_ATTEMPTS_EXHAUSTED",
     "REASON_EXECUTION_WINDOW_EXPIRED",
+    "REASON_WORKSPACE_SLOT_CONFLICT",
     "REASON_WORKSPACE_SLOT_OCCUPIED",
+    "REASON_WORKSPACE_SLOT_RELEASED",
     "B2RunDispatchRefused",
     "RunDispatchReservation",
     "prepare_run_dispatch",
@@ -28,7 +38,9 @@ __all__ = [
 
 REASON_ATTEMPTS_EXHAUSTED: Final = "attempts_exhausted"
 REASON_EXECUTION_WINDOW_EXPIRED: Final = "execution_window_expired"
-REASON_WORKSPACE_SLOT_OCCUPIED: Final = "workspace_slot_occupied"
+REASON_WORKSPACE_SLOT_OCCUPIED: Final = shared.REASON_WORKSPACE_SLOT_OCCUPIED
+REASON_WORKSPACE_SLOT_RELEASED: Final = shared.REASON_WORKSPACE_SLOT_RELEASED
+REASON_WORKSPACE_SLOT_CONFLICT: Final = shared.REASON_WORKSPACE_SLOT_CONFLICT
 
 
 class B2RunDispatchRefused(ValueError):
@@ -131,11 +143,39 @@ def prepare_run_dispatch(
         writer = b2_run_dispatch.transaction_local_writer(
             connection, workspace_id=workspace_id
         )
+        if window is not None:
+            _assert_window_identity(
+                window,
+                generation_job_id=generation_job_id,
+                policy_digest=policy_digest,
+            )
+        try:
+            if window is None:
+                shared.hold_in_transaction(
+                    connection,
+                    workspace_id=workspace_id,
+                    run_id=workflow_run_id,
+                    workload_kind=WORKLOAD_CHAT_B2,
+                    policy_digest=policy_digest,
+                    acquired_at_us=dispatch_at,
+                    service_instance_id=identity.service_instance_id,
+                    fencing_generation=fencing_generation,
+                )
+            else:
+                shared.require_held(
+                    connection,
+                    workspace_id=workspace_id,
+                    run_id=workflow_run_id,
+                    workload_kind=WORKLOAD_CHAT_B2,
+                    policy_digest=policy_digest,
+                )
+        except shared.WorkspaceSlotRefused as refused:
+            raise B2RunDispatchRefused(refused.reason) from refused
         if window is None:
             active = b2_run_dispatch.read_active_dispatch_window(
                 connection, workspace_id=workspace_id
             )
-            if active is not None:
+            if active is not None:  # A legacy 0095 window always holds a shared slot.
                 raise B2RunDispatchRefused(REASON_WORKSPACE_SLOT_OCCUPIED)
             window = writer.append_window(
                 b2_run_dispatch.RunDispatchWindow(
@@ -149,14 +189,8 @@ def prepare_run_dispatch(
                     ),
                 )
             )
-        else:
-            _assert_window_identity(
-                window,
-                generation_job_id=generation_job_id,
-                policy_digest=policy_digest,
-            )
-            if dispatch_at >= window.deadline_at_us:
-                raise B2RunDispatchRefused(REASON_EXECUTION_WINDOW_EXPIRED)
+        elif dispatch_at >= window.deadline_at_us:
+            raise B2RunDispatchRefused(REASON_EXECUTION_WINDOW_EXPIRED)
 
         attempts = b2_run_dispatch.count_run_dispatch_attempts(
             connection,

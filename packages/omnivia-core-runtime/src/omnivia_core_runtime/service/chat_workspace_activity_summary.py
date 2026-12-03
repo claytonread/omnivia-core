@@ -18,18 +18,27 @@ and at most one private summary artifact:
    `automation_concurrency` outcome. The occurrence stays `pending` rather than being
    mislabelled `skipped`, because no durable dead-letter reason exists in 0098 yet; that
    durable reason belongs to the real dispatcher/B2 and may need a later migration;
-3. the read scope is only completed (`succeeded`/`partially_completed`) Workflow Runs
-   already visible to the initiating user in that Workspace, rechecked here, with no other
-   data source;
+3. the occurrence's reporting window is frozen (0099, :mod:`summary_reporting_window`)
+   before any source query or admission: from the cutoff of the last successfully
+   produced summary (or the beginning of workspace history) to this occurrence's
+   scheduled instant. A replay reuses the stored window unchanged; a predecessor that
+   cannot be proved refuses `reporting_window_unprovable` and leaves the occurrence
+   pending. The read scope is then only completed (`succeeded`/`partially_completed`)
+   Workflow Runs visible to the initiating user in that Workspace that finished inside
+   that window, rechecked here, with no other data source;
 4. a run-admission port admits the occurrence's B2 step (a port only; no real B2 wiring).
    The boundary is idempotent per deterministic occurrence id: a pending occurrence whose
    port reports an existing run (a crash after admission) adopts that run and proceeds, so
    no second run is created; conflicting or unprovable port answers are bounded refusals
    that leave the pending occurrence uncorrupted;
 5. a summariser port produces the summary text (a port only; this module never calls a
-   provider and makes no network request). Every returned meta is the owner-frozen D2
-   string from the foundation's one `format_artifact_meta` formatter -- never a second
-   Core-side formatting;
+   provider and makes no network request). It is a **legacy test seam**: it is handed only
+   the window-filtered Run ids, not the window or the rows, so this composition makes no
+   claim that its text is the deterministic owner-format summary. Only the B2 producer
+   driver/worker path (`summary_producer_driver`, `summary_text.summarise_rows`) formats
+   the frozen window's rows. Every returned meta is the owner-frozen D2 string from the
+   foundation's one `format_artifact_meta` formatter -- never a second Core-side
+   formatting;
 6. the produced text is written as the one 0019 artifact row through an artifact-writer
    port (custody remains open; the port is not implemented here);
 7. the 0097 reference declares the revision with the named step's authoritative title and
@@ -97,6 +106,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Final, Protocol
 from zoneinfo import ZoneInfo
 
@@ -106,6 +116,7 @@ from omnivia_core.contracts.v1 import (
 )
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.service import chat_artifact_reference as artifact
+from omnivia_core_runtime.service import summary_reporting_window as windows
 from omnivia_core_runtime.storage.agent_runtime import read_run, runtime_writer
 from omnivia_core_runtime.storage.connection import StorageError
 from omnivia_core_runtime.storage.retrieval import local_owner_label_grant
@@ -156,6 +167,7 @@ SUMMARY_REFUSALS: Final = (
     "automation_concurrency",
     "admission_conflict",
     "admission_unprovable",
+    "reporting_window_unprovable",
 )
 
 _OCCURRENCES: Final = "chat_scheduled_occurrences"
@@ -276,7 +288,11 @@ class RunStatePort(Protocol):
 
 
 class SummariserPort(Protocol):
-    """Produces the summary text from the visible completed Runs. Not a provider call here."""
+    """Legacy test seam: text from the window-filtered completed Run ids only.
+
+    Not a provider call, and not the deterministic owner-format summariser; the B2
+    producer driver formats the frozen window's rows itself.
+    """
 
     def summarise(
         self,
@@ -485,6 +501,10 @@ def read_visible_completed_runs(
     connection: sqlite3.Connection, *, workspace_id: str, viewer_id: str | None
 ) -> tuple[str, ...]:
     """The completed Workflow Runs already visible to the initiating user.
+
+    Unwindowed, and used by no scheduled path: the composition and the producer driver
+    read :func:`summary_reporting_window.read_window_rows` instead. Kept as the legacy
+    read-scope helper its tests pin.
 
     Only `succeeded` and `partially_completed` Workflow Runs are read; pending, running,
     waiting, failed, cancelled and uncertain Runs are excluded, and only rows in this
@@ -912,6 +932,7 @@ def run_summary_occurrence(
     b2_step6_enforced: bool = False,
     d15_profile_supported: bool = False,
     scheduled_for_us: int | None = None,
+    blobs_root: Path | None = None,
 ) -> SummaryOutcome:
     """Run one Workspace Activity Summary occurrence, or refuse/record it truthfully.
 
@@ -919,7 +940,8 @@ def run_summary_occurrence(
     and claims nothing; without both activation gates it refuses `activation_gate`. It
     never calls a provider or a network transport, and the artifact foundation is the only
     path to the summary effect. See the module docstring for the ordered steps, the replay
-    rule and the open residuals.
+    rule and the open residuals. `blobs_root` is where a predecessor summary's bytes are
+    rehashed; without it only a history-start window can be frozen.
     """
     workspace = _identifier(workspace_id, "invalid_schedule_slot")
     now = _timestamp(now_us)
@@ -998,12 +1020,41 @@ def run_summary_occurrence(
         created_at_us=now,
     )
     try:
-        visible = read_visible_completed_runs(
-            connection, workspace_id=workspace, viewer_id=viewer_id
+        frozen = windows.freeze_reporting_window(
+            connection,
+            identity,
+            workspace_id=workspace,
+            fencing_generation=fencing_generation,
+            occurrence_id=record.occurrence_id,
+            blobs_root=blobs_root,
+            frozen_at_us=now,
         )
-    except SummaryRefused:
-        # Unauthorised stays the existing bounded refusal (the occurrence is not terminal).
-        raise
+    except windows.ReportingWindowRefused as error:
+        raise SummaryRefused("reporting_window_unprovable") from error
+    try:
+        visible = tuple(
+            row.run_id
+            for row in windows.read_window_rows(
+                connection,
+                workspace_id=workspace,
+                viewer_id=viewer_id,
+                window=frozen.window,
+            )
+        )
+    except windows.ReportingWindowRefused as error:
+        if error.reason == "unauthorised":
+            # Unauthorised stays the existing bounded refusal (the occurrence is not
+            # terminal).
+            raise SummaryRefused("unauthorised") from error
+        _mark_terminal(
+            connection,
+            identity,
+            record=record,
+            fencing_generation=fencing_generation,
+            state="failed",
+            settled_at_us=now,
+        )
+        raise SummaryRefused("read_scope_unavailable") from error
     except Exception as error:
         # Owner decision D1: a failed or incomplete query cannot establish an empty window,
         # so it is a bounded failure and never becomes the terminal empty outcome.

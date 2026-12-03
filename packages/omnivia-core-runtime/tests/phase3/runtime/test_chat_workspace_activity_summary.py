@@ -1,11 +1,11 @@
 """The disabled Workspace Activity Summary producer composition (R151 Q3/Q8, row 11).
 
-What is proved here: migration 0098 records one append-only occurrence per scheduled slot
+What is proved here: migration 0105 records one append-only occurrence per scheduled slot
 with the rolling 24-hour budget and zero catch-up; the schedule computes Monday 09:00
 Australia/Sydney across DST boundaries and the occurrence id is deterministic; the
 composition is off by default and refuses `activation_gate` until B2 step 6 and D15 are
 present; its read scope is completed (`succeeded`/`partially_completed`) visible Workflow
-Runs only; one occurrence produces at most one private summary artifact through the 0097
+Runs only; one occurrence produces at most one private summary artifact through the 0104
 foundation and the injected custody writer; summariser failure/cancellation and an empty
 summary map to failed/cancelled references with no 0019 row; replay resolves to the same
 run and artifact; and the module is not wired to any route, registry, wire type or
@@ -14,6 +14,7 @@ provider.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import sqlite3
 from collections.abc import Iterator
@@ -60,6 +61,8 @@ def slot_us(year: int, month: int, day: int) -> int:
 DST_SLOT = slot_us(2026, 11, 9)  # AEDT, UTC+11
 AEST_SLOT = slot_us(2026, 4, 6)  # AEST, UTC+10
 NOW = DST_SLOT + 3_600_000_000  # one hour after the slot, inside the 24h window
+#: Source runs complete a day before the slot, so they sit inside its reporting window.
+COMPLETED_US = DST_SLOT - 86_400_000_000
 
 
 @pytest.fixture
@@ -78,8 +81,12 @@ def seed_run(
     run_id: str,
     definition_kind: str = "workflow",
     final_status: str = "succeeded",
+    completed_at_us: int = COMPLETED_US,
 ) -> None:
-    """One run with an admitted and a terminal event, in its own durable job."""
+    """One run with an admitted and a terminal event, in its own durable job.
+
+    The terminal event lands exactly at `completed_at_us`.
+    """
     job_id = f"job-{run_id}"
     m18.seed_job(holder, job_id=job_id)
     with m18.guarded(holder):
@@ -94,13 +101,14 @@ def seed_run(
                 else "component.triage"
             ),
             definition_version="1.0.0" if definition_kind == "workflow" else "1.4.0",
+            created_at_us=completed_at_us - 2,
         )
         m18.insert_event(
             holder,
             run_id=run_id,
             sequence=0,
             runtime_event_id=f"evt-{run_id}-0",
-            occurred_at_us=BASE_US,
+            occurred_at_us=completed_at_us - 2,
             event_kind="run_admitted",
             run_status="admitted",
         )
@@ -109,7 +117,7 @@ def seed_run(
             run_id=run_id,
             sequence=1,
             runtime_event_id=f"evt-{run_id}-1",
-            occurred_at_us=BASE_US + 1,
+            occurred_at_us=completed_at_us - 1,
             event_kind="run_started",
             run_status="running",
         )
@@ -119,7 +127,7 @@ def seed_run(
                 run_id=run_id,
                 sequence=2,
                 runtime_event_id=f"evt-{run_id}-2",
-                occurred_at_us=BASE_US + 2,
+                occurred_at_us=completed_at_us,
                 event_kind=f"run_{final_status}",
                 run_status=final_status,
             )
@@ -438,9 +446,9 @@ def seed_previous_admitted(
 
 
 def test_0098_is_applied_and_recorded_exactly(owned: m1.Owned) -> None:
-    found = [m for m in load_migrations() if m.version == 98]
-    assert [m.name for m in found] == ["0098_chat_scheduled_occurrences.sql"]
-    assert applied_migrations(owned.connection)[98] == found[0].checksum
+    found = [m for m in load_migrations() if m.version == 105]
+    assert [m.name for m in found] == ["0105_chat_scheduled_occurrences.sql"]
+    assert applied_migrations(owned.connection)[105] == found[0].checksum
 
 
 def test_the_occurrence_table_carries_no_location_or_credential_columns(
@@ -1096,7 +1104,9 @@ def test_a_failed_or_incomplete_query_cannot_establish_empty(
     def fail_query(*args: object, **kwargs: object) -> tuple[str, ...]:
         raise error
 
-    monkeypatch.setattr(summary, "read_visible_completed_runs", fail_query)
+    # The real windowed query, failing on a run it has to read.
+    seed_run(owned, run_id="run-completed-0001")
+    monkeypatch.setattr(summary.windows, "read_run", fail_query)
     admission = FakeAdmission(owned)
     summariser = FakeSummariser()
     writer = FakeWriter(owned)
@@ -1242,15 +1252,88 @@ def test_words_are_measured_from_the_produced_text() -> None:
 # --- disabled/wiring checks ------------------------------------------------------------
 
 
+#: The disabled producer family, with its first-publication boundary. Members may import
+#: the composition and each other; nothing outside may import any of them, so none of it
+#: is wired.
+DISABLED_SUMMARY_FAMILY = frozenset(
+    {
+        "chat_summary_artifact",
+        "chat_workspace_activity_summary",
+        "summary_execution_budget",
+        "summary_producer_driver",
+        "summary_reporting_window",
+        "summary_release",
+        "summary_runtime_worker",
+        "summary_stop_settlement",
+        "summary_text",
+        "workspace_summary_workflow",
+    }
+)
+
+
+def imported_names(source: str) -> Iterator[str]:
+    """Every part of every dotted name the module's import statements bind."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or "", *(alias.name for alias in node.names)]
+        else:
+            continue
+        for name in names:
+            yield from name.split(".")
+
+
 def test_the_composition_is_not_registered_or_wired() -> None:
     root = Path(__file__).resolve().parents[5]
     source_root = root / "packages/omnivia-core-runtime/src"
+    outside = {
+        path: path.read_text(encoding="utf-8")
+        for path in source_root.rglob("*.py")
+        if path.stem not in DISABLED_SUMMARY_FAMILY
+    }
     hits = [
         path
-        for path in source_root.rglob("*.py")
-        if "chat_workspace_activity_summary" in path.read_text(encoding="utf-8")
-        and path.name != "chat_workspace_activity_summary.py"
+        for path, source in outside.items()
+        if "chat_workspace_activity_summary" in source
+        or DISABLED_SUMMARY_FAMILY.intersection(imported_names(source))
     ]
+    # The App-Release first-publication composition seam (owner disposition of 27
+    # November) is the sanctioned exception: main.py imports exactly the two
+    # delivery-boundary names and nothing else of the family, hands the host-supplied
+    # carrier into the wrapper, and must never enable it itself -- the owner's
+    # activation decision lives in the carrier's `enabled` field, so a literal
+    # `enabled=True` in the wiring is the drift this guard exists to catch.
+    composition = source_root / "omnivia_core_runtime/service/main.py"
+    if composition in hits:
+        composition_names = frozenset(imported_names(composition.read_text(encoding="utf-8")))
+        assert composition_names & DISABLED_SUMMARY_FAMILY == {
+            "summary_release"
+        }, composition_names & DISABLED_SUMMARY_FAMILY
+        wiring_source = composition.read_text(encoding="utf-8")
+        # No family member's name (producer, driver, worker, artifact, workflow)
+        # may reach the composition beyond the two boundary classes above.
+        assert "chat_workspace_activity_summary" not in wiring_source
+        # And the composition must never activate the first publication itself --
+        # the owner's activation decision lives in the carrier's `enabled` field.
+        # Proven on the syntax tree, not by substring: main.py's own comment
+        # legitimately names `enabled=True` when describing the boundary.
+        import ast as _ast
+
+        wiring_ast = _ast.parse(wiring_source)
+        wiring_function = next(
+            node
+            for node in wiring_ast.body
+            if isinstance(node, _ast.FunctionDef)
+            and node.name == "_build_production_application_surface"
+        )
+        for call in (n for n in ast.walk(wiring_function) if isinstance(n, ast.Call)):
+            for keyword in call.keywords:
+                if keyword.arg == "enabled" and isinstance(keyword.value, ast.Constant):
+                    assert keyword.value.value is not True, (
+                        "the composition must not activate the first publication itself"
+                    )
+        hits = [path for path in hits if path != composition]
     assert hits == []
     registry = source_root / "omnivia_core_runtime/service/chat_part_registry.py"
     registry_source = registry.read_text(encoding="utf-8")

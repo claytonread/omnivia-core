@@ -44,6 +44,7 @@ from omnivia_core_runtime.storage.inventory import (
 from omnivia_core_runtime.storage.migrations import (
     apply_pending_migrations,
     bootstrap_generation_one,
+    canonical_schema_tables,
     phase0_fingerprint,
 )
 from omnivia_core_runtime.workspace.layout import WorkspaceLayout
@@ -140,7 +141,13 @@ class MigrationResult:
 
     @property
     def data_preserved(self) -> bool:
-        return not compare_inventories(self.source_inventory, self.published_inventory)
+        return not compare_inventories(
+            self.source_inventory,
+            self.published_inventory,
+            # Same contract as the staged comparison above: tables the frozen
+            # migration artifacts define are explained; everything else is not.
+            allow_added_tables=canonical_schema_tables(),
+        )
 
 
 def assert_explicit_source(source: Path) -> Path:
@@ -280,7 +287,17 @@ def migrate_legacy_database(
 
             journal.record("verify")
             staged_inventory = capture_inventory(staged)
-            differences = compare_inventories(source_inventory, staged_inventory)
+            differences = compare_inventories(
+                source_inventory,
+                staged_inventory,
+                # The migration plan itself is the authority for tables the
+                # staged database legitimately gains: a legacy source predates
+                # every later migration's tables, so anything the frozen
+                # artifacts define (0097 artifact references, 0098 scheduled
+                # occurrences, ...) is explained, while a non-canonical table
+                # still fails closed below.
+                allow_added_tables=canonical_schema_tables(),
+            )
             if differences:
                 raise LegacyMigrationError(
                     "migration would lose data: " + "; ".join(differences)

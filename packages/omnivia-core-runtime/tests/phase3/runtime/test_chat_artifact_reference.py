@@ -1,6 +1,6 @@
 """The disabled-by-default Chat artifact-reference foundation (R151 Q8/P0.4, row 11).
 
-What is proved here: migration 0097 applies and is additive; the reference table is
+What is proved here: migration 0104 applies and is additive; the reference table is
 append-only (one declaration row per revision, one admitted forward transition, terminal
 rows frozen, DELETE refused); the four lifecycle states are derived from the real 0018
 run/step/attempt facts and the mapped 0019 artifact row; revisions are monotonic and
@@ -311,9 +311,9 @@ def refused(reason: str) -> Any:
 
 
 def test_0097_is_applied_and_recorded_exactly(owned: m1.Owned) -> None:
-    found = [m for m in load_migrations() if m.version == 97]
-    assert [m.name for m in found] == ["0097_chat_artifact_references.sql"]
-    assert applied_migrations(owned.connection)[97] == found[0].checksum
+    found = [m for m in load_migrations() if m.version == 104]
+    assert [m.name for m in found] == ["0104_chat_artifact_references.sql"]
+    assert applied_migrations(owned.connection)[104] == found[0].checksum
     assert (
         owned.connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (TABLES,)
@@ -849,6 +849,59 @@ def test_an_aborted_completion_leaves_the_revision_generating(
     assert view(seeded).state == "ready"
 
 
+def test_the_generic_completion_does_not_ask_whether_the_step_is_still_live(
+    seeded: m1.Owned,
+) -> None:
+    """A row the step produced stays mappable after it settles; liveness is a publisher's."""
+    declare(seeded)
+    add_artifact(seeded)
+    with l2a.writer(seeded) as writer:
+        writer.record_step_status(
+            run_step_id=STEP_ID, status="succeeded", observed_at_us=BASE_US + 25_000
+        )
+    assert complete(seeded).lifecycle == "ready"
+    assert view(seeded).state == "ready"
+
+
+def test_the_transaction_local_helpers_commit_only_with_their_caller(
+    seeded: m1.Owned,
+) -> None:
+    """Neither helper opens or ends a transaction of its own."""
+    with pytest.raises(Injected), l2a.writer(seeded) as writer:
+        art._declare_locked(
+            writer.connection,
+            workspace_id=WORKSPACE_ID,
+            reference_id=REFERENCE_ID,
+            run_id=RUN_ID,
+            run_step_id=STEP_ID,
+            title="Activity summary",
+            declared_at_us=DECLARED_AT,
+        )
+        writer.append_artifact(
+            artifact_id=ARTIFACT_ID,
+            run_id=RUN_ID,
+            run_step_id=STEP_ID,
+            artifact_kind="chat.workspace_activity_summary",
+            media_type=MEDIA_TYPE,
+            content_checksum=CHECKSUM,
+            content_length_bytes=LENGTH,
+            produced_at_us=PRODUCED_AT,
+        )
+        completed = art._complete_locked(
+            writer.connection,
+            workspace_id=WORKSPACE_ID,
+            reference_id=REFERENCE_ID,
+            revision=1,
+            artifact_id=ARTIFACT_ID,
+            completed_at_us=COMPLETED_AT,
+        )
+        assert completed.lifecycle == "ready"
+        assert writer.connection.in_transaction
+        raise Injected("the caller's transaction fails")
+    assert row_count(seeded) == 0
+    assert seeded.connection.execute(f"SELECT COUNT(*) FROM {ARTIFACTS}").fetchone()[0] == 0
+
+
 # --- read authorisation and reopen -----------------------------------------------------
 
 
@@ -911,9 +964,14 @@ def test_another_workspace_never_resolves_this_reference(tmp_path: Path) -> None
 
 def test_the_module_is_not_registered_or_wired() -> None:
     root = Path(__file__).resolve().parents[5]
-    # The only module allowed to import the foundation is the disabled producer
-    # composition; neither is referenced by any route, handler, registry or wire module.
-    allowed_importers = {"chat_workspace_activity_summary.py", "chat_summary_artifact.py"}
+    # The only modules allowed to import the foundation are the disabled summary family's
+    # composition, writer and reporting window; none is referenced by any route, handler,
+    # registry or wire module (the family's own guard proves that).
+    allowed_importers = {
+        "chat_workspace_activity_summary.py",
+        "chat_summary_artifact.py",
+        "summary_reporting_window.py",
+    }
     hits = [
         path
         for path in root.joinpath("packages/omnivia-core-runtime/src").rglob("*.py")

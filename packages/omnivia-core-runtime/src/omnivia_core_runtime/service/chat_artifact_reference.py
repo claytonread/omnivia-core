@@ -434,6 +434,72 @@ def _declaration_binding(reference: StoredArtifactReference) -> tuple[object, ..
     )
 
 
+def _declare_locked(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    reference_id: str,
+    run_id: str,
+    run_step_id: str,
+    title: str | None,
+    declared_at_us: int,
+    words: int | None = None,
+) -> StoredArtifactReference:
+    """:func:`declare_artifact_reference`, for a caller already inside a fenced write."""
+    workspace = _workspace_id(workspace_id)
+    reference = _reference_id(reference_id)
+    declared_at = _timestamp(declared_at_us)
+    stored_title, provenance = _declared_title(title)
+    stored_words = _word_count(words)
+    step = _producing_step(
+        connection,
+        workspace_id=workspace,
+        run_id=run_id,
+        run_step_id=run_step_id,
+    )
+    if step.status not in RUN_STEP_STATUSES or step.status in RUN_STEP_TERMINAL_STATUSES:
+        raise ArtifactReferenceRefused("interrupted_unknown")
+    if declared_at < _instant_us(step.created_at):
+        raise ArtifactReferenceRefused("invalid_payload")
+    current = _read_current(connection, workspace_id=workspace, reference_id=reference)
+    binding = (
+        run_id,
+        run_step_id,
+        stored_title,
+        provenance,
+        stored_words,
+    )
+    if current is not None and _declaration_binding(current) == binding:
+        return current
+    revision = 1 if current is None else current.revision + 1
+    if revision > MAX_ARTIFACT_REFERENCE_REVISION:
+        raise ArtifactReferenceRefused("revision_out_of_range")
+    connection.execute(
+        f"INSERT INTO {_REFERENCES} "
+        "(workspace_id, reference_id, revision, lifecycle, run_id, run_step_id, "
+        "title, title_provenance, artifact_id, content_digest, content_length_bytes, "
+        "media_type, words, declared_at_us, completed_at_us) "
+        "VALUES (?, ?, ?, 'generating', ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL)",
+        (
+            workspace,
+            reference,
+            revision,
+            run_id,
+            run_step_id,
+            stored_title,
+            provenance,
+            stored_words,
+            declared_at,
+        ),
+    )
+    created = _read_revision(
+        connection, workspace_id=workspace, reference_id=reference, revision=revision
+    )
+    if created is None:  # pragma: no cover - the committed row is this write's own
+        raise StorageError("a declared artifact reference revision could not be read back")
+    return created
+
+
 def declare_artifact_reference(
     connection: sqlite3.Connection,
     identity: ServiceInstanceIdentity,
@@ -454,64 +520,22 @@ def declare_artifact_reference(
     returns that revision and writes nothing. The producing step must belong to the named
     run and still be non-terminal; a terminal step has no truthful `generating` state.
     """
-    workspace = _workspace_id(workspace_id)
-    reference = _reference_id(reference_id)
-    declared_at = _timestamp(declared_at_us)
-    stored_title, provenance = _declared_title(title)
-    stored_words = _word_count(words)
     with runtime_writer(
         connection,
         identity,
-        workspace_id=workspace,
+        workspace_id=_workspace_id(workspace_id),
         fencing_generation=fencing_generation,
     ):
-        step = _producing_step(
+        return _declare_locked(
             connection,
-            workspace_id=workspace,
+            workspace_id=workspace_id,
+            reference_id=reference_id,
             run_id=run_id,
             run_step_id=run_step_id,
+            title=title,
+            declared_at_us=declared_at_us,
+            words=words,
         )
-        if step.status not in RUN_STEP_STATUSES or step.status in RUN_STEP_TERMINAL_STATUSES:
-            raise ArtifactReferenceRefused("interrupted_unknown")
-        if declared_at < _instant_us(step.created_at):
-            raise ArtifactReferenceRefused("invalid_payload")
-        current = _read_current(connection, workspace_id=workspace, reference_id=reference)
-        binding = (
-            run_id,
-            run_step_id,
-            stored_title,
-            provenance,
-            stored_words,
-        )
-        if current is not None and _declaration_binding(current) == binding:
-            return current
-        revision = 1 if current is None else current.revision + 1
-        if revision > MAX_ARTIFACT_REFERENCE_REVISION:
-            raise ArtifactReferenceRefused("revision_out_of_range")
-        connection.execute(
-            f"INSERT INTO {_REFERENCES} "
-            "(workspace_id, reference_id, revision, lifecycle, run_id, run_step_id, "
-            "title, title_provenance, artifact_id, content_digest, content_length_bytes, "
-            "media_type, words, declared_at_us, completed_at_us) "
-            "VALUES (?, ?, ?, 'generating', ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL)",
-            (
-                workspace,
-                reference,
-                revision,
-                run_id,
-                run_step_id,
-                stored_title,
-                provenance,
-                stored_words,
-                declared_at,
-            ),
-        )
-        created = _read_revision(
-            connection, workspace_id=workspace, reference_id=reference, revision=revision
-        )
-        if created is None:  # pragma: no cover - the committed row is this write's own
-            raise StorageError("a declared artifact reference revision could not be read back")
-        return created
 
 
 def _target_revision(current: StoredArtifactReference, revision: object) -> int:
@@ -524,6 +548,89 @@ def _target_revision(current: StoredArtifactReference, revision: object) -> int:
     if value < current.revision:
         raise ArtifactReferenceRefused("stale_revision")
     return value
+
+
+def _complete_locked(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    reference_id: str,
+    revision: int,
+    artifact_id: str,
+    completed_at_us: int,
+) -> StoredArtifactReference:
+    """:func:`complete_artifact_reference`, for a caller already inside a fenced write.
+
+    Like the public entry it decides nothing about the producing step's liveness: a caller
+    publishing a new row proves that itself, in the same transaction.
+    """
+    workspace = _workspace_id(workspace_id)
+    reference = _reference_id(reference_id)
+    artifact = _text(artifact_id)
+    if _REFERENCE_ID.fullmatch(artifact) is None:
+        raise ArtifactReferenceRefused("invalid_payload")
+    completed_at = _timestamp(completed_at_us)
+    current = _read_current(connection, workspace_id=workspace, reference_id=reference)
+    if current is None:
+        raise ArtifactReferenceRefused("unknown_reference")
+    _target_revision(current, revision)
+    if current.lifecycle == _READY:
+        if current.artifact_id == artifact:
+            return current
+        raise ArtifactReferenceRefused("revision_conflict")
+    if current.lifecycle in ARTIFACT_REFERENCE_TERMINAL_STATES:
+        raise ArtifactReferenceRefused("revision_conflict")
+    facts = _artifact_row(connection, workspace_id=workspace, artifact_id=artifact)
+    if facts is None:
+        raise ArtifactReferenceRefused("missing_object")
+    run_id, run_step_id, media_type, checksum, byte_length = facts
+    canonical_media_type = _canonical_media_type(media_type)
+    canonical_byte_length = _content_length(byte_length)
+    if canonical_media_type is None or canonical_byte_length is None:
+        # D2: invalid meta input is not ready-able; no reference or artifact is created.
+        raise ArtifactReferenceRefused("invalid_payload")
+    if (run_id, run_step_id) != (current.run_id, current.run_step_id):
+        raise ArtifactReferenceRefused("missing_object")
+    produced = connection.execute(
+        f"SELECT COUNT(*) FROM {_ARTIFACTS} WHERE workspace_id = ? AND run_id = ? "
+        "AND run_step_id = ?",
+        (workspace, current.run_id, current.run_step_id),
+    ).fetchone()
+    if produced is None or int(produced[0]) != 1:
+        raise ArtifactReferenceRefused("invalid_payload")
+    mapped = connection.execute(
+        f"SELECT 1 FROM {_REFERENCES} WHERE workspace_id = ? AND artifact_id = ?",
+        (workspace, artifact),
+    ).fetchone()
+    if mapped is not None:
+        raise ArtifactReferenceRefused("invalid_payload")
+    if completed_at < current.declared_at_us:
+        raise ArtifactReferenceRefused("invalid_payload")
+    connection.execute(
+        f"UPDATE {_REFERENCES} SET lifecycle = 'ready', artifact_id = ?, "
+        "content_digest = ?, content_length_bytes = ?, media_type = ?, "
+        "words = NULL, completed_at_us = ? "
+        "WHERE workspace_id = ? AND reference_id = ? AND revision = ?",
+        (
+            artifact,
+            checksum,
+            canonical_byte_length,
+            canonical_media_type,
+            completed_at,
+            workspace,
+            reference,
+            current.revision,
+        ),
+    )
+    completed = _read_revision(
+        connection,
+        workspace_id=workspace,
+        reference_id=reference,
+        revision=current.revision,
+    )
+    if completed is None:  # pragma: no cover - the committed row is this write's own
+        raise StorageError("a completed artifact reference revision could not be read back")
+    return completed
 
 
 def complete_artifact_reference(
@@ -544,79 +651,20 @@ def complete_artifact_reference(
     replay naming the same row is idempotent; a different row or a different terminal
     outcome for the same revision is `revision_conflict`.
     """
-    workspace = _workspace_id(workspace_id)
-    reference = _reference_id(reference_id)
-    artifact = _text(artifact_id)
-    if _REFERENCE_ID.fullmatch(artifact) is None:
-        raise ArtifactReferenceRefused("invalid_payload")
-    completed_at = _timestamp(completed_at_us)
     with runtime_writer(
         connection,
         identity,
-        workspace_id=workspace,
+        workspace_id=_workspace_id(workspace_id),
         fencing_generation=fencing_generation,
     ):
-        current = _read_current(connection, workspace_id=workspace, reference_id=reference)
-        if current is None:
-            raise ArtifactReferenceRefused("unknown_reference")
-        _target_revision(current, revision)
-        if current.lifecycle == _READY:
-            if current.artifact_id == artifact:
-                return current
-            raise ArtifactReferenceRefused("revision_conflict")
-        if current.lifecycle in ARTIFACT_REFERENCE_TERMINAL_STATES:
-            raise ArtifactReferenceRefused("revision_conflict")
-        facts = _artifact_row(connection, workspace_id=workspace, artifact_id=artifact)
-        if facts is None:
-            raise ArtifactReferenceRefused("missing_object")
-        run_id, run_step_id, media_type, checksum, byte_length = facts
-        canonical_media_type = _canonical_media_type(media_type)
-        canonical_byte_length = _content_length(byte_length)
-        if canonical_media_type is None or canonical_byte_length is None:
-            # D2: invalid meta input is not ready-able; no reference or artifact is created.
-            raise ArtifactReferenceRefused("invalid_payload")
-        if (run_id, run_step_id) != (current.run_id, current.run_step_id):
-            raise ArtifactReferenceRefused("missing_object")
-        produced = connection.execute(
-            f"SELECT COUNT(*) FROM {_ARTIFACTS} WHERE workspace_id = ? AND run_id = ? "
-            "AND run_step_id = ?",
-            (workspace, current.run_id, current.run_step_id),
-        ).fetchone()
-        if produced is None or int(produced[0]) != 1:
-            raise ArtifactReferenceRefused("invalid_payload")
-        mapped = connection.execute(
-            f"SELECT 1 FROM {_REFERENCES} WHERE workspace_id = ? AND artifact_id = ?",
-            (workspace, artifact),
-        ).fetchone()
-        if mapped is not None:
-            raise ArtifactReferenceRefused("invalid_payload")
-        if completed_at < current.declared_at_us:
-            raise ArtifactReferenceRefused("invalid_payload")
-        connection.execute(
-            f"UPDATE {_REFERENCES} SET lifecycle = 'ready', artifact_id = ?, "
-            "content_digest = ?, content_length_bytes = ?, media_type = ?, "
-            "words = NULL, completed_at_us = ? "
-            "WHERE workspace_id = ? AND reference_id = ? AND revision = ?",
-            (
-                artifact,
-                checksum,
-                canonical_byte_length,
-                canonical_media_type,
-                completed_at,
-                workspace,
-                reference,
-                current.revision,
-            ),
-        )
-        completed = _read_revision(
+        return _complete_locked(
             connection,
-            workspace_id=workspace,
-            reference_id=reference,
-            revision=current.revision,
+            workspace_id=workspace_id,
+            reference_id=reference_id,
+            revision=revision,
+            artifact_id=artifact_id,
+            completed_at_us=completed_at_us,
         )
-        if completed is None:  # pragma: no cover - the committed row is this write's own
-            raise StorageError("a completed artifact reference revision could not be read back")
-        return completed
 
 
 def _record_terminal(

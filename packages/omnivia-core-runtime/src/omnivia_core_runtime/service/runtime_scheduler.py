@@ -35,6 +35,8 @@ opening an attempt is the act that hands a step's work to something that execute
 :meth:`RuntimeScheduler._open_attempt` consults migration 0025's durable stop request
 before its first write, so the refusal covers a fresh claim, an advance and a retry
 alike, survives a restart, and leaves nothing behind that a re-poll could dispatch twice.
+That rule is about dispatch: a settlement that opens no attempt does not consult the
+stop unless the scheduler sets :attr:`RuntimeScheduler.refuses_settlement_under_stop`.
 """
 
 from __future__ import annotations
@@ -260,6 +262,10 @@ class RuntimeScheduler:
     #: scheduler refuses to claim or settle anything while `completion` is absent, before any write,
     #: so it can never take a Workflow job it cannot finish. The base scheduler leaves this false.
     requires_completion: bool = False
+    #: Whether `complete` and `fail` also refuse, before their first write, to settle a run
+    #: carrying an unsettled stop. False by default: a settlement that opens no attempt then
+    #: settles over the stop. A worker that must leave its claimed attempt for the stop sets it.
+    refuses_settlement_under_stop: bool = False
 
     def claim_next(self) -> RuntimeClaim | None:
         """Atomically claim the oldest runnable runtime-bound durable job.
@@ -404,6 +410,7 @@ class RuntimeScheduler:
         ):
             self._require_live_run(claim)
             self._require_open_claim(claim)
+            self._require_settlement_not_stopped(claim.run_id)
             now_us = self._now_us()
             writer = transaction_local_writer(
                 self.connection, workspace_id=self.workspace_id
@@ -520,6 +527,7 @@ class RuntimeScheduler:
         ):
             self._require_live_run(claim)
             self._require_open_claim(claim)
+            self._require_settlement_not_stopped(claim.run_id)
             now_us = self._now_us()
             writer = transaction_local_writer(
                 self.connection, workspace_id=self.workspace_id
@@ -925,6 +933,19 @@ class RuntimeScheduler:
             )
             is not None
         )
+
+    def _require_settlement_not_stopped(self, run_id: str) -> None:
+        """The opt-in settlement refusal, asked inside the transaction that would settle.
+
+        Only there is the answer still true when the writes land: a stop is recorded under a
+        fenced transaction of its own, which cannot begin while this one is open, so it
+        either committed before this read or follows this settlement's commit.
+        """
+        if self.refuses_settlement_under_stop and self._stop_requested(run_id):
+            raise RuntimeStopRequested(
+                f"run {run_id!r} carries an unsettled stop request; its claimed attempt "
+                f"is left for that stop to settle ({STOP_RUN_STOP_REQUESTED})"
+            )
 
     def _attempt_budget(self, job_id: str) -> int:
         row = self.connection.execute(

@@ -53,6 +53,7 @@ from omnivia_core_runtime.storage.migrations import (
     applied_migrations,
     apply_pending_migrations,
     bootstrap_generation_one,
+    canonical_schema_tables,
     materialise_phase0_baseline,
     read_workspace_state,
 )
@@ -298,7 +299,14 @@ def test_mb13_mb14_mb15_columns_counts_and_values_are_preserved(
     source_inventory = result.source_inventory
     published_inventory = result.published_inventory
 
-    assert compare_inventories(source_inventory, published_inventory) == []
+    # The published workspace legitimately gains tables later migrations define
+    # (0097 artifact references, 0098 scheduled occurrences, ...); the frozen
+    # migration artifacts are the authority for what is explained. Legacy data
+    # preservation itself stays strict below: legacy_rows and the per-table
+    # column/count/value checks are untouched.
+    assert compare_inventories(
+        source_inventory, published_inventory, allow_added_tables=canonical_schema_tables()
+    ) == []
     # Legacy rows only: the published workspace also carries the reserved
     # omnivia_ substrate, whose rows are per-attempt bookkeeping.
     assert legacy_rows(source_inventory) == legacy_rows(published_inventory)
