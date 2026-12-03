@@ -63,6 +63,9 @@ from omnivia_core_runtime.service.authorization import (
     ServiceBinding,
     TrustedContinuityAssociation,
 )
+from omnivia_core_runtime.service.chat_core_report_route import (
+    core_report_route_from_env,
+)
 from omnivia_core_runtime.service.chat_generation_executor import (
     ChatGenerationExecutor,
     GenerationExecutorConfig,
@@ -383,6 +386,8 @@ def _build_production_application_surface(
         installation_id=installation_id,
         workspace_id=started.workspace_id,
         fallback=governance,
+        clock=started.clock,
+        core_report_source=core_report_route_from_env(os.environ),
         execute_generation=execute_chat_generation
         if execute_chat_generation is not None
         else _default_chat_generation(started),

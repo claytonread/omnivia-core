@@ -12,6 +12,7 @@ composite makes nothing visible until its one commit.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import sqlite3
 from collections.abc import Callable, Iterator
@@ -42,6 +43,7 @@ from omnivia_core_runtime.service.material_dispatch_safety import (
 )
 from omnivia_core_runtime.storage.agent_runtime import (
     RuntimeWriter,
+    declare_local_effect_intent,
     issue_effect,
     read_effect_intent,
     record_local_effect,
@@ -78,6 +80,10 @@ BASE_US = m18.BASE_US
 DIGEST = m18.DIGEST
 AUDIT_REF = m18.audit_ref_for(m18.JOB_ID)
 MS = 1000
+TASK_DESTINATION = "workspace-task-store"
+TASKS = "omnivia_core_local_tasks"
+APPROVAL_BINDINGS = "omnivia_runtime_approval_intents"
+APPROVAL_DECISIONS = "omnivia_runtime_approval_decisions"
 
 guarded = m23.guarded
 insert = m23._insert
@@ -186,6 +192,79 @@ def declare(holder: m1.Owned, n: int = 1, **overrides: Any) -> None:
         w.declare_effect_intent(intent(n, **overrides))
 
 
+def declare_local(holder: m1.Owned, n: int = 1, **overrides: Any) -> None:
+    """Declare intent `n` on the Core-local settlement path the local composite writes.
+
+    `task.create` is the closed local allowlist's first and only entry (PM ADR-056
+    amendment 2, refute F5), so these generic ledger tests use that effect kind.
+    """
+    values: dict[str, Any] = {
+        "effect_kind": "task.create",
+        "target_key": TASK_DESTINATION,
+    }
+    values.update(overrides)
+    declare_local_effect_intent(
+        holder.connection,
+        holder.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=holder.generation,
+        intent=intent(n, **values),
+    )
+
+
+def approve_local(holder: m1.Owned, n: int = 1) -> None:
+    """Bind and approve local intent `n` through the governed action approval path.
+
+    Imported lazily because `test_governed_action_approval` imports this module; a
+    module-level import would be circular. The local path is a governed action, so a
+    supported local `task.create` needs the approval 0103 now requires.
+    """
+    import test_governed_action_approval as a
+
+    if n > 1:
+        # `a.ask` gives each later approval a step of its own; step ordinals must stay
+        # contiguous, so create the intervening steps this run does not already have.
+        existing = {
+            int(row[0])
+            for row in holder.connection.execute(
+                "SELECT ordinal FROM omnivia_runtime_run_steps "
+                "WHERE workspace_id = ? AND run_id = ?",
+                (WORKSPACE_ID, RUN_ID),
+            )
+        }
+        for ordinal in range(2, n):
+            if ordinal not in existing:
+                with guarded(holder):
+                    m18.insert_step(
+                        holder, run_step_id=f"step-{ordinal:04d}", ordinal=ordinal
+                    )
+    a.ask(holder, n, request_digest=DIGEST, target_key=TASK_DESTINATION)
+    a.broker_decides(
+        holder,
+        a.broker_decision(n, request_digest=DIGEST, target_key=TASK_DESTINATION),
+    )
+
+
+def local_task_row(n: int = 1, **overrides: Any) -> dict[str, Any]:
+    """The task row the local composite's one-write ordering inserts."""
+    values: dict[str, Any] = {
+        "workspace_id": WORKSPACE_ID,
+        "task_id": "tsk-"
+        + hashlib.sha256(f"local-task-{n}".encode()).hexdigest()[:32],
+        "effect_intent_id": iid(n),
+        "title": f"local task {n}",
+        "due_kind": "none",
+        "due_date": None,
+        "due_instant": None,
+        "due_time_zone": None,
+        "assignee_kind": "unassigned",
+        "assignee_principal": None,
+        "created_at_us": BASE_US + 3 * MS,
+    }
+    values.update(overrides)
+    return values
+
+
 def issue(holder: m1.Owned, n: int = 1, settlement_id: str | None = None) -> None:
     issue_effect(
         holder.connection,
@@ -228,6 +307,31 @@ def link(holder: m1.Owned, n: int = 1, settlement_id: str | None = None) -> None
 
 
 def local(holder: m1.Owned, n: int = 1, **receipt_overrides: Any) -> None:
+    """One supported local task.create: approval-bound, task-written, then committed.
+
+    The ordering is the dedicated writer's: issue fact, task row, receipt, then the
+    `committed` answer. 0103 refuses the issue without the approval binding and the
+    commit without the task row and receipt, so this composite can only exercise the
+    supported path.
+    """
+
+    def before_issue(connection: sqlite3.Connection) -> None:
+        bound = connection.execute(
+            f"SELECT 1 FROM {APPROVAL_BINDINGS} b "
+            f"JOIN {APPROVAL_DECISIONS} d ON d.workspace_id = b.workspace_id "
+            "AND d.approval_id = b.approval_id "
+            "WHERE b.workspace_id = ? AND b.effect_intent_id = ? "
+            "AND d.decision = 'approved'",
+            (WORKSPACE_ID, iid(n)),
+        ).fetchone()
+        if bound is None:
+            raise StorageError(
+                f"local intent {iid(n)!r} has no approved action binding"
+            )
+
+    def local_write(connection: sqlite3.Connection) -> None:
+        insert(holder, TASKS, local_task_row(n))
+
     record_local_effect(
         holder.connection,
         holder.identity,
@@ -240,6 +344,8 @@ def local(holder: m1.Owned, n: int = 1, **receipt_overrides: Any) -> None:
         applied_at_us=BASE_US + 3 * MS,
         reconciled_by="runtime-local",
         audit_ref=AUDIT_REF,
+        before_issue=before_issue,
+        local_write=local_write,
     )
 
 
@@ -478,7 +584,11 @@ def test_nothing_is_issued_past_the_stop_gate(
     owned: m1.Owned, gate: str, path: str
 ) -> None:
     seed(owned)
-    declare(owned)
+    if path == "record_local_effect":
+        declare_local(owned)
+        approve_local(owned)
+    else:
+        declare(owned)
     close, refusal = STOP_GATE[gate]
     close(owned)
 
@@ -712,7 +822,8 @@ def test_a_local_effect_makes_nothing_visible_until_its_one_commit(
     owned: m1.Owned, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seed(owned)
-    declare(owned)
+    declare_local(owned)
+    approve_local(owned)
     images: list[Path] = []
     hook_before_commit(monkeypatch, lambda: images.append(crash_image(owned, tmp_path)))
     local(owned)
@@ -723,6 +834,7 @@ def test_a_local_effect_makes_nothing_visible_until_its_one_commit(
         assert settlements(disk) == []
         assert count(disk, m23.RECEIPTS) == 0
         assert count(disk, m24.RECONCILIATIONS) == 0
+        assert count(disk, TASKS) == 0
         assert action_state(disk) == EFFECT_PREDECLARED
 
     # One instant for all of it, so ordered by identifier.
@@ -739,13 +851,16 @@ def test_a_local_effect_makes_nothing_visible_until_its_one_commit(
 
 def test_a_local_effect_that_fails_part_way_leaves_no_unknown(owned: m1.Owned) -> None:
     seed(owned)
-    declare(owned)
+    declare_local(owned)
+    approve_local(owned)
 
-    # Issued first inside the transaction, then the receipt is refused: all of it goes.
+    # Issued and written first inside the transaction, then the receipt is refused:
+    # all of it goes.
     with pytest.raises(ContractSemanticError, match="observed_at"):
         local(owned, observed_at=r203.at(0))
     assert settlements(owned.connection) == []
     assert count(owned.connection, m23.RECEIPTS) == 0
+    assert count(owned.connection, TASKS) == 0
 
     # Inside a caller's transaction it cannot open its own, and writes nothing.
     with guarded(owned):
@@ -753,4 +868,5 @@ def test_a_local_effect_that_fails_part_way_leaves_no_unknown(owned: m1.Owned) -
             local(owned)
         assert owned.connection.in_transaction
     assert settlements(owned.connection) == []
+    assert count(owned.connection, TASKS) == 0
     assert action_state(owned.connection) == EFFECT_PREDECLARED

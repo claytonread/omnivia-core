@@ -75,6 +75,13 @@ reads exactly as before, so every target read first asks `sqlite_master` whether
 table is there -- the presence check `storage.governed` already makes for its later
 tables -- and an intent with no target row is a legacy one that states none.
 
+0102 adds one durable settlement path to an intent. `externally_dispatched` is the
+generic declaration's default and keeps 0101's allowed dispatch-audit requirement;
+`local_same_database` is written only by :meth:`RuntimeWriter.declare_local_effect_intent`
+from the closed :data:`LOCAL_EFFECT_KINDS` allowlist, and is admitted by the successor
+issue guard only with no dispatch-audit row. The path is immutable, and a workspace that
+predates 0102 reads every intent as external and cannot declare a local one.
+
 Two limits of accepted v1 are worth stating rather than papering over. It records no
 requester identity, so this module stores none. And it gives an `Approval` no field
 naming a grant it authorised, so no such edge is stored either -- inventing either
@@ -99,9 +106,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Final, Protocol
@@ -142,6 +149,15 @@ from omnivia_core.contracts.v1 import (
     validate_policy_snapshot,
     validate_policy_snapshot_progression,
 )
+from omnivia_core_runtime.contracts.broker.v1.action_review import (
+    ALGORITHM as _REVIEW_ALGORITHM,
+)
+from omnivia_core_runtime.contracts.broker.v1.action_review import (
+    PROTOCOL as _REVIEW_PROTOCOL,
+)
+from omnivia_core_runtime.contracts.broker.v1.action_review import (
+    TRUSTED_PRESENCE_RESULTS as _TRUSTED_PRESENCE_RESULTS,
+)
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
 from omnivia_core_runtime.storage.connection import StorageError
@@ -156,6 +172,7 @@ _STEP_STATUS_WAITING: Final = "waiting"
 #: `unknown` written before dispatch) and committed from a retained receipt.
 _REASON_EFFECT_ISSUED: Final = "effect.issued"
 _REASON_RECEIPT_OBSERVED: Final = "effect.receipt_observed"
+_REASON_ACTION_DENIED: Final = "action.denied"
 _ATTEMPT_STATUS_FAILED: Final = "failed"
 
 #: The correlation kind a canonical run's durable job is recorded under. Correlation
@@ -179,6 +196,46 @@ _BUDGET_SNAPSHOT_COLUMNS: Final = (
 
 #: 0092's table of the resolved target an action intent declares. Absent before 0092.
 _INTENT_TARGETS: Final = "omnivia_runtime_effect_intent_targets"
+_ACTION_LIFECYCLE: Final = "omnivia_runtime_action_lifecycle"
+#: 0102's column on `omnivia_runtime_effect_intents`. Absent before 0102.
+_SETTLEMENT_PATHS_TABLE: Final = "omnivia_runtime_effect_intents"
+_SETTLEMENT_PATH_COLUMN: Final = "settlement_path"
+#: The two closed settlement paths (PM ADR-056 amendment, candidate A of the 10
+#: November local-effect handoff). Every intent declares exactly one; the generic
+#: declaration path can only write the external one, and the dedicated local
+#: declarer below is the only way to write the local one.
+EXTERNALLY_DISPATCHED: Final = "externally_dispatched"
+LOCAL_SAME_DATABASE: Final = "local_same_database"
+SETTLEMENT_PATHS: Final = (EXTERNALLY_DISPATCHED, LOCAL_SAME_DATABASE)
+#: The closed allowlist of effect kinds the local settlement path admits (PM ADR-056
+#: amendment 2, refute F5). Its first and only entry is `task.create`; a local
+#: declaration of any other kind is refused, and adding an entry requires a reviewed
+#: contract amendment rather than a schema change here.
+LOCAL_EFFECT_KINDS: Final = frozenset({"task.create"})
+#: 0101's dispatch-audit table; absent before 0101.
+_DISPATCH_AUDIT: Final = "omnivia_runtime_action_dispatch_audit"
+#: 0100's review challenge and its single consumption. Absent before 0100.
+_REVIEW_CHALLENGES: Final = "omnivia_runtime_action_review_challenges"
+_REVIEW_CONSUMPTIONS: Final = "omnivia_runtime_action_review_consumptions"
+#: What a signed decision must repeat, field for field, from its registered challenge.
+_REVIEW_FIELDS: Final = (
+    "effect_intent_id",
+    "request_digest",
+    "target_key",
+    "target_revision",
+    "effect_fingerprint",
+    "run_id",
+    "attempt_id",
+    "destination_id",
+    "requesting_session_id",
+    "broker_session_id",
+    "nonce",
+    "team_id",
+    "broker_bundle_id",
+    "broker_generation",
+    "protocol",
+    "algorithm",
+)
 
 _CAPABILITY_GRANT_COLUMNS: Final = (
     "capability_grant_id, run_id, policy_snapshot_id, granted_at_us, grant_json, "
@@ -1173,6 +1230,175 @@ class RuntimeWriter:
             ),
         )
 
+    def register_action_review_challenge(
+        self, challenge: BrokerActionReviewChallenge
+    ) -> None:
+        """Durably register the one closed review challenge of a pending action approval.
+
+        Every fact is checked against the approval and intent Core already stored, in
+        this transaction, before the challenge becomes immutable: it must name the
+        approval's own intent, digest, target, run and attempt, the approval must still
+        be pending with no lifecycle fact, and its run must be running. 0100's trigger
+        repeats those and adds what only a trigger can hold: the intent is still only
+        predeclared, its attempt is open and the approval has not expired.
+        """
+        if not _has_action_review(self.connection):
+            raise StorageError(
+                "this workspace predates 0100 and stores no review challenge"
+            )
+        stored = read_approval(
+            self.connection,
+            workspace_id=self.workspace_id,
+            approval_id=challenge.approval_id,
+        )
+        if stored is None or stored.effect_intent_id is None:
+            raise StorageError(
+                f"approval {challenge.approval_id!r} is not an action approval in this "
+                "workspace; only a bound approval receives a review challenge"
+            )
+        if stored.decision is not None:
+            raise StorageError(
+                f"approval {challenge.approval_id!r} is already decided; it receives "
+                "no review challenge"
+            )
+        intent = read_effect_intent(
+            self.connection,
+            workspace_id=self.workspace_id,
+            effect_intent_id=stored.effect_intent_id,
+        )
+        if (
+            intent is None
+            or intent.run_id != stored.run_id
+            or (
+                challenge.effect_intent_id,
+                challenge.request_digest,
+                challenge.target_key,
+                challenge.run_id,
+                challenge.attempt_id,
+            )
+            != (
+                stored.effect_intent_id,
+                stored.request_digest,
+                stored.target_key,
+                stored.run_id,
+                intent.attempt_id,
+            )
+        ):
+            raise StorageError(
+                f"the review challenge names an action other than the one approval "
+                f"{challenge.approval_id!r} is bound to"
+            )
+        self._require_action_review_open(challenge.approval_id, challenge.run_id)
+        self.connection.execute(
+            f"INSERT INTO {_REVIEW_CHALLENGES} (workspace_id, approval_id, "
+            + ", ".join(_REVIEW_FIELDS)
+            + ", registered_at_us) VALUES (?, ?"
+            + ", ?" * (len(_REVIEW_FIELDS) + 1)
+            + ")",
+            (
+                self.workspace_id,
+                challenge.approval_id,
+                *(getattr(challenge, name) for name in _REVIEW_FIELDS),
+                _instant_us(challenge.registered_at),
+            ),
+        )
+
+    def _require_action_review_open(self, approval_id: str, run_id: str) -> None:
+        if _has_action_lifecycle(self.connection) and self._exists(
+            f"SELECT 1 FROM {_ACTION_LIFECYCLE} "
+            "WHERE workspace_id = ? AND approval_id = ?",
+            (self.workspace_id, approval_id),
+        ):
+            raise StorageError(
+                f"approval {approval_id!r} already has an action lifecycle fact"
+            )
+        status = self.connection.execute(
+            "SELECT run_status FROM omnivia_runtime_events "
+            "WHERE workspace_id = ? AND run_id = ? ORDER BY sequence DESC LIMIT 1",
+            (self.workspace_id, run_id),
+        ).fetchone()
+        if status is None or status[0] != RUN_STATUS_RUNNING:
+            raise StorageError(
+                f"run {run_id!r} is not running; its action is reviewed only while it is"
+            )
+
+    def _consume_action_review(
+        self, decision: BrokerDecision, stored: Approval
+    ) -> None:
+        """Compare one attested decision with its registered challenge, then consume it.
+
+        Runs inside the decision's transaction, so a mismatch or any later failure
+        leaves neither the consumption nor the decision behind.
+        """
+        if stored.decision is not None:
+            raise StorageError(
+                f"approval {decision.approval_id!r} is already decided; a signed "
+                "decision is replayed to no effect"
+            )
+        challenge = self.connection.execute(
+            "SELECT " + ", ".join(_REVIEW_FIELDS) + f" FROM {_REVIEW_CHALLENGES} "
+            "WHERE workspace_id = ? AND approval_id = ?",
+            (self.workspace_id, decision.approval_id),
+        ).fetchone()
+        if challenge is None:
+            raise StorageError(
+                f"approval {decision.approval_id!r} has no registered review "
+                "challenge; an attested decision answers only a challenge Core made"
+            )
+        if decision.workspace_id != self.workspace_id:
+            raise StorageError("the attested decision names another workspace")
+        for name, expected in zip(_REVIEW_FIELDS, challenge, strict=True):
+            if getattr(decision, name) != expected:
+                raise StorageError(
+                    f"the attested decision's {name} is not the registered "
+                    f"challenge's for approval {decision.approval_id!r}"
+                )
+        if decision.trusted_presence_result not in _TRUSTED_PRESENCE_RESULTS:
+            raise StorageError("the attested decision carries no trusted presence")
+        decided_us = _instant_us(decision.decided_at)
+        verified_us = _instant_us(decision.verified_at or "")
+        registered_us = self.connection.execute(
+            f"SELECT registered_at_us FROM {_REVIEW_CHALLENGES} "
+            "WHERE workspace_id = ? AND approval_id = ?",
+            (self.workspace_id, decision.approval_id),
+        ).fetchone()[0]
+        if decided_us < registered_us:
+            # A decision signed before Core asked cannot answer that challenge.
+            raise StorageError(
+                f"the attested decision for approval {decision.approval_id!r} was "
+                "signed before its challenge was registered"
+            )
+        if (
+            stored.expires_at is None
+            or verified_us < decided_us
+            or verified_us >= _instant_us(stored.expires_at)
+        ):
+            # decided_at is signed; verified_at is the verifier's own clock, so together
+            # they prove the approval was unexpired when verified, not only when signed.
+            raise StorageError(
+                f"approval {decision.approval_id!r} had expired when it was verified"
+            )
+        self._require_action_review_open(decision.approval_id, decision.run_id or "")
+        self.connection.execute(
+            f"INSERT INTO {_REVIEW_CONSUMPTIONS} (workspace_id, approval_id, "
+            "effect_intent_id, broker_decision_id, nonce, requesting_session_id, "
+            "broker_session_id, decision, trusted_presence_result, decided_at_us, "
+            "verified_at_us) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.workspace_id,
+                decision.approval_id,
+                decision.effect_intent_id,
+                decision.broker_decision_id,
+                decision.nonce,
+                decision.requesting_session_id,
+                decision.broker_session_id,
+                decision.decision,
+                decision.trusted_presence_result,
+                decided_us,
+                verified_us,
+            ),
+        )
+
     def _record_broker_decision(self, decision: BrokerDecision) -> None:
         """Record what the native broker decided for one action approval (B1).
 
@@ -1182,6 +1408,12 @@ class RuntimeWriter:
         the action that approval is bound to -- the same intent, the same request
         digest and the same target -- or nothing is recorded: Chat showed that action,
         and an edit to it needs a fresh approval.
+
+        Where 0100's tables exist, an action approval is decided only by a decision
+        carrying the whole signed payload and the verifier's `verified_at`: every field
+        is compared with the registered challenge and the challenge is consumed, in this
+        same transaction, before the decision is appended, so a mismatch or any later
+        failure rolls back both. The minimal decision is for a pre-0100 schema alone.
         """
         stored = read_approval(
             self.connection,
@@ -1202,6 +1434,29 @@ class RuntimeWriter:
                 f"the broker decided an action other than the one approval "
                 f"{decision.approval_id!r} is bound to; an edit needs a fresh approval"
             )
+        if _has_action_lifecycle(self.connection) and self._exists(
+            f"SELECT 1 FROM {_ACTION_LIFECYCLE} "
+            "WHERE workspace_id = ? AND approval_id = ?",
+            (self.workspace_id, decision.approval_id),
+        ):
+            raise StorageError(
+                f"approval {decision.approval_id!r} already has an action lifecycle "
+                "fact; a later broker decision cannot reopen it"
+            )
+        if _has_action_review(self.connection):
+            # Under 0100 every action decision answers a registered challenge; the
+            # minimal shape is only for a schema that predates the challenge tables.
+            if decision.nonce is None:
+                raise StorageError(
+                    f"approval {decision.approval_id!r}: this workspace requires a "
+                    "complete attested decision that answers a registered review "
+                    "challenge"
+                )
+            self._consume_action_review(decision, stored)
+        elif decision.nonce is not None:
+            raise StorageError(
+                "this workspace predates 0100 and cannot consume an attested decision"
+            )
         self._record_approval_decision(
             replace(
                 stored,
@@ -1212,6 +1467,16 @@ class RuntimeWriter:
                 broker_decision_id=decision.broker_decision_id,
             )
         )
+        if decision.decision == "rejected":
+            self.settle_effect_not_issued(
+                effect_intent_id=decision.effect_intent_id,
+                effect_settlement_id=_derived_action_id(
+                    "denied", decision.broker_decision_id
+                ),
+                settled_at_us=_instant_us(decision.decided_at),
+                reason=_REASON_ACTION_DENIED,
+                audit_ref=decision.audit_reference,
+            )
 
     def issue_capability_grant(self, grant: CapabilityGrant) -> None:
         """Issue one capability to one run, backed by the policy in force right now.
@@ -1272,7 +1537,39 @@ class RuntimeWriter:
         capability is the contract validator's, checked here against the stored
         grant before the statement is issued. An action intent's resolved target lands
         in 0092's table in the same transaction.
+
+        This is the generic declaration path, and it declares the intent
+        `externally_dispatched`: it takes no settlement path argument, so a caller
+        cannot choose the Core-local path here. The one declared, closed alternative
+        is :meth:`declare_local_effect_intent`, which only Core-internal local-effect
+        composition and its tests use.
         """
+        self._declare_effect_intent(intent, settlement_path=EXTERNALLY_DISPATCHED)
+
+    def declare_local_effect_intent(self, intent: EffectIntent) -> None:
+        """Declare one intent on the `local_same_database` settlement path.
+
+        Core-internal: the effect is a write in this same Core database, so nothing is
+        dispatched and no dispatch-audit row exists or is fabricated for it. The
+        durable path declaration is the explicit successor control for 0101's issue
+        guard on this path (0102). A workspace that predates 0102 records no path and
+        cannot declare a local one, and the path is confined to the closed effect-kind
+        allowlist: any other kind is refused here, so an external effect can never be
+        mis-declared local to bypass the dispatch audit.
+        """
+        if intent.effect_kind not in LOCAL_EFFECT_KINDS:
+            raise StorageError(
+                "the local_same_database settlement path is confined to the "
+                f"allowlisted effect kinds {sorted(LOCAL_EFFECT_KINDS)}"
+            )
+        self._declare_effect_intent(intent, settlement_path=LOCAL_SAME_DATABASE)
+
+    def _declare_effect_intent(
+        self, intent: EffectIntent, *, settlement_path: str
+    ) -> None:
+        """The one declaration statement, for the one path the caller is entitled to."""
+        if settlement_path not in SETTLEMENT_PATHS:
+            raise StorageError(f"an unknown effect settlement path {settlement_path!r}")
         grant = read_capability_grant(
             self.connection,
             workspace_id=self.workspace_id,
@@ -1291,24 +1588,37 @@ class RuntimeWriter:
                 "this workspace predates 0092 and stores no intent target; an action "
                 "intent is declared only once it can be stored whole"
             )
-        self.connection.execute(
-            "INSERT INTO omnivia_runtime_effect_intents "
-            "(workspace_id, effect_intent_id, run_id, run_step_id, attempt_id, "
+        stores_path = _declares_intent_settlement_path(self.connection)
+        if not stores_path and settlement_path != EXTERNALLY_DISPATCHED:
+            raise StorageError(
+                "this workspace predates 0102 and records no settlement path; a "
+                "local effect cannot be declared here"
+            )
+        columns = (
+            "workspace_id, effect_intent_id, run_id, run_step_id, attempt_id, "
             "capability_id, capability_grant_id, effect_kind, idempotency_key, "
-            "request_digest, declared_at_us) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                self.workspace_id,
-                intent.effect_intent_id,
-                intent.run_id,
-                intent.run_step_id,
-                intent.attempt_id,
-                intent.capability_id,
-                intent.capability_grant_id,
-                intent.effect_kind,
-                intent.idempotency_key,
-                intent.request_digest,
-                _instant_us(intent.declared_at),
-            ),
+            "request_digest, declared_at_us"
+        )
+        values: tuple[object, ...] = (
+            self.workspace_id,
+            intent.effect_intent_id,
+            intent.run_id,
+            intent.run_step_id,
+            intent.attempt_id,
+            intent.capability_id,
+            intent.capability_grant_id,
+            intent.effect_kind,
+            intent.idempotency_key,
+            intent.request_digest,
+            _instant_us(intent.declared_at),
+        )
+        if stores_path:
+            columns += f", {_SETTLEMENT_PATH_COLUMN}"
+            values += (settlement_path,)
+        self.connection.execute(
+            f"INSERT INTO {_SETTLEMENT_PATHS_TABLE} ({columns}) "
+            f"VALUES ({', '.join('?' for _ in values)})",
+            values,
         )
         if intent.target_key is not None:
             self.connection.execute(
@@ -1354,6 +1664,35 @@ class RuntimeWriter:
             raise StorageError(
                 f"effect intent {effect_intent_id!r} is not declared in this workspace"
             )
+        if _has_action_lifecycle(self.connection):
+            action = self.connection.execute(
+                "SELECT a.approval_id, a.expires_at_us, d.decision, l.lifecycle_kind "
+                "FROM omnivia_runtime_approval_intents b "
+                "JOIN omnivia_runtime_approvals a "
+                "ON a.workspace_id = b.workspace_id AND a.approval_id = b.approval_id "
+                "LEFT JOIN omnivia_runtime_approval_decisions d "
+                "ON d.workspace_id = b.workspace_id AND d.approval_id = b.approval_id "
+                f"LEFT JOIN {_ACTION_LIFECYCLE} l "
+                "ON l.workspace_id = b.workspace_id AND l.approval_id = b.approval_id "
+                "WHERE b.workspace_id = ? AND b.effect_intent_id = ?",
+                (self.workspace_id, effect_intent_id),
+            ).fetchone()
+            if action is not None:
+                if action[2] != "approved":
+                    raise StorageError(
+                        f"action approval {action[0]!r} is not approved; its effect "
+                        "cannot be issued"
+                    )
+                if action[1] is None or int(action[1]) <= issued_at_us:
+                    raise StorageError(
+                        f"action approval {action[0]!r} has expired; its effect cannot "
+                        "be issued"
+                    )
+                if action[3] is not None:
+                    raise StorageError(
+                        f"action approval {action[0]!r} has lifecycle "
+                        f"{action[3]!r}; its effect cannot be issued"
+                    )
         if self._exists(
             "SELECT 1 FROM omnivia_runtime_attempt_outcomes "
             "WHERE workspace_id = ? AND attempt_id = ?",
@@ -2081,17 +2420,127 @@ class BrokerDecision:
     decided_by: str
     decided_at: str
     audit_reference: str
+    # The rest of the verified signed payload plus `verified_at`. A decision answering a
+    # registered review challenge carries all of it; one that carries none is the older
+    # minimal shape, accepted only on a schema that predates 0100.
+    target_revision: str | None = None
+    effect_fingerprint: str | None = None
+    workspace_id: str | None = None
+    run_id: str | None = None
+    attempt_id: str | None = None
+    destination_id: str | None = None
+    requesting_session_id: str | None = None
+    broker_session_id: str | None = None
+    nonce: str | None = None
+    trusted_presence_result: str | None = None
+    #: The instant the verifier ran (UTC `Z`). Not signed and not compared with the
+    #: challenge; it is the trusted record-time fact that the approval was unexpired.
+    verified_at: str | None = None
+    team_id: str | None = None
+    broker_bundle_id: str | None = None
+    broker_generation: str | None = None
+    protocol: str | None = None
+    algorithm: str | None = None
+
+    def __post_init__(self) -> None:
+        carried = [getattr(self, name) is not None for name in _ATTESTED_FIELDS]
+        if any(carried) and not all(carried):
+            raise StorageError(
+                "an attested broker decision carries every payload field"
+            )
+
+
+_ATTESTED_FIELDS: Final = (
+    "target_revision",
+    "effect_fingerprint",
+    "workspace_id",
+    "run_id",
+    "attempt_id",
+    "destination_id",
+    "requesting_session_id",
+    "broker_session_id",
+    "nonce",
+    "trusted_presence_result",
+    "verified_at",
+    "team_id",
+    "broker_bundle_id",
+    "broker_generation",
+    "protocol",
+    "algorithm",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerActionReviewChallenge:
+    """The closed review challenge Core registers before the native broker is asked.
+
+    Every field is a Core-owned fact fixed here and compared exactly with the signed
+    response: the approval and the intent, digest and target it is bound to, the
+    target revision and effect fingerprint the broker will show, the run and attempt,
+    the destination, the two sessions, the nonce and the frozen broker identity.
+    ``target_revision`` and ``effect_fingerprint`` are their own facts, not aliases of
+    the digest or the target. ``registered_at`` is an RFC 3339 UTC instant.
+    """
+
+    approval_id: str
+    effect_intent_id: str
+    request_digest: str
+    target_key: str
+    target_revision: str
+    effect_fingerprint: str
+    run_id: str
+    attempt_id: str
+    destination_id: str
+    requesting_session_id: str
+    broker_session_id: str
+    nonce: str
+    team_id: str
+    broker_bundle_id: str
+    broker_generation: str
+    registered_at: str
+    protocol: str = _REVIEW_PROTOCOL
+    algorithm: str = _REVIEW_ALGORITHM
+
+    def __post_init__(self) -> None:
+        for item in fields(self):
+            value = getattr(self, item.name)
+            if not isinstance(value, str) or not value:
+                raise StorageError(f"{item.name}: non-empty string required")
 
 
 class BrokerDecisionVerifier(Protocol):
     """Turns one broker attestation into the decision it attests, or raises.
 
     The seam the B1-0 gate fills: whatever proves an attestation came from the
-    qualified native broker (its signing identity and entitlement) lives behind it. No
-    production implementation exists, so no broker decision is recorded in production.
+    qualified native broker (its signing identity and entitlement) lives behind it. A
+    production adapter exists (`BrokerActionReviewVerifier`) but is deliberately
+    unwired and default-off, so no broker decision is recorded in production until a
+    later, explicitly approved step wires it in.
     """
 
     def verify(self, attestation: bytes) -> BrokerDecision: ...
+
+
+def register_broker_action_review_challenge(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    challenge: BrokerActionReviewChallenge,
+) -> None:
+    """Register one action approval's review challenge, in its own fenced transaction.
+
+    Validated against the approval, intent, run and attempt Core already stored, and
+    immutable from then on. Nothing is registered unless every check passes.
+    """
+    with runtime_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        writer.register_action_review_challenge(challenge)
 
 
 def record_broker_decision(
@@ -2157,6 +2606,30 @@ def issue_capability_grant(
         writer.issue_capability_grant(grant)
 
 
+def declare_local_effect_intent(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity,
+    *,
+    workspace_id: str,
+    fencing_generation: int,
+    intent: EffectIntent,
+) -> None:
+    """Declare one Core-local effect intent, in its own fenced transaction.
+
+    Core-internal, and deliberately separate from the generic declaration path: this
+    is the only seam that writes the `local_same_database` settlement path. It exists
+    for the Core-local writer's composition and its tests; no route, command, renderer
+    or proposal calls it, and nothing here activates the path.
+    """
+    with runtime_writer(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+    ) as writer:
+        writer.declare_local_effect_intent(intent)
+
+
 def issue_effect(
     connection: sqlite3.Connection,
     identity: ServiceInstanceIdentity,
@@ -2173,11 +2646,28 @@ def issue_effect(
     The dispatch path. A caller still inside a transaction is refused rather than
     joined: an `unknown` that could still roll back is not a record that anything
     was issued, and an effect dispatched on it would be one nobody can reconcile.
+
+    A `local_same_database` intent is refused here. It is issued only by the
+    local-effect writer, in the same fenced transaction as the local write, its
+    receipt and its APPLIED link; issuing it alone would expose an `unknown` the
+    local path promises never to expose.
     """
     if connection.in_transaction:
         raise StorageError(
             "an effect is issued only in its own transaction; commit the caller's "
             "transaction first, then issue, then dispatch"
+        )
+    if (
+        read_effect_intent_settlement_path(
+            connection,
+            workspace_id=workspace_id,
+            effect_intent_id=effect_intent_id,
+        )
+        == LOCAL_SAME_DATABASE
+    ):
+        raise StorageError(
+            "a local_same_database effect is issued only by the local-effect writer, "
+            "in the same transaction as its local write"
         )
     with runtime_writer(
         connection,
@@ -2206,27 +2696,98 @@ def record_local_effect(
     applied_at_us: int,
     reconciled_by: str,
     audit_ref: str,
+    before_issue: Callable[[sqlite3.Connection], None] | None = None,
+    local_write: Callable[[sqlite3.Connection], None] | None = None,
 ) -> None:
-    """Issue, retain the receipt and link APPLIED for one local effect, in one transaction.
+    """Issue, write the local fact, retain the receipt and link APPLIED in one transaction.
 
     For an effect whose write lands in this same Core database: nothing is
     dispatched, so the `unknown` it is issued as is never visible on its own --
-    every fact commits together or none does. The intent is the receipt's.
+    every fact commits together or none does. The intent is the receipt's, and it
+    must be declared on the `local_same_database` settlement path: an externally
+    dispatched intent is settled only through the governed dispatch path.
+
+    `before_issue` runs inside the fenced transaction and before the issue fact, so a
+    composition's approval, digest, freshness, revocation and stop rechecks happen
+    under the write lock rather than beside it. `local_write` then runs after the
+    issue fact and before the receipt, which is the one ordering ADR-056 section 6
+    names for the local write. A callback that raises rolls the whole transaction
+    back. Neither callback is a second transaction or a second settlement path; they
+    are the two gaps the local composite had left for the local write and its
+    rechecks.
+
+    For an allowlisted local kind (`task.create`) both callbacks are required and the
+    intent must also carry its 0092 approval binding: 0103 refuses the first `unknown`
+    settlement of an unbound local intent at the schema, and this seam refuses it here
+    before the transaction so the reason is visible. 0103's inverse guard likewise
+    refuses a `committed` `task.create` without its task row and receipt, so a caller
+    cannot use this composite for the allowlisted kind without writing the effect the
+    settlement claims.
     """
-    # ponytail: the local write itself (a task row) is not in this transaction yet;
-    # slice 5 adds it, with the approval, revocation and stop-request checks.
+    settlement_path = read_effect_intent_settlement_path(
+        connection,
+        workspace_id=workspace_id,
+        effect_intent_id=receipt.effect_intent_id,
+    )
+    if settlement_path != LOCAL_SAME_DATABASE:
+        raise StorageError(
+            "an externally_dispatched effect intent is never settled by the "
+            "local-effect writer; it is issued and dispatched through the governed "
+            "dispatch path"
+        )
+    intent = read_effect_intent(
+        connection,
+        workspace_id=workspace_id,
+        effect_intent_id=receipt.effect_intent_id,
+    )
+    if intent is None or intent.effect_kind not in LOCAL_EFFECT_KINDS:
+        raise StorageError(
+            "the local_same_database settlement path is confined to the allowlisted "
+            f"effect kinds {sorted(LOCAL_EFFECT_KINDS)}"
+        )
+    if intent.effect_kind in LOCAL_EFFECT_KINDS:
+        if before_issue is None or local_write is None:
+            raise StorageError(
+                "an allowlisted local effect requires its issue recheck and local "
+                "write callbacks; the local composite does not write the effect itself"
+            )
+        if (
+            connection.execute(
+                "SELECT 1 FROM omnivia_runtime_approval_intents "
+                "WHERE workspace_id = ? AND effect_intent_id = ?",
+                (workspace_id, receipt.effect_intent_id),
+            ).fetchone()
+            is None
+        ):
+            raise StorageError(
+                "an allowlisted local effect requires its approval binding; a local "
+                "task.create is issued only for an approved governed action"
+            )
+    if _has_dispatch_audit(connection) and connection.execute(
+        f"SELECT 1 FROM {_DISPATCH_AUDIT} WHERE workspace_id = ? "
+        "AND effect_intent_id = ?",
+        (workspace_id, receipt.effect_intent_id),
+    ).fetchone():
+        raise StorageError(
+            "a local_same_database effect intent carries a dispatch audit; the two "
+            "settlement paths are mutually exclusive"
+        )
     with runtime_writer(
         connection,
         identity,
         workspace_id=workspace_id,
         fencing_generation=fencing_generation,
     ) as writer:
+        if before_issue is not None:
+            before_issue(connection)
         writer._issue_effect(
             effect_intent_id=receipt.effect_intent_id,
             effect_settlement_id=issue_settlement_id,
             issued_at_us=applied_at_us,
             audit_ref=audit_ref,
         )
+        if local_write is not None:
+            local_write(connection)
         writer.retain_effect_receipt(receipt)
         writer.link_effect_applied(
             effect_intent_id=receipt.effect_intent_id,
@@ -2878,6 +3439,98 @@ def _declares_intent_targets(connection: sqlite3.Connection) -> bool:
     )
 
 
+def _declares_intent_settlement_path(connection: sqlite3.Connection) -> bool:
+    """Whether this workspace has 0102's settlement-path column on intents.
+
+    A workspace stopped before 0102 stores no path. Every intent it holds predates the
+    successor control and is therefore externally dispatched, and it cannot declare a
+    local one.
+    """
+    return any(
+        str(row[1]) == _SETTLEMENT_PATH_COLUMN
+        for row in connection.execute(
+            f"PRAGMA table_info({_SETTLEMENT_PATHS_TABLE})"
+        ).fetchall()
+    )
+
+
+def read_effect_intent_settlement_path(
+    connection: sqlite3.Connection, *, workspace_id: str, effect_intent_id: str
+) -> str:
+    """The one closed settlement path an intent declared, or `StorageError`.
+
+    A workspace stopped before 0102 reads every intent as `externally_dispatched`: that
+    is what the successor control's default means for the intents it predates.
+    """
+    if not _declares_intent_settlement_path(connection):
+        if (
+            read_effect_intent(
+                connection,
+                workspace_id=workspace_id,
+                effect_intent_id=effect_intent_id,
+            )
+            is None
+        ):
+            raise StorageError(
+                f"effect intent {effect_intent_id!r} is not declared in this workspace"
+            )
+        return EXTERNALLY_DISPATCHED
+    row = connection.execute(
+        f"SELECT {_SETTLEMENT_PATH_COLUMN} FROM {_SETTLEMENT_PATHS_TABLE} "
+        "WHERE workspace_id = ? AND effect_intent_id = ?",
+        (workspace_id, effect_intent_id),
+    ).fetchone()
+    if row is None:
+        raise StorageError(
+            f"effect intent {effect_intent_id!r} is not declared in this workspace"
+        )
+    path = str(row[0])
+    if path not in SETTLEMENT_PATHS:
+        raise StorageError(
+            f"effect intent {effect_intent_id!r} carries an unknown settlement path"
+        )
+    return path
+
+
+def _has_dispatch_audit(connection: sqlite3.Connection) -> bool:
+    """Whether this workspace has 0101's dispatch-audit table."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (_DISPATCH_AUDIT,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _has_action_lifecycle(connection: sqlite3.Connection) -> bool:
+    """Whether this workspace has 0099's durable action-lifecycle table."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (_ACTION_LIFECYCLE,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _has_action_review(connection: sqlite3.Connection) -> bool:
+    """Whether this workspace has 0100's review challenge and consumption tables."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (_REVIEW_CHALLENGES,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _derived_action_id(kind: str, source_id: str) -> str:
+    """A deterministic bounded settlement id for an immutable action event."""
+    digest = sha256(f"{kind}:{source_id}".encode()).hexdigest()[:32]
+    return f"action-{kind}-{digest}"
+
+
 @dataclass(frozen=True, slots=True)
 class BlobAvailability:
     """Whether `omnivia_blob_objects` currently holds the bytes an artifact addresses.
@@ -3100,7 +3753,12 @@ def read_workspace_run_ids(
 
 
 __all__ = [
+    "EXTERNALLY_DISPATCHED",
+    "LOCAL_EFFECT_KINDS",
+    "LOCAL_SAME_DATABASE",
+    "SETTLEMENT_PATHS",
     "BlobAvailability",
+    "BrokerActionReviewChallenge",
     "BrokerDecision",
     "BrokerDecisionVerifier",
     "RunAdmission",
@@ -3118,6 +3776,7 @@ __all__ = [
     "append_run_event",
     "append_run_step",
     "close_wait",
+    "declare_local_effect_intent",
     "finish_attempt",
     "issue_capability_grant",
     "issue_effect",
@@ -3129,6 +3788,7 @@ __all__ = [
     "read_capability_grant",
     "read_cleanup_receipt",
     "read_effect_intent",
+    "read_effect_intent_settlement_path",
     "read_evidence_item",
     "read_policy_snapshot",
     "read_run",
@@ -3150,6 +3810,7 @@ __all__ = [
     "record_broker_decision",
     "record_local_effect",
     "record_step_status",
+    "register_broker_action_review_challenge",
     "request_approval",
     "runtime_writer",
     "start_attempt",

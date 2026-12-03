@@ -31,6 +31,7 @@ import test_rt102_agent_runtime_migration as m18
 import test_rt203_approval_capability_grant_repository as r203
 import test_rt203_effect_guards_migration as m90
 import test_rt203_effect_ledger_writer as l2a
+from omnivia_core_runtime.contracts.broker.v1.action_review import ALGORITHM, PROTOCOL
 from omnivia_core_runtime.service.capability_gateway import (
     ActionProposal,
     BindingCandidate,
@@ -39,9 +40,12 @@ from omnivia_core_runtime.service.capability_gateway import (
     RuntimeAuthority,
     authorize_invocation,
 )
-from omnivia_core_runtime.service.effect_reconciliation import read_action_effect_state
-from omnivia_core_runtime.service.material_dispatch_safety import EFFECT_PREDECLARED
+from omnivia_core_runtime.service.effect_reconciliation import (
+    ACTION_EFFECT_SETTLED_NOT_APPLIED,
+    read_action_effect_state,
+)
 from omnivia_core_runtime.storage.agent_runtime import (
+    BrokerActionReviewChallenge,
     BrokerDecision,
     read_approval,
     read_capability_grant,
@@ -49,6 +53,7 @@ from omnivia_core_runtime.storage.agent_runtime import (
     read_policy_snapshot,
     record_approval_decision,
     record_broker_decision,
+    register_broker_action_review_challenge,
     request_approval,
 )
 from omnivia_core_runtime.storage.connection import (
@@ -84,6 +89,8 @@ TARGET = "memory-store:local"
 BINDINGS = "omnivia_runtime_approval_intents"
 BROKER = "omnivia_runtime_approval_broker_decisions"
 TARGETS = "omnivia_runtime_effect_intent_targets"
+CONSUMPTIONS = "omnivia_runtime_action_review_consumptions"
+FINGERPRINT = hashlib.sha256(b"effect").hexdigest()
 OTHER_TARGET = "memory-store:other"
 
 guarded = l2a.guarded
@@ -111,6 +118,39 @@ def seeded(owned: m1.Owned) -> m1.Owned:
 def declare(holder: m1.Owned, n: int, target: str = TARGET) -> None:
     """Declare action intent `n`, with the target Core resolved for it."""
     l2a.declare(holder, n, target_key=target)
+
+
+def allow_dispatch(holder: m1.Owned) -> None:
+    """Append approval 1's allowed dispatch audit row, which 0101 requires before its issue."""
+    with guarded(holder):
+        l2a.insert(
+            holder,
+            "omnivia_runtime_action_dispatch_audit",
+            {
+                "workspace_id": WORKSPACE_ID,
+                "audit_event_id": "test-allow-1",
+                "allowed": 1,
+                "reason": "current_permission_allows_dispatch",
+                "transport_kind": "authenticated_local_ipc",
+                "process_id": "process-1",
+                "worker_id": "worker-1",
+                "tenant_id": "tenant-1",
+                "project_id": "project-1",
+                "run_id": RUN_ID,
+                "attempt_id": m18.ATTEMPT_ID,
+                "capability_id": "memory.read",
+                "binding_id": "binding-1",
+                "approval_id": "apr-0001",
+                "effect_intent_id": iid(1),
+                "request_digest": DIGEST,
+                "target_key": TARGET,
+                "effect_kind": "memory.write",
+                "destination_origin": "https://api.example.com",
+                "decision_id": "broker-0001",
+                "permission_revision": "perm-1",
+                "recorded_at_us": BASE_US + 10_000,
+            },
+        )
 
 
 def wait_id(n: int) -> str:
@@ -149,6 +189,7 @@ def ask(holder: m1.Owned, n: int = 1, **overrides: Any) -> None:
 
 
 def broker_decision(n: int = 1, **overrides: Any) -> BrokerDecision:
+    """A complete attested decision, the shape 0100 requires; `register_challenge` is its pair."""
     values: dict[str, Any] = {
         "broker_decision_id": f"broker-{n:04d}",
         "approval_id": f"apr-{n:04d}",
@@ -159,9 +200,105 @@ def broker_decision(n: int = 1, **overrides: Any) -> BrokerDecision:
         "decided_by": "owner-attested-by-broker",
         "decided_at": r203.at(1),
         "audit_reference": m18.audit_ref_for(m18.JOB_ID),
+        "target_revision": "rev-1",
+        "effect_fingerprint": FINGERPRINT,
+        "workspace_id": WORKSPACE_ID,
+        "run_id": RUN_ID,
+        "attempt_id": m18.ATTEMPT_ID,
+        "destination_id": "destination-1",
+        "requesting_session_id": "session-req-1",
+        "broker_session_id": "session-broker-1",
+        "nonce": f"nonce-{n:04d}",
+        "trusted_presence_result": "present",
+        "verified_at": r203.at(2),
+        "team_id": "TEAM123456",
+        "broker_bundle_id": "com.omnivia.broker",
+        "broker_generation": "7",
+        "protocol": PROTOCOL,
+        "algorithm": ALGORITHM,
     }
     values.update(overrides)
     return BrokerDecision(**values)
+
+
+def minimal_broker_decision(n: int = 1, **overrides: Any) -> BrokerDecision:
+    """The pre-0100 shape: no payload beyond the binding. Refused on the current schema."""
+    return minimal_broker_decision_of(broker_decision(n, **overrides))
+
+
+def minimal_broker_decision_of(full: BrokerDecision) -> BrokerDecision:
+    return BrokerDecision(
+        **{
+            f: getattr(full, f)
+            for f in (
+                "broker_decision_id",
+                "approval_id",
+                "effect_intent_id",
+                "request_digest",
+                "target_key",
+                "decision",
+                "decided_by",
+                "decided_at",
+                "audit_reference",
+            )
+        }
+    )
+
+
+def register_challenge(holder: m1.Owned, approval_id: str = "apr-0001") -> None:
+    """Register the challenge `broker_decision` answers, from what Core stored for it."""
+    row = read_approval(
+        holder.connection, workspace_id=WORKSPACE_ID, approval_id=approval_id
+    )
+    assert row is not None and row.effect_intent_id is not None
+    register_broker_action_review_challenge(
+        holder.connection,
+        holder.identity,
+        workspace_id=WORKSPACE_ID,
+        fencing_generation=holder.generation,
+        challenge=BrokerActionReviewChallenge(
+            approval_id=approval_id,
+            effect_intent_id=row.effect_intent_id,
+            request_digest=row.request_digest or "",
+            target_key=row.target_key or "",
+            target_revision="rev-1",
+            effect_fingerprint=FINGERPRINT,
+            run_id=row.run_id,
+            attempt_id=m18.ATTEMPT_ID,
+            destination_id="destination-1",
+            requesting_session_id="session-req-1",
+            broker_session_id="session-broker-1",
+            nonce=f"nonce-{approval_id.removeprefix('apr-')}",
+            team_id="TEAM123456",
+            broker_bundle_id="com.omnivia.broker",
+            broker_generation="7",
+            registered_at=r203.at(1),
+        ),
+    )
+
+
+def seed_consumption(holder: m1.Owned, n: int, broker_id: str) -> None:
+    """Challenge + consumption for approval `n` by guarded SQL, so a test can write the
+    0092 broker row directly behind it."""
+    register_challenge(holder, f"apr-{n:04d}")
+    with guarded(holder):
+        l2a.insert(
+            holder,
+            CONSUMPTIONS,
+            {
+                "workspace_id": WORKSPACE_ID,
+                "approval_id": f"apr-{n:04d}",
+                "effect_intent_id": iid(n),
+                "broker_decision_id": broker_id,
+                "nonce": f"nonce-{n:04d}",
+                "requesting_session_id": "session-req-1",
+                "broker_session_id": "session-broker-1",
+                "decision": "approved",
+                "trusted_presence_result": "present",
+                "decided_at_us": BASE_US + 1000,
+                "verified_at_us": BASE_US + 2000,
+            },
+        )
 
 
 class Verifier:
@@ -178,7 +315,37 @@ class Verifier:
         return self.answer  # type: ignore[return-value]
 
 
-def broker_decides(holder: m1.Owned, answer: BrokerDecision | Exception | object) -> None:
+def has_review(holder: m1.Owned) -> bool:
+    return (
+        holder.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = ?",
+            ("omnivia_runtime_action_review_challenges",),
+        ).fetchone()
+        is not None
+    )
+
+
+def broker_decides(
+    holder: m1.Owned, answer: BrokerDecision | Exception | object
+) -> None:
+    if isinstance(answer, BrokerDecision) and not has_review(holder):
+        # A workspace stopped before 0100 stores only the minimal decision.
+        answer = minimal_broker_decision_of(answer)
+    elif isinstance(answer, BrokerDecision):
+        row = read_approval(
+            holder.connection, workspace_id=WORKSPACE_ID, approval_id=answer.approval_id
+        )
+        if (
+            row is not None
+            and row.effect_intent_id is not None
+            and row.decision is None
+            and not holder.connection.execute(
+                "SELECT 1 FROM omnivia_runtime_action_review_challenges "
+                "WHERE approval_id = ?",
+                (answer.approval_id,),
+            ).fetchone()
+        ):
+            register_challenge(holder, answer.approval_id)
     record_broker_decision(
         holder.connection,
         holder.identity,
@@ -205,7 +372,6 @@ def count(holder: m1.Owned, table: str) -> int:
 def test_0092_is_applied_and_recorded_exactly(owned: m1.Owned) -> None:
     found = [m for m in load_migrations() if m.version == MIGRATION_VERSION]
     assert [m.name for m in found] == [MIGRATION_NAME]
-    assert [m.version for m in load_migrations()][-1] == MIGRATION_VERSION
     assert applied_migrations(owned.connection)[MIGRATION_VERSION] == found[0].checksum
 
 
@@ -372,7 +538,13 @@ def test_a_bound_approval_is_never_decided_around_the_broker(seeded: m1.Owned) -
             approval=decided,
         )
     # And the schema holds it for any writer: a raw decision with no broker row aborts.
-    with pytest.raises(sqlite3.IntegrityError, match="only through the native broker"), guarded(seeded):
+    with (
+        pytest.raises(
+            sqlite3.IntegrityError,
+            match="only through the native broker|consumed review decided",
+        ),
+        guarded(seeded),
+    ):
         l2a.insert(
             seeded,
             r203.DECISIONS,
@@ -438,10 +610,14 @@ def test_one_broker_decision_decides_one_approval(seeded: m1.Owned) -> None:
     broker_decides(seeded, broker_decision())
     declare(seeded, 2, OTHER_TARGET)
     ask(seeded, 2, target_key=OTHER_TARGET)
-    with pytest.raises(sqlite3.IntegrityError, match="decides one approval"):
+    with pytest.raises(
+        sqlite3.IntegrityError, match="decides one approval|consumed once"
+    ):
         broker_decides(
             seeded,
-            broker_decision(2, broker_decision_id="broker-0001", target_key="memory-store:other"),
+            broker_decision(
+                2, broker_decision_id="broker-0001", target_key="memory-store:other"
+            ),
         )
     assert stored(seeded, 2) == approval(2, target_key="memory-store:other")
 
@@ -467,6 +643,8 @@ def test_a_new_approval_waits_while_the_same_effect_is_issued_unknown(
     seeded: m1.Owned,
 ) -> None:
     ask(seeded)
+    broker_decides(seeded, broker_decision())
+    allow_dispatch(seeded)
     l2a.issue(seeded, 1)
     with pytest.raises(StorageError, match="unresolved or branched"):
         second_ask(seeded)
@@ -480,6 +658,8 @@ def test_a_new_approval_is_admitted_once_the_same_effect_settles(
     if settle == "declined":
         l2a.decline(seeded, 1)
     else:
+        broker_decides(seeded, broker_decision())
+        allow_dispatch(seeded)
         l2a.issue(seeded, 1)
         l2a.retain(seeded, 1)
         l2a.link(seeded, 1)
@@ -688,7 +868,7 @@ def test_approved_through_the_broker_the_stored_records_authorize_that_intent(
     assert invocation.approval_id == "apr-0001"  # type: ignore[attr-defined]
 
 
-def test_a_denial_authorizes_nothing_and_leaves_the_intent_untouched(
+def test_a_denial_authorizes_nothing_and_settles_the_intent_not_committed(
     seeded: m1.Owned,
 ) -> None:
     ask(seeded)
@@ -699,7 +879,7 @@ def test_a_denial_authorizes_nothing_and_leaves_the_intent_untouched(
         read_action_effect_state(
             seeded.connection, workspace_id=WORKSPACE_ID, effect_intent_id=iid(1)
         )
-        == EFFECT_PREDECLARED
+        == ACTION_EFFECT_SETTLED_NOT_APPLIED
     )
 
 
@@ -802,10 +982,13 @@ def test_an_approvals_broker_decision_is_never_replaced(
 ) -> None:
     """Primary key: a broker row on an undecided approval is not swapped for another."""
     ask(seeded)
+    seed_consumption(seeded, 1, "broker-0001")
     with guarded(seeded):
         l2a.insert(seeded, BROKER, broker_row(1, "broker-0001"))
     with (
-        pytest.raises(sqlite3.IntegrityError, match="one broker decision"),
+        pytest.raises(
+            sqlite3.IntegrityError, match="one broker decision|consumed its challenge"
+        ),
         guarded(seeded),
     ):
         replace_row(seeded, verb, BROKER, broker_row(1, "broker-0009"))
@@ -820,10 +1003,13 @@ def test_a_broker_decision_is_never_taken_by_another_approval(
     ask(seeded)
     declare(seeded, 2, OTHER_TARGET)
     ask(seeded, 2, target_key=OTHER_TARGET)
+    seed_consumption(seeded, 1, "broker-0001")
     with guarded(seeded):
         l2a.insert(seeded, BROKER, broker_row(1, "broker-0001"))
     with (
-        pytest.raises(sqlite3.IntegrityError, match="decides one approval"),
+        pytest.raises(
+            sqlite3.IntegrityError, match="decides one approval|consumed its challenge"
+        ),
         guarded(seeded),
     ):
         replace_row(seeded, verb, BROKER, broker_row(2, "broker-0001"))
@@ -863,7 +1049,12 @@ def test_a_rejected_approval_never_flips_to_approved(
         "decided_by": "renderer-click",
         "audit_ref": m18.audit_ref_for(m18.JOB_ID),
     }
-    with pytest.raises(sqlite3.IntegrityError, match="one decision"), guarded(seeded):
+    with (
+        pytest.raises(
+            sqlite3.IntegrityError, match="one decision|consumed review decided"
+        ),
+        guarded(seeded),
+    ):
         replace_row(seeded, verb, r203.DECISIONS, flipped)
     assert rows(seeded, r203.DECISIONS) == before
     approval_now = stored(seeded)
@@ -955,7 +1146,8 @@ def test_a_populated_0091_workspace_reaches_0092_with_every_prior_fact_intact(
     assert legacy_intents == {1: l2a.intent(1), 3: l2a.intent(3)}
     assert legacy_approval == r203.decided(decision="rejected")
 
-    applied = [m.version for m in t34.apply_remaining_migrations(path)]
+    with m1.migration_catalogue_through(MIGRATION_VERSION):
+        applied = [m.version for m in t34.apply_remaining_migrations(path)]
     assert applied == [MIGRATION_VERSION]
 
     (migration,) = [m for m in load_migrations() if m.version == MIGRATION_VERSION]
@@ -980,7 +1172,9 @@ def test_a_populated_0091_workspace_reaches_0092_with_every_prior_fact_intact(
     )
     assert entry["sha256"] == migration.checksum
 
-    with closing(open_database(path, OpenMode.EPHEMERAL)) as upgraded:
+    with m1.migration_catalogue_through(MIGRATION_VERSION), closing(
+        open_database(path, OpenMode.EPHEMERAL)
+    ) as upgraded:
         assert applied_migrations(upgraded)[MIGRATION_VERSION] == migration.checksum
         after = capture_inventory(upgraded)
         ledger = {"omnivia_migration_attempts", "omnivia_schema_migrations"}
@@ -1042,7 +1236,10 @@ def test_a_populated_0091_workspace_reaches_0092_with_every_prior_fact_intact(
             )
         broker_decides(holder, broker_decision(2))
         with (
-            pytest.raises(sqlite3.IntegrityError, match="one broker decision"),
+            pytest.raises(
+                sqlite3.IntegrityError,
+                match="one broker decision|consumed its challenge",
+            ),
             guarded(holder),
         ):
             replace_row(holder, "REPLACE INTO", BROKER, broker_row(2, "broker-0009"))

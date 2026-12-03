@@ -879,24 +879,97 @@
     },
     {
       "number": 97,
+<<<<<<< HEAD
       "filename": "0097_chat_artifact_references.sql",
+=======
+      "filename": "0097_chat_b2_admitted_input_qualifications.sql",
+>>>>>>> codex/core-r151-task-record
       "owner": "Chat",
       "repository": "omnivia-core",
       "state": "candidate",
       "predecessor": 96,
+<<<<<<< HEAD
       "sha256": "cc1e7ba7126bb3ff031221a563e3d51b5aaa74b867bb51646123a169a40fb53d",
       "introduced_commit": "ff3fe9b91960f9ba92f73ef0b6afa61d6bd8df2e",
+=======
+      "sha256": "ad80f891c4b9fc3d5caaac65f9136b140be5e57bf73b8c955435bc0894162b48",
+      "introduced_commit": "79654d1dc4eb92978e3c567141414e50ce42d994",
+>>>>>>> codex/core-r151-task-record
       "accepted_commit": null
     },
     {
       "number": 98,
+<<<<<<< HEAD
       "filename": "0098_chat_scheduled_occurrences.sql",
+=======
+      "filename": "0098_chat_b2_run_deadline_expiries.sql",
+>>>>>>> codex/core-r151-task-record
       "owner": "Chat",
       "repository": "omnivia-core",
       "state": "candidate",
       "predecessor": 97,
+<<<<<<< HEAD
       "sha256": "6fe00a8a344e1326f29d7e5e9831317f3d3f811986a97e829a2b6c2e38e41d94",
       "introduced_commit": "5587154ddc721680b1bd7e4994e92b36aa6f3f30",
+=======
+      "sha256": "99f838599dc7cc8477b806e33067690eedb6e4bf4544eade8ba73110cc5cd8c3",
+      "introduced_commit": "169c029bf85067d5577c84d3fa603c1eba335c5a",
+      "accepted_commit": null
+    },
+    {
+      "number": 99,
+      "filename": "0099_runtime_action_lifecycle.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 98,
+      "sha256": "ff67408c11c13ff66b17ad56791ac7e682e4679c424b62bef9a792b87d26f1a1",
+      "introduced_commit": "827f6daa2566986c26b47c8098405e68566877fb",
+      "accepted_commit": null
+    },
+    {
+      "number": 100,
+      "filename": "0100_runtime_broker_action_attestations.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 99,
+      "sha256": "b8321d62aff2dc5e9af5d68b0cab14dda13fba4ef6f65c3dba1f1a521a0aab6d",
+      "introduced_commit": "446d81cab886765659598179bc4e294fe65a6097",
+      "accepted_commit": null
+    },
+    {
+      "number": 101,
+      "filename": "0101_runtime_action_dispatch_audit.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 100,
+      "sha256": "3d94876fa4a93bff149666a33d926ede4b4a44b5eafce6b0474ba51868b3142b",
+      "introduced_commit": "488682eee576c3dacb14ee1ce929a593d1af2b51",
+      "accepted_commit": null
+    },
+    {
+      "number": 102,
+      "filename": "0102_runtime_local_effect_and_task_record.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 101,
+      "sha256": "587741fa460d41b96e383a62a4d4f9810250e294ab6269e7948d5f6a030922b0",
+      "introduced_commit": "af65bb0e769004a4ad244894dec33f1ceaddd261",
+      "accepted_commit": null
+    },
+    {
+      "number": 103,
+      "filename": "0103_runtime_local_effect_approval_guards.sql",
+      "owner": "Agent Runtime",
+      "repository": "omnivia-core",
+      "state": "candidate",
+      "predecessor": 102,
+      "sha256": "706cf5aef0e2472d601e41c2c524c646c3394caae47fb23fd7d02556ea85a154",
+      "introduced_commit": "5cda8d13828553648458e0d9ca9c4eede1b388c9",
+>>>>>>> codex/core-r151-task-record
       "accepted_commit": null
     }
   ]

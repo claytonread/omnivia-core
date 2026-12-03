@@ -8,10 +8,12 @@ and never by the model. Too little data refuses the submission before writing.
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import omnivia_core_runtime.service.chat_generation_executor as executor_module
 import pytest
+from omnivia_core_runtime.ownership.identity import FakeClock
 from omnivia_core_runtime.service.chat_core_reports import (
     REPORT_DAYS,
     CoreReportUnavailable,
@@ -22,10 +24,12 @@ from omnivia_core_runtime.service.chat_part_registry import (
     PartPayloadInvalid,
     validate_registered_payload,
 )
+from omnivia_core_runtime.service.chat_submit import resolve_chat_command
 from omnivia_core_runtime.storage import chat
 from test_chat_submit_message_resolver import (
     BRANCH_ID,
     CONVERSATION_ID,
+    WALL,
     WORKSPACE_ID,
     ErrorResponseEnvelope,
     SuccessResponseEnvelope,
@@ -83,6 +87,152 @@ def test_too_little_data_refuses_the_whole_submission_before_writing(seeded: Any
     assert _counts(seeded) == before
 
 
+def view_event_payload(observed_at: str) -> dict[str, Any]:
+    return {
+        "variant": "view-event",
+        "source": {
+            "provider": "google-calendar",
+            "calendarLabel": "OmniVia R151 Test",
+        },
+        "observedAt": observed_at,
+        "visibilityCheckedAt": observed_at,
+        "visibility": "private",
+        "title": {"state": "present", "value": "Synthetic design review"},
+        "timing": {
+            "kind": "timed",
+            "start": "2052-05-24T09:00:00+10:00",
+            "end": "2052-05-24T09:30:00+10:00",
+            "timeZone": "Australia/Sydney",
+        },
+        "location": {"state": "not_provided"},
+        "attendees": {"state": "none"},
+    }
+
+
+def submit_view_event(dispatcher: Any, *, key: str) -> Any:
+    return dispatcher.dispatch(
+        _request(
+            _submit_command(
+                editable_parts=(
+                    {"type": "text", "payload": {"text": "Show the test event"}},
+                    report_directive("view-event"),
+                )
+            ),
+            idempotency_key=f"idem-{key}",
+            request_id=f"req-{key}",
+        )
+    )
+
+
+def test_view_event_uses_only_the_injected_current_source_and_commits_system_provenance(
+    seeded: Any,
+) -> None:
+    calls: list[tuple[str, str, int]] = []
+    source_clock = FakeClock(wall=WALL)
+
+    def source(report: str, workspace_id: str, now_us: int) -> dict[str, Any]:
+        calls.append((report, workspace_id, now_us))
+        source_clock.advance_wall(0.25)
+        observed = source_clock.wall_time().isoformat().replace("+00:00", "Z")
+        return view_event_payload(observed)
+
+    response = submit_view_event(
+        _dispatcher(seeded, clock=source_clock, core_report_source=source),
+        key="view-event",
+    )
+    assert isinstance(response, SuccessResponseEnvelope), response
+    assert len(calls) == 1 and calls[0][:2] == ("view-event", WORKSPACE_ID)
+    part = user_parts(seeded)[2]
+    assert part.part_type == GENERATIVE_UI_PART_TYPE
+    assert part.provenance == "system"
+    assert part.payload["variant"] == "view-event"
+    validate_registered_payload(GENERATIVE_UI_PART_TYPE, part.payload)
+
+
+@pytest.mark.parametrize("source_result", [None, {"variant": "view-event"}])
+def test_view_event_source_absence_or_malformed_output_writes_nothing(
+    seeded: Any, source_result: Any
+) -> None:
+    before = _counts(seeded)
+    response = submit_view_event(
+        _dispatcher(
+            seeded,
+            core_report_source=lambda _report, _workspace, _now: source_result,
+        ),
+        key="view-event-refused",
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert "not available" in response.error.message
+    assert _counts(seeded) == before
+
+
+def test_view_event_accepts_a_current_millisecond_observation_after_microsecond_start(
+    seeded: Any,
+) -> None:
+    source_clock = FakeClock(wall=WALL + timedelta(microseconds=500))
+
+    def source(_report: str, _workspace: str, _now: int) -> dict[str, Any]:
+        source_clock.advance_wall(0.0001)
+        observed = source_clock.wall_time().isoformat(timespec="milliseconds").replace(
+            "+00:00", "Z"
+        )
+        return view_event_payload(observed)
+
+    response = submit_view_event(
+        _dispatcher(seeded, clock=source_clock, core_report_source=source),
+        key="view-event-millisecond",
+    )
+    assert isinstance(response, SuccessResponseEnvelope), response
+
+
+@pytest.mark.parametrize("offset_seconds", [-1.0, 1.0])
+def test_view_event_refuses_observations_outside_the_current_source_call(
+    seeded: Any, offset_seconds: float
+) -> None:
+    before = _counts(seeded)
+    source_clock = FakeClock(wall=WALL)
+
+    def source(_report: str, _workspace: str, now_us: int) -> dict[str, Any]:
+        observed = datetime.fromtimestamp(
+            now_us / 1_000_000 + offset_seconds,
+            tz=UTC,
+        ).isoformat().replace("+00:00", "Z")
+        return view_event_payload(observed)
+
+    response = submit_view_event(
+        _dispatcher(seeded, clock=source_clock, core_report_source=source),
+        key=f"view-event-time-{offset_seconds}",
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert "not available" in response.error.message
+    assert _counts(seeded) == before
+
+
+def test_view_event_refuses_before_calling_a_source_without_a_core_clock(
+    seeded: Any,
+) -> None:
+    called = False
+
+    def source(_report: str, _workspace: str, _now: int) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return view_event_payload("2052-05-23T23:00:00Z")
+
+    response = submit_view_event(
+        _dispatcher(
+            seeded,
+            resolve_command=lambda request, context: resolve_chat_command(
+                request,
+                context,
+                core_report_source=source,
+            ),
+        ),
+        key="view-event-no-clock",
+    )
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert called is False
+
+
 @pytest.mark.parametrize(
     "parts",
     [
@@ -122,12 +272,12 @@ def test_the_chart_reaches_follow_up_context_and_the_directive_does_not(seeded: 
     )
     texts = [part["text"] for part in context.messages[-1]["parts"]]
     assert texts[0] == "Report"
-    assert texts[1].startswith("OmniVia Core report (computed by Core from this workspace's own chat records):\n")
+    assert texts[1].startswith("OmniVia Core report (authored by Core from validated current authority):\n")
     assert '"variant":"chart-area"' in texts[1]
     assert len(texts) == 2, "the internal directive is not provider content"
 
 
-def test_the_registry_admits_only_the_three_bounded_chart_variants() -> None:
+def test_the_registry_admits_only_the_registered_generative_variants() -> None:
     ok = {"variant": "chart-bars", "title": "T", "xLabel": "x", "yLabel": "y", "points": [{"label": "a", "value": 1}, {"label": "b", "value": 2.5}]}
     validate_registered_payload(GENERATIVE_UI_PART_TYPE, ok)
     for bad in (
@@ -143,6 +293,22 @@ def test_the_registry_admits_only_the_three_bounded_chart_variants() -> None:
     ):
         with pytest.raises(PartPayloadInvalid):
             validate_registered_payload(GENERATIVE_UI_PART_TYPE, bad)
+
+    observed = "2052-05-23T23:00:00Z"
+    event = view_event_payload(observed)
+    validate_registered_payload(GENERATIVE_UI_PART_TYPE, event)
+    for bad_event in (
+        {**event, "providerId": "private"},
+        {**event, "source": {**event["source"], "calendarLabel": "primary"}},
+        {**event, "visibilityCheckedAt": "2052-05-23T23:00:01Z"},
+        {**event, "title": {"state": "not_provided", "value": "invented"}},
+        {**event, "timing": {**event["timing"], "end": event["timing"]["start"]}},
+        {**event, "timing": {**event["timing"], "timeZone": "Not/A_Zone"}},
+        {**event, "attendees": {"state": "present", "names": []}},
+        {**event, "attendees": {"state": "present", "names": ["Alex", "Alex"]}},
+    ):
+        with pytest.raises(PartPayloadInvalid):
+            validate_registered_payload(GENERATIVE_UI_PART_TYPE, bad_event)
 
 
 def tables() -> sqlite3.Connection:

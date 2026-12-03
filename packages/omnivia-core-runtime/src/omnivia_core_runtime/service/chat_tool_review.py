@@ -86,6 +86,7 @@ __all__ = [
     "cancel_tool_call",
     "decide_tool_review",
     "deny_prepared_tool_call",
+    "expire_tool_owned_wait",
     "open_human_input_request",
     "read_tool_review_revocation",
     "read_tool_review_revocation_by_command",
@@ -1229,6 +1230,7 @@ def _expire_review(
     fencing_generation: int | None,
     wait: ChatWaitInteraction,
     now_us: int,
+    reason_code: str = "review_expired",
     writer: chat.ChatWriter | None = None,
 ) -> None:
     """Durably expire a wait and, if a tool call is awaiting it, cancel that call.
@@ -1245,6 +1247,12 @@ def _expire_review(
     No in-process caller lends today, which is why the 32 tests could not
     have caught it.
     """
+    if _REASON_CODE.fullmatch(reason_code) is None:
+        raise ChatWaitConflict("wait expiry reason is not a bounded reason code")
+    if reason_code in _DENIAL_REASONS:
+        raise ChatWaitConflict("wait expiry is not a denial")
+    if wait.state not in {"asked", "expired"}:
+        raise ChatWaitConflict("chat wait cannot expire from its current state")
     events = (
         _events(connection, workspace_id, wait.tool_call_id) if wait.tool_call_id else ()
     )
@@ -1252,16 +1260,71 @@ def _expire_review(
         call = _require_tool_call(connection, workspace_id=workspace_id, tool_call_id=wait.tool_call_id)
         step = _require_step(connection, workspace_id=workspace_id, step_id=call.step_id)
         with _fenced(connection, identity, workspace_id, fencing_generation, writer) as fenced:
-            _close_wait(fenced, workspace_id, wait.wait_id, to_state="expired", now_us=now_us)
+            if wait.state == "asked":
+                _close_wait(
+                    fenced, workspace_id, wait.wait_id, to_state="expired", now_us=now_us
+                )
             _append(
                 fenced, events, call.tool_call_id, "cancelled", now_us,
-                reason_code="review_expired", wait_id=wait.wait_id,
+                reason_code=reason_code, wait_id=wait.wait_id,
             )
-            _mirror_terminal(fenced, call, step, state="cancelled", reason_code="review_expired", now_us=now_us)
+            _mirror_terminal(
+                fenced,
+                call,
+                step,
+                state="cancelled",
+                reason_code=reason_code,
+                now_us=now_us,
+            )
             _sync_turn(connection, fenced, call, waiting=False, now_us=now_us)
+        return
+    if wait.state == "expired":
         return
     with _fenced(connection, identity, workspace_id, fencing_generation, writer) as fenced:
         _close_wait(fenced, workspace_id, wait.wait_id, to_state="expired", now_us=now_us)
+
+
+def expire_tool_owned_wait(
+    connection: sqlite3.Connection,
+    identity: ServiceInstanceIdentity | None,
+    *,
+    workspace_id: str,
+    fencing_generation: int | None,
+    wait_id: str,
+    now_us: int,
+    reason_code: str = "review_expired",
+    writer: chat.ChatWriter | None = None,
+) -> ChatWaitInteraction:
+    """Expire one tool-owned wait through the tool lifecycle's owning service.
+
+    This is a service-owned timeout, not an actor decision.  It records no approver or
+    denial.  When the target tool is still awaiting the wait, the same transaction also
+    cancels and mirrors that lifecycle with ``reason_code``.  Replaying an expiry already
+    committed by this owner is a read; it neither appends a second terminal event nor
+    changes the original expiry instant.
+
+    A caller that already holds the workspace fence may lend its :class:`ChatWriter`,
+    allowing a Run-level deadline fact and its owned wait closures to commit atomically.
+    """
+    wait = read_chat_wait(connection, workspace_id=workspace_id, wait_id=wait_id)
+    if wait is None:
+        raise ChatWaitConflict("chat wait is unknown")
+    if wait.tool_call_id is None:
+        raise ChatWaitConflict("chat wait is not owned by a tool lifecycle")
+    _expire_review(
+        connection,
+        identity,
+        workspace_id=workspace_id,
+        fencing_generation=fencing_generation,
+        wait=wait,
+        now_us=now_us,
+        reason_code=reason_code,
+        writer=writer,
+    )
+    expired = read_chat_wait(connection, workspace_id=workspace_id, wait_id=wait_id)
+    if expired is None:  # pragma: no cover - the row was just read and cannot be deleted
+        raise ChatWaitConflict("chat wait vanished during expiry")
+    return expired
 
 
 def _bounded_text(value: Any, limit: int, *, label: str) -> str:

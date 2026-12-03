@@ -89,7 +89,7 @@ import json
 import re
 import sqlite3
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -109,6 +109,7 @@ from omnivia_core.contracts.v1.generated import (
     ChatCommandResult,
     ChatConversationExpectation,
 )
+from omnivia_core_runtime.ownership.identity import Clock
 from omnivia_core_runtime.service.chat_attachment_authority import (
     ATTACHMENT_PART_TYPE,
     AttachmentRefused,
@@ -222,9 +223,16 @@ __all__ = [
     "SUBMIT_MESSAGE_COMMAND",
     "SUBMIT_STEERING_INPUT_COMMAND",
     "UPDATE_QUEUED_SUBMISSION_COMMAND",
+    "CoreReportSource",
     "resolve_chat_command",
     "retry_generation_attempt_id",
 ]
+
+# A trusted, local Core composition seam for source-backed reports. It receives
+# only the fixed report token and current Core authority facts; client-authored
+# source data is never part of SubmitMessage. Returning None is a bounded
+# source-unavailable refusal, not an empty or synthetic card.
+CoreReportSource = Callable[[str, str, int], Mapping[str, Any] | None]
 
 CANCEL_QUEUED_SUBMISSION_COMMAND: Final = "CancelQueuedSubmission"
 CREATE_CONVERSATION_COMMAND: Final = "CreateConversation"
@@ -2319,20 +2327,51 @@ def _same_references(
     )
 
 
-def _core_report_parts(writer: ChatWriter, parts: Sequence[_Part], now: int) -> tuple[_Part, ...]:
-    """The one Core-computed chart a `core.report` directive asks for, or none."""
+def _core_report_parts(
+    writer: ChatWriter,
+    parts: Sequence[_Part],
+    now: int,
+    core_report_source: CoreReportSource | None,
+    core_report_clock: Clock | None,
+) -> tuple[_Part, ...]:
+    """The one Core-owned generative payload a `core.report` directive asks for."""
     directives = [part for part in parts if part.part_type == CORE_REPORT_PART_TYPE]
     if not directives:
         return ()
     refusal: Exception | None = None
     try:
-        payload = core_report_chart(
-            writer.connection,
-            workspace_id=writer.workspace_id,
-            report=str(directives[0].payload["report"]),
-            now_us=now,
-        )
+        report = str(directives[0].payload["report"])
+        if report == "view-event":
+            if core_report_source is None or core_report_clock is None:
+                raise CoreReportUnavailable("source observation unavailable")
+            payload = core_report_source(report, writer.workspace_id, now)
+            if payload is None or not isinstance(payload, Mapping):
+                raise CoreReportUnavailable("source observation unavailable")
+            try:
+                completed_at = core_report_clock.wall_time()
+                if completed_at.utcoffset() is None:
+                    raise ValueError("the Core report clock must be offset-aware")
+                completed_at_us = int(completed_at.timestamp() * 1_000_000)
+            except (OSError, OverflowError, ValueError):
+                raise CoreReportUnavailable("source observation unavailable") from None
+        else:
+            payload = core_report_chart(
+                writer.connection,
+                workspace_id=writer.workspace_id,
+                report=report,
+                now_us=now,
+            )
         validate_registered_payload(GENERATIVE_UI_PART_TYPE, payload)
+        if report == "view-event":
+            observed = payload["observedAt"]
+            try:
+                observed_us = int(datetime.fromisoformat(observed).timestamp() * 1_000_000)
+            except (OSError, OverflowError, ValueError):
+                raise CoreReportUnavailable("source observation unavailable") from None
+            fraction = re.search(r"\.(\d{1,6})(?:Z|[+-]\d{2}:\d{2})$", observed)
+            resolution_us = 1_000_000 if fraction is None else 10 ** (6 - len(fraction[1]))
+            if observed_us + resolution_us <= now or observed_us > completed_at_us:
+                raise CoreReportUnavailable("source observation unavailable")
     except (CoreReportUnavailable, PartPayloadInvalid) as refused:
         refusal = ChatAggregateConflict(f"this Core report is not available: {refused}")
     if refusal is not None:
@@ -2376,7 +2415,11 @@ def _attachment_entries(
 
 
 def _submit(
-    request: _SubmitMessage, blobs_root: Path | None = None, author_type: str = "human"
+    request: _SubmitMessage,
+    blobs_root: Path | None = None,
+    author_type: str = "human",
+    core_report_source: CoreReportSource | None = None,
+    core_report_clock: Clock | None = None,
 ) -> ChatCommand:
     """One decoded submission, as the command the mutation seam runs.
 
@@ -2528,10 +2571,16 @@ def _submit(
         )
         attachment_parts = _attachment_parts(pinned)
         # A Core report is computed here, inside the same transaction and before the
-        # first write, from Core's own records; too little data refuses the whole
-        # submission rather than commit an empty or invented chart.
+        # first write, from validated Core records or the trusted current-source
+        # seam; absence refuses the whole submission rather than invent a payload.
         report_parts = (
-            *_core_report_parts(writer, request.parts, now),
+            *_core_report_parts(
+                writer,
+                request.parts,
+                now,
+                core_report_source,
+                core_report_clock,
+            ),
             *_context_reference_parts(writer, request, now),
         )
         message_parts = (*request.parts, *attachment_parts, *report_parts)
@@ -5587,6 +5636,8 @@ def resolve_chat_command(
     *,
     blobs_root: Path | None = None,
     author_type: str = "human",
+    core_report_source: CoreReportSource | None = None,
+    core_report_clock: Clock | None = None,
 ) -> ChatCommand | None:
     """The production resolver for the Core-owned Chat W5 command subset.
 
@@ -5811,7 +5862,13 @@ def resolve_chat_command(
             # Attachments cannot be proved without a blob root: dependency_unavailable,
             # never an unchecked file.
             return None
-        return _submit(submit, blobs_root, author_type)
+        return _submit(
+            submit,
+            blobs_root,
+            author_type,
+            core_report_source,
+            core_report_clock,
+        )
     if request.command_name == ENQUEUE_MESSAGE_COMMAND:
         enqueue = _decode_enqueue(request.command)
         if enqueue.workspace_id != context.workspace_id:

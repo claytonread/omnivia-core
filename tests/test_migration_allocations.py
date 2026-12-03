@@ -208,8 +208,22 @@ EXPECTED_ALLOCATION = (
     (94, "0094_chat_provider_token_reservations.sql", "Chat", "candidate"),
     (95, "0095_chat_b2_run_dispatch_reservations.sql", "Chat", "candidate"),
     (96, "0096_chat_b2_generated_content_observations.sql", "Chat", "candidate"),
-    (97, "0097_chat_artifact_references.sql", "Chat", "candidate"),
-    (98, "0098_chat_scheduled_occurrences.sql", "Chat", "candidate"),
+    (97, "0097_chat_b2_admitted_input_qualifications.sql", "Chat", "candidate"),
+    (98, "0098_chat_b2_run_deadline_expiries.sql", "Chat", "candidate"),
+    (99, "0099_runtime_action_lifecycle.sql", "Agent Runtime", "candidate"),
+    (100, "0100_runtime_broker_action_attestations.sql", "Agent Runtime", "candidate"),
+    (101, "0101_runtime_action_dispatch_audit.sql", "Agent Runtime", "candidate"),
+    (102, "0102_runtime_local_effect_and_task_record.sql", "Agent Runtime", "candidate"),
+    (103, "0103_runtime_local_effect_approval_guards.sql", "Agent Runtime", "candidate"),
+    # The owner-approved allocation (30 November) moved the Workspace Activity
+    # Summary line behind line B's block: line B keeps 0097-0103 committed; the
+    # summary line's six files carry 0104-0109 with identical bytes.
+    (104, "0104_chat_artifact_references.sql", "Chat", "candidate"),
+    (105, "0105_chat_scheduled_occurrences.sql", "Chat", "candidate"),
+    (106, "0106_chat_summary_reporting_windows.sql", "Chat", "candidate"),
+    (107, "0107_workspace_execution_slots.sql", "Chat", "candidate"),
+    (108, "0108_summary_execution_budgets.sql", "Chat", "candidate"),
+    (109, "0109_summary_budget_stop_settlement.sql", "Chat", "candidate"),
 )
 
 ACCEPTED_PREDECESSOR = (17, "0017_connector_sync_state.sql")
@@ -323,13 +337,28 @@ CANDIDATE_INTRODUCED_COMMITS = {
     95: "af6377a6245b6595145a4755657fc046a343f15b",
     # 0096 accounts generated text and tool arguments at the persistence boundary.
     96: "0412704d619a68eb7fb1c9b425ec15cce39bfe2b",
-    # 0097 maps one workspace-scoped artifact reference and its revisions to 0019 rows;
-    # repinned to the title-unsafe-set repair ff3fe9b9, which is where its content lives.
-    97: "ff3fe9b91960f9ba92f73ef0b6afa61d6bd8df2e",
-    # 0098 records the Workspace Activity Summary occurrence schedule and its budget;
-    # repinned to the admission-window repair 5587154d, which carries its content.
-    98: "5587154ddc721680b1bd7e4994e92b36aa6f3f30",
+    # 0097 binds admitted-input qualification to the exact B2 provider request.
+    97: "79654d1dc4eb92978e3c567141414e50ce42d994",
+    # 0098 records the start of truthful local handling at B2's durable deadline.
+    98: "169c029bf85067d5577c84d3fa603c1eba335c5a",
+    # 0100 binds native broker action attestations to the exact action.
+    100: "446d81cab886765659598179bc4e294fe65a6097",
+    # 0101 audits the governed action dispatch authorization.
+    101: "488682eee576c3dacb14ee1ce929a593d1af2b51",
+    # 0102 declares the two intent settlement paths and the Core-local task record.
+    102: "af65bb0e769004a4ad244894dec33f1ceaddd261",
+    # 0103 requires the approval binding at local issue and the task+receipt at commit.
+    103: "5cda8d13828553648458e0d9ca9c4eede1b388c9",
+    # The summary line under the approved allocation: same SQL bytes at the new
+    # numbers, so the carrying commit is the renumber commit that renamed them.
+    104: "1b9e5ef20fc1d255c71c5c2703160a8c009f6e93",
+    105: "1b9e5ef20fc1d255c71c5c2703160a8c009f6e93",
+    106: "1b9e5ef20fc1d255c71c5c2703160a8c009f6e93",
+    107: "1b9e5ef20fc1d255c71c5c2703160a8c009f6e93",
+    108: "1b9e5ef20fc1d255c71c5c2703160a8c009f6e93",
+    109: "1b9e5ef20fc1d255c71c5c2703160a8c009f6e93",
 }
+
 
 # The Agent Runtime lane's three introducing commits, each preserved as a
 # the commit that first introduced the migration file in ACCEPTED_COMMIT.

@@ -1,0 +1,464 @@
+{
+  "fixture": "omnivia.b1.action-review.v1/canonical-fixture",
+  "note": "Shared by the TypeScript and Swift contract tests. Non-secret: every value is invented; there is no key, signature, or real identity. Hostile cases are patches (set/remove) over valid.payload. coreStage 'verifier' marks a refusal Core's verifier makes after its parser accepts the value; the Platform decoders refuse it at decode because the frozen v1 constants cannot be relaxed.",
+  "constants": {
+    "protocol": "omnivia.b1.action-review.v1",
+    "algorithm": "ecdsa-p256-sha256-der",
+    "decisions": [
+      "approved",
+      "denied"
+    ],
+    "trustedPresenceResults": [
+      "present"
+    ],
+    "envelopeFields": [
+      "payload",
+      "signature"
+    ],
+    "payloadFields": [
+      "broker_decision_id",
+      "approval_id",
+      "effect_intent_id",
+      "request_digest",
+      "target_key",
+      "target_revision",
+      "effect_fingerprint",
+      "workspace_id",
+      "run_id",
+      "attempt_id",
+      "destination_id",
+      "requesting_session_id",
+      "broker_session_id",
+      "nonce",
+      "decision",
+      "trusted_presence_result",
+      "decided_at",
+      "audit_reference",
+      "team_id",
+      "broker_bundle_id",
+      "broker_generation",
+      "protocol",
+      "algorithm"
+    ]
+  },
+  "valid": {
+    "payload": {
+      "broker_decision_id": "decision-1",
+      "approval_id": "approval-1",
+      "effect_intent_id": "intent-1",
+      "request_digest": "sha256:c2102526e4d91d7c51961021a019fa8063077231b06228e69c91eb98852daaf6",
+      "target_key": "target-key-1",
+      "target_revision": "rev \"1\" \\ back",
+      "effect_fingerprint": "4feb4fa0443216ac755e19103e6756ea3c3d86b4b4dc62afbae5b4f017104076",
+      "workspace_id": "workspace-1",
+      "run_id": "run-1",
+      "attempt_id": "attempt-1",
+      "destination_id": "dest/\u65e5\u672c\u8a9e-\u00e9-\ud83d\ude00",
+      "requesting_session_id": "session-req-1",
+      "broker_session_id": "session-broker-1",
+      "nonce": "nonce-1",
+      "decision": "approved",
+      "trusted_presence_result": "present",
+      "decided_at": "2026-11-09T22:59:30.123456+11:00",
+      "audit_reference": "audit-\b\f\n\r\t\u0001\u001f\u007f\u2028-1",
+      "team_id": "TEAM123456",
+      "broker_bundle_id": "com.omnivia.broker",
+      "broker_generation": "7",
+      "protocol": "omnivia.b1.action-review.v1",
+      "algorithm": "ecdsa-p256-sha256-der"
+    },
+    "canonicalPayload": "{\"algorithm\":\"ecdsa-p256-sha256-der\",\"approval_id\":\"approval-1\",\"attempt_id\":\"attempt-1\",\"audit_reference\":\"audit-\\b\\f\\n\\r\\t\\u0001\\u001f\u007f\u2028-1\",\"broker_bundle_id\":\"com.omnivia.broker\",\"broker_decision_id\":\"decision-1\",\"broker_generation\":\"7\",\"broker_session_id\":\"session-broker-1\",\"decided_at\":\"2026-11-09T22:59:30.123456+11:00\",\"decision\":\"approved\",\"destination_id\":\"dest/\u65e5\u672c\u8a9e-\u00e9-\ud83d\ude00\",\"effect_fingerprint\":\"4feb4fa0443216ac755e19103e6756ea3c3d86b4b4dc62afbae5b4f017104076\",\"effect_intent_id\":\"intent-1\",\"nonce\":\"nonce-1\",\"protocol\":\"omnivia.b1.action-review.v1\",\"request_digest\":\"sha256:c2102526e4d91d7c51961021a019fa8063077231b06228e69c91eb98852daaf6\",\"requesting_session_id\":\"session-req-1\",\"run_id\":\"run-1\",\"target_key\":\"target-key-1\",\"target_revision\":\"rev \\\"1\\\" \\\\ back\",\"team_id\":\"TEAM123456\",\"trusted_presence_result\":\"present\",\"workspace_id\":\"workspace-1\"}",
+    "canonicalPayloadUtf8Hex": "7b22616c676f726974686d223a2265636473612d703235362d7368613235362d646572222c22617070726f76616c5f6964223a22617070726f76616c2d31222c22617474656d70745f6964223a22617474656d70742d31222c2261756469745f7265666572656e6365223a2261756469742d5c625c665c6e5c725c745c75303030315c75303031667fe280a82d31222c2262726f6b65725f62756e646c655f6964223a22636f6d2e6f6d6e697669612e62726f6b6572222c2262726f6b65725f6465636973696f6e5f6964223a226465636973696f6e2d31222c2262726f6b65725f67656e65726174696f6e223a2237222c2262726f6b65725f73657373696f6e5f6964223a2273657373696f6e2d62726f6b65722d31222c22646563696465645f6174223a22323032362d31312d30395432323a35393a33302e3132333435362b31313a3030222c226465636973696f6e223a22617070726f766564222c2264657374696e6174696f6e5f6964223a22646573742fe697a5e69cace8aa9e2dc3a92df09f9880222c226566666563745f66696e6765727072696e74223a2234666562346661303434333231366163373535653139313033653637353665613363336438366234623464633632616662616535623466303137313034303736222c226566666563745f696e74656e745f6964223a22696e74656e742d31222c226e6f6e6365223a226e6f6e63652d31222c2270726f746f636f6c223a226f6d6e697669612e62312e616374696f6e2d7265766965772e7631222c22726571756573745f646967657374223a227368613235363a63323130323532366534643931643763353139363130323161303139666138303633303737323331623036323238653639633931656239383835326461616636222c2272657175657374696e675f73657373696f6e5f6964223a2273657373696f6e2d7265712d31222c2272756e5f6964223a2272756e2d31222c227461726765745f6b6579223a227461726765742d6b65792d31222c227461726765745f7265766973696f6e223a22726576205c22315c22205c5c206261636b222c227465616d5f6964223a225445414d313233343536222c22747275737465645f70726573656e63655f726573756c74223a2270726573656e74222c22776f726b73706163655f6964223a22776f726b73706163652d31227d",
+    "canonicalPayloadSha256": "692104e24647c133ce71a2d410beb51bf7c5e196f57d901ebd71fac3be3b0815"
+  },
+  "decidedAt": {
+    "accepted": [
+      "2026-11-09T11:59:30Z",
+      "2026-11-09T11:59:30.1Z",
+      "2026-11-09T11:59:30.123456Z",
+      "2026-11-09T11:59:30+23:59",
+      "2026-11-09T11:59:30-23:59",
+      "2026-11-09T11:59:30-00:00",
+      "2026-11-09T11:59:30+00:60",
+      "2026-11-09T11:59:30+00:99",
+      "0001-01-01T00:00:00Z",
+      "9999-12-31T23:59:59Z",
+      "2028-02-29T00:00:00Z",
+      "2000-02-29T00:00:00Z",
+      "0001-01-01T00:00:00+23:59",
+      "9999-12-31T23:59:59-23:59"
+    ],
+    "refused": [
+      "2026-11-09T11:59:30",
+      "2026-11-09T11:59:30.1234567Z",
+      "2026-11-09T11:59:30.Z",
+      "2026-11-09T11:59:30+24:00",
+      "2026-11-09T11:59:30+23:60",
+      "2026-11-09T24:00:00Z",
+      "2026-11-09T11:60:00Z",
+      "2026-11-09T11:59:60Z",
+      "0000-01-01T00:00:00Z",
+      "2026-02-29T00:00:00Z",
+      "2100-02-29T00:00:00Z",
+      "2026-04-31T00:00:00Z",
+      "2026-00-10T00:00:00Z",
+      "2026-13-10T00:00:00Z",
+      "2026-11-00T00:00:00Z",
+      "2026-11-09t11:59:30Z",
+      "2026-11-09T11:59:30z",
+      "2026-11-09 11:59:30Z",
+      "2026-11-09T11:59:30Z\n",
+      "\u0662\u0660\u0662\u0666-11-09T11:59:30Z",
+      "2026-11-09T11:59:30+0100",
+      "2026-11-09T11:59Z",
+      "2026-11-09T11:59:30,5Z",
+      " 2026-11-09T11:59:30Z",
+      "2026-11-09"
+    ]
+  },
+  "hostile": [
+    {
+      "name": "unknown_field_extra",
+      "set": {
+        "extra": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "unknown_field_public_key",
+      "set": {
+        "public_key": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "unknown_field_publicKey",
+      "set": {
+        "publicKey": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "unknown_field_signature",
+      "set": {
+        "signature": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "unknown_field_provider_credential",
+      "set": {
+        "provider_credential": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "unknown_field_request_body",
+      "set": {
+        "request_body": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "unknown_field_renderer_decision",
+      "set": {
+        "renderer_decision": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "unknown_field_callback",
+      "set": {
+        "callback": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "unknown_field_endpoint",
+      "set": {
+        "endpoint": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "unknown_field_secret",
+      "set": {
+        "secret": "x"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "missing_nonce",
+      "remove": [
+        "nonce"
+      ],
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "substituted_name_keeps_field_count",
+      "remove": [
+        "nonce"
+      ],
+      "set": {
+        "nonce_x": "nonce-1"
+      },
+      "refused": "payload",
+      "coreStage": "parse"
+    },
+    {
+      "name": "empty_nonce",
+      "set": {
+        "nonce": ""
+      },
+      "refused": "nonce",
+      "coreStage": "parse"
+    },
+    {
+      "name": "non_string_number",
+      "set": {
+        "audit_reference": 1
+      },
+      "refused": "audit_reference",
+      "coreStage": "parse"
+    },
+    {
+      "name": "non_string_null",
+      "set": {
+        "audit_reference": null
+      },
+      "refused": "audit_reference",
+      "coreStage": "parse"
+    },
+    {
+      "name": "non_string_true",
+      "set": {
+        "audit_reference": true
+      },
+      "refused": "audit_reference",
+      "coreStage": "parse"
+    },
+    {
+      "name": "non_string_array",
+      "set": {
+        "audit_reference": [
+          "a"
+        ]
+      },
+      "refused": "audit_reference",
+      "coreStage": "parse"
+    },
+    {
+      "name": "non_string_object",
+      "set": {
+        "audit_reference": {
+          "a": "b"
+        }
+      },
+      "refused": "audit_reference",
+      "coreStage": "parse"
+    },
+    {
+      "name": "request_digest_bare_hex",
+      "set": {
+        "request_digest": "c2102526e4d91d7c51961021a019fa8063077231b06228e69c91eb98852daaf6"
+      },
+      "refused": "request_digest",
+      "coreStage": "parse"
+    },
+    {
+      "name": "request_digest_uppercase",
+      "set": {
+        "request_digest": "SHA256:C2102526E4D91D7C51961021A019FA8063077231B06228E69C91EB98852DAAF6"
+      },
+      "refused": "request_digest",
+      "coreStage": "parse"
+    },
+    {
+      "name": "request_digest_uppercase_hex",
+      "set": {
+        "request_digest": "sha256:C2102526E4D91D7C51961021A019FA8063077231B06228E69C91EB98852DAAF6"
+      },
+      "refused": "request_digest",
+      "coreStage": "parse"
+    },
+    {
+      "name": "request_digest_short",
+      "set": {
+        "request_digest": "sha256:c2102526e4d91d7c51961021a019fa8063077231b06228e69c91eb98852daaf"
+      },
+      "refused": "request_digest",
+      "coreStage": "parse"
+    },
+    {
+      "name": "request_digest_long",
+      "set": {
+        "request_digest": "sha256:c2102526e4d91d7c51961021a019fa8063077231b06228e69c91eb98852daaf60"
+      },
+      "refused": "request_digest",
+      "coreStage": "parse"
+    },
+    {
+      "name": "request_digest_non_hex",
+      "set": {
+        "request_digest": "sha256:gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
+      },
+      "refused": "request_digest",
+      "coreStage": "parse"
+    },
+    {
+      "name": "request_digest_sha512_prefix",
+      "set": {
+        "request_digest": "sha512:c2102526e4d91d7c51961021a019fa8063077231b06228e69c91eb98852daaf6"
+      },
+      "refused": "request_digest",
+      "coreStage": "parse"
+    },
+    {
+      "name": "request_digest_leading_space",
+      "set": {
+        "request_digest": " sha256:c2102526e4d91d7c51961021a019fa8063077231b06228e69c91eb98852daaf6"
+      },
+      "refused": "request_digest",
+      "coreStage": "parse"
+    },
+    {
+      "name": "effect_fingerprint_prefixed",
+      "set": {
+        "effect_fingerprint": "sha256:4feb4fa0443216ac755e19103e6756ea3c3d86b4b4dc62afbae5b4f017104076"
+      },
+      "refused": "effect_fingerprint",
+      "coreStage": "parse"
+    },
+    {
+      "name": "effect_fingerprint_uppercase",
+      "set": {
+        "effect_fingerprint": "4FEB4FA0443216AC755E19103E6756EA3C3D86B4B4DC62AFBAE5B4F017104076"
+      },
+      "refused": "effect_fingerprint",
+      "coreStage": "parse"
+    },
+    {
+      "name": "effect_fingerprint_short",
+      "set": {
+        "effect_fingerprint": "4feb4fa0443216ac755e19103e6756ea3c3d86b4b4dc62afbae5b4f01710407"
+      },
+      "refused": "effect_fingerprint",
+      "coreStage": "parse"
+    },
+    {
+      "name": "effect_fingerprint_long",
+      "set": {
+        "effect_fingerprint": "4feb4fa0443216ac755e19103e6756ea3c3d86b4b4dc62afbae5b4f0171040760"
+      },
+      "refused": "effect_fingerprint",
+      "coreStage": "parse"
+    },
+    {
+      "name": "effect_fingerprint_non_hex",
+      "set": {
+        "effect_fingerprint": "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
+      },
+      "refused": "effect_fingerprint",
+      "coreStage": "parse"
+    },
+    {
+      "name": "decision_Approved",
+      "set": {
+        "decision": "Approved"
+      },
+      "refused": "decision",
+      "coreStage": "parse"
+    },
+    {
+      "name": "decision_approve",
+      "set": {
+        "decision": "approve"
+      },
+      "refused": "decision",
+      "coreStage": "parse"
+    },
+    {
+      "name": "decision_pending",
+      "set": {
+        "decision": "pending"
+      },
+      "refused": "decision",
+      "coreStage": "parse"
+    },
+    {
+      "name": "decision_spaced_approved",
+      "set": {
+        "decision": " approved"
+      },
+      "refused": "decision",
+      "coreStage": "parse"
+    },
+    {
+      "name": "trusted_presence_absent",
+      "set": {
+        "trusted_presence_result": "absent"
+      },
+      "refused": "trusted_presence_result",
+      "coreStage": "parse"
+    },
+    {
+      "name": "trusted_presence_failed",
+      "set": {
+        "trusted_presence_result": "failed"
+      },
+      "refused": "trusted_presence_result",
+      "coreStage": "parse"
+    },
+    {
+      "name": "trusted_presence_Present",
+      "set": {
+        "trusted_presence_result": "Present"
+      },
+      "refused": "trusted_presence_result",
+      "coreStage": "parse"
+    },
+    {
+      "name": "trusted_presence_spaced_present",
+      "set": {
+        "trusted_presence_result": " present"
+      },
+      "refused": "trusted_presence_result",
+      "coreStage": "parse"
+    },
+    {
+      "name": "decided_at_naive",
+      "set": {
+        "decided_at": "2026-11-09T11:59:30"
+      },
+      "refused": "decided_at",
+      "coreStage": "parse"
+    },
+    {
+      "name": "protocol_other",
+      "set": {
+        "protocol": "omnivia.b1.action-review.v0"
+      },
+      "refused": "protocol",
+      "coreStage": "verifier"
+    },
+    {
+      "name": "algorithm_other",
+      "set": {
+        "algorithm": "ed25519"
+      },
+      "refused": "algorithm",
+      "coreStage": "verifier"
+    }
+  ]
+}

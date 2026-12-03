@@ -80,7 +80,10 @@ from omnivia_core_runtime.service.authorization import (
     TrustedContinuityBinding,
     authorize_application_request,
 )
-from omnivia_core_runtime.service.chat_submit import resolve_chat_command
+from omnivia_core_runtime.service.chat_submit import (
+    CoreReportSource,
+    resolve_chat_command,
+)
 from omnivia_core_runtime.service.handlers.analysis import analysis_start
 from omnivia_core_runtime.service.handlers.chat import (
     CHAT_COMMAND_OPERATION,
@@ -2651,6 +2654,7 @@ def build_chat_application_dispatcher(
     clock: Clock | None = None,
     allocate_identifier: IdentifierAllocator = random_identifier,
     resolve_command: ChatCommandResolver | None = resolve_chat_command,
+    core_report_source: CoreReportSource | None = None,
     execute_generation: ChatGenerationExecution | None = None,
     transport: str = LOCAL_TRANSPORT_ADAPTER,
     record: ApplicationCallSink | None = None,
@@ -2667,6 +2671,7 @@ def build_chat_application_dispatcher(
     Core-owned execution seam. A build without one refuses ``SubmitMessage`` before
     the mutation runs, so it cannot leave a queued job that no worker can consume.
     """
+    effective_clock = SystemClock() if clock is None else clock
     if resolve_command is resolve_chat_command:
         # The default resolver proves attachment files against this service's blob root.
         # A service without a layout leaves it unbound, and the attachment commands then
@@ -2674,6 +2679,8 @@ def build_chat_application_dispatcher(
         resolve_command = partial(
             resolve_chat_command,
             blobs_root=getattr(getattr(service, "layout", None), "blobs_path", None),
+            core_report_source=core_report_source,
+            core_report_clock=effective_clock,
         )
     session = chat_family_session(
         principal_id=principal_id,
@@ -2685,7 +2692,7 @@ def build_chat_application_dispatcher(
         service=service,
         session=session,
         binding=binding,
-        clock=SystemClock() if clock is None else clock,
+        clock=effective_clock,
         allocate_identifier=allocate_identifier,
         resolve_command=resolve_command,
         execute_generation=execute_generation,

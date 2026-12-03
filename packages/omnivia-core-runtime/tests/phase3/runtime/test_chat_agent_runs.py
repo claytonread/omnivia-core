@@ -26,6 +26,7 @@ from omnivia_core_runtime.service.chat_agent_runs import (
     open_agent_run,
     record_agent_handoff,
 )
+from omnivia_core_runtime.service.chat_tool_lifecycle import open_chat_turn
 from omnivia_core_runtime.service.chat_turn_run_admission import run_for_generation_job
 from omnivia_core_runtime.storage.connection import StorageError
 from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
@@ -34,6 +35,7 @@ RUN_ID = "agent-run-t0665-1"
 RUNTIME_NAME = "claude-code"
 RUNTIME_VERSION = "runtime-v1"
 ACTOR_ID = "actor-chat-delegator"
+PARENT_TURN_ID = "turn-agent-parent"
 
 
 @pytest.fixture
@@ -42,7 +44,17 @@ def owned(tmp_path: Path) -> Iterator[manifest.m1.Owned]:
     materialise_phase0_baseline(path)
     manifest.m1.bootstrap_and_migrate(path, workspace_id=manifest.WORKSPACE_ID)
     holder = manifest.m1.take_ownership(path)
-    manifest.seed_conversation_and_queue(holder)
+    manifest.seed_running_attempt(holder)
+    open_chat_turn(
+        holder.connection,
+        holder.identity,
+        workspace_id=manifest.WORKSPACE_ID,
+        fencing_generation=holder.generation,
+        generation_job_id=manifest.JOB_ID,
+        generation_attempt_id=manifest.ATTEMPT_ID,
+        turn_id=PARENT_TURN_ID,
+        now_us=manifest.BASE_US + 30,
+    )
     yield holder
     holder.connection.close()
 
@@ -56,7 +68,7 @@ def _open_run(
     configuration: Mapping[str, object] | None = None,
     now_us: int = manifest.BASE_US + 200,
     parent_generation_job_id: str | None = manifest.JOB_ID,
-    parent_turn_id: str | None = None,
+    parent_turn_id: str | None = PARENT_TURN_ID,
 ) -> ChatAgentRun:
     return open_agent_run(
         holder.connection,
@@ -164,6 +176,63 @@ def test_open_agent_run_replay_is_idempotent_and_identity_strict(
     assert replay == first
     with pytest.raises(AgentRunConflict):
         _open_run(owned, display_name="Different visible label")
+
+
+def test_parented_agent_run_requires_the_exact_admitted_job_turn_run_relation(
+    owned: manifest.m1.Owned,
+) -> None:
+    accepted = _open_run(owned)
+    assert accepted.parent_generation_job_id == manifest.JOB_ID
+    assert accepted.parent_turn_id == PARENT_TURN_ID
+
+    for agent_run_id, parent_job, parent_turn in (
+        ("agent-run-parent-missing-turn", manifest.JOB_ID, None),
+        ("agent-run-parent-missing-job", None, PARENT_TURN_ID),
+        ("agent-run-parent-wrong-job", "generation-job-other", PARENT_TURN_ID),
+        ("agent-run-parent-wrong-turn", manifest.JOB_ID, "turn-other"),
+    ):
+        with pytest.raises(AgentRunConflict):
+            _open_run(
+                owned,
+                agent_run_id=agent_run_id,
+                parent_generation_job_id=parent_job,
+                parent_turn_id=parent_turn,
+            )
+
+    assert owned.connection.execute(
+        "SELECT COUNT(*) FROM omnivia_chat_agent_runs WHERE workspace_id = ?",
+        (manifest.WORKSPACE_ID,),
+    ).fetchone() == (1,)
+
+
+def test_parented_agent_run_refuses_a_real_turn_without_an_admitted_run(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "unadmitted-parent.sqlite"
+    materialise_phase0_baseline(path)
+    manifest.m1.bootstrap_and_migrate(path, workspace_id=manifest.WORKSPACE_ID)
+    holder = manifest.m1.take_ownership(path)
+    try:
+        manifest.seed_running_attempt(holder, admit=False)
+        open_chat_turn(
+            holder.connection,
+            holder.identity,
+            workspace_id=manifest.WORKSPACE_ID,
+            fencing_generation=holder.generation,
+            generation_job_id=manifest.JOB_ID,
+            generation_attempt_id=manifest.ATTEMPT_ID,
+            turn_id=PARENT_TURN_ID,
+            now_us=manifest.BASE_US + 30,
+        )
+
+        with pytest.raises(AgentRunConflict, match="no admitted Chat Workflow Run"):
+            _open_run(holder)
+
+        assert holder.connection.execute(
+            "SELECT COUNT(*) FROM omnivia_chat_agent_runs"
+        ).fetchone() == (0,)
+    finally:
+        holder.connection.close()
 
 
 def test_mailbox_message_is_durable_before_ack_and_replay_is_idempotent(
@@ -322,20 +391,14 @@ def test_projection_is_bounded_and_does_not_copy_mailbox_payloads(
 def test_snapshot_projection_is_branch_scoped_minimal_and_drops_mailbox_data(
     owned: manifest.m1.Owned,
 ) -> None:
-    _open_run(owned, parent_turn_id="turn-agent-parent")
+    _open_run(owned)
     _enqueue(owned, payload={"text": "private child-run instruction"})
-    _open_run(
-        owned,
-        agent_run_id="agent-run-other-branch",
-        display_name="Other branch",
-        parent_generation_job_id="job-other-branch",
-        now_us=manifest.BASE_US + 201,
-    )
     _open_run(
         owned,
         agent_run_id="agent-run-unparented",
         display_name="Unparented",
         parent_generation_job_id=None,
+        parent_turn_id=None,
         now_us=manifest.BASE_US + 202,
     )
 

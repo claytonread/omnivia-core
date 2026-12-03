@@ -73,9 +73,9 @@ produces it. The families below are written by Core today:
 * `agent.plan`, `todo.list`, `job.progress` -- `service/chat_generation_executor.py`,
   one of them (the requested view) from the provider's own reported plan
   (`codex.plan` tool result), never from model prose and never from a client.
-* `generative.ui` -- `service/chat_submit.py`, on the user's turn, computed by
-  Core from this workspace's own chat records for a `core.report` directive
-  (`service/chat_core_reports.py`). Only the three chart variants; never
+* `generative.ui` -- `service/chat_submit.py`, on the user's turn, authored by
+  Core for a `core.report` directive: either a chart computed from Core records
+  or the independently validated `view-event` source observation. Never
   accepted from a client.
 
 Nothing else is registered, on purpose. `packages/chat/src/self-rendered` in
@@ -101,10 +101,11 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping
-from datetime import date
+from datetime import date, datetime
 from types import MappingProxyType
 from typing import Any, Final
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 #: An accepted attachment's part type is defined with the authority that writes
 #: it, and imported rather than restated so the constant has one home.
@@ -133,6 +134,7 @@ __all__ = [
     "FILE_TREE_RESPONSE_SCHEMA_REF",
     "GENERATIVE_UI_CHART_VARIANTS",
     "GENERATIVE_UI_PART_TYPE",
+    "GENERATIVE_UI_VIEW_EVENT_VARIANT",
     "GUARDRAIL_NOTICE_MESSAGES",
     "GUARDRAIL_NOTICE_PART_TYPE",
     "GUARDRAIL_NOTICE_REASON",
@@ -302,18 +304,21 @@ FILE_TREE_PART_TYPE: Final = "file.tree"
 #: One exact bounded MCP server status observed read-only by the App Shell.
 SERVER_PANEL_PART_TYPE: Final = "server.panel"
 
-#: A chart Core computed from this workspace's own records. Only the three chart
-#: variants of the shared generative renderer are registered; every other
-#: variant (weather, flights, carts ...) has no Core data and stays unregistered.
+#: A generative payload Core owns. The three charts are computed from Core
+#: records; `view-event` is admitted only through the trusted current-source
+#: seam. Every other renderer variant has no producer and stays unregistered.
 GENERATIVE_UI_PART_TYPE: Final = "generative.ui"
 GENERATIVE_UI_CHART_VARIANTS: Final = frozenset({"chart-area", "chart-line", "chart-bars"})
+GENERATIVE_UI_VIEW_EVENT_VARIANT: Final = "view-event"
 GENERATIVE_UI_MAX_POINTS: Final = 64
 GENERATIVE_UI_MAX_TEXT_UTF8_BYTES: Final = 256
 GENERATIVE_UI_MAX_ABS_VALUE: Final = 1_000_000_000
 
 #: The internal directive naming one fixed Core report to compute at submit.
 CORE_REPORT_PART_TYPE: Final = "core.report"
-CORE_REPORTS: Final = frozenset({"chat-activity", "response-time", "answers-by-kind"})
+CORE_REPORTS: Final = frozenset(
+    {"chat-activity", "response-time", "answers-by-kind", "view-event"}
+)
 
 #: The internal directive asking the provider to plan this turn, and naming the
 #: one view Core commits from the provider's own reported plan.
@@ -1771,8 +1776,199 @@ def _generative_text(payload: Mapping[str, Any], field: str) -> str:
     return value
 
 
+_VIEW_EVENT_RFC3339: Final = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+_VIEW_EVENT_DATE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_VIEW_EVENT_SOURCE_PROVIDER: Final = "google-calendar"
+_VIEW_EVENT_SOURCE_LABEL: Final = "OmniVia R151 Test"
+_VIEW_EVENT_VISIBILITIES: Final = frozenset(
+    {"default", "public", "private", "confidential"}
+)
+_VIEW_EVENT_VALUE_STATES: Final = frozenset(
+    {"present", "not_provided", "withheld"}
+)
+_VIEW_EVENT_ATTENDEE_STATES: Final = frozenset({"present", "none", "withheld"})
+_VIEW_EVENT_MAX_DURATION_SECONDS: Final = 366 * 86_400
+
+
+def _view_event_text(value: Any, field: str, maximum: int) -> str:
+    """One exact NFC display field from the minimised Calendar observation."""
+    if (
+        not isinstance(value, str)
+        or value == ""
+        or value.strip() != value
+        or unicodedata.normalize("NFC", value) != value
+        or any(unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for character in value)
+        or len(value.encode("utf-8")) > maximum
+    ):
+        raise PartPayloadInvalid(
+            field, "must be non-empty, trimmed, NFC, control-free and bounded"
+        )
+    return value
+
+
+def _view_event_timestamp(value: Any, field: str) -> datetime:
+    if not isinstance(value, str) or _VIEW_EVENT_RFC3339.fullmatch(value) is None:
+        raise PartPayloadInvalid(field, "must be an RFC3339 timestamp with an explicit offset")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise PartPayloadInvalid(field, "must be a real RFC3339 timestamp") from None
+    if parsed.utcoffset() is None:
+        raise PartPayloadInvalid(field, "must carry an explicit offset")
+    return parsed
+
+
+def _view_event_date(value: Any, field: str) -> date:
+    if not isinstance(value, str) or _VIEW_EVENT_DATE.fullmatch(value) is None:
+        raise PartPayloadInvalid(field, "must be a YYYY-MM-DD calendar date")
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise PartPayloadInvalid(field, "must be a real Gregorian date") from None
+
+
+def _view_event_zone(value: Any, field: str) -> str:
+    zone = _view_event_text(value, field, 64)
+    if not zone.isascii():
+        raise PartPayloadInvalid(field, "must be an ASCII IANA time zone")
+    try:
+        ZoneInfo(zone)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise PartPayloadInvalid(field, "must be a known IANA time zone") from None
+    return zone
+
+
+def _validate_view_event_state(
+    value: Any, field: str, *, maximum: int
+) -> None:
+    if not isinstance(value, Mapping):
+        raise PartPayloadInvalid(field, "must be an object")
+    state = value.get("state")
+    if state not in _VIEW_EVENT_VALUE_STATES:
+        raise PartPayloadInvalid(f"{field}.state", "must be present, not_provided or withheld")
+    _require_exact_keys(
+        value,
+        required=frozenset({"state", "value"}) if state == "present" else frozenset({"state"}),
+        optional=frozenset(),
+        prefix=f"{field}.",
+    )
+    if state == "present":
+        _view_event_text(value["value"], f"{field}.value", maximum)
+
+
+def _validate_view_event(payload: Mapping[str, Any]) -> None:
+    """One current, minimised Google Calendar event observation authored by Core."""
+    _require_exact_keys(
+        payload,
+        required=frozenset(
+            {
+                "variant",
+                "source",
+                "observedAt",
+                "visibilityCheckedAt",
+                "visibility",
+                "title",
+                "timing",
+                "location",
+                "attendees",
+            }
+        ),
+        optional=frozenset(),
+    )
+    if payload["variant"] != GENERATIVE_UI_VIEW_EVENT_VARIANT:
+        raise PartPayloadInvalid("variant", "must be view-event")
+
+    source = payload["source"]
+    if not isinstance(source, Mapping):
+        raise PartPayloadInvalid("source", "must be an object")
+    _require_exact_keys(
+        source,
+        required=frozenset({"provider", "calendarLabel"}),
+        optional=frozenset(),
+        prefix="source.",
+    )
+    if (
+        source["provider"] != _VIEW_EVENT_SOURCE_PROVIDER
+        or source["calendarLabel"] != _VIEW_EVENT_SOURCE_LABEL
+    ):
+        raise PartPayloadInvalid("source", "must name the fixed authorised test calendar")
+
+    observed = _view_event_timestamp(payload["observedAt"], "observedAt")
+    checked = _view_event_timestamp(payload["visibilityCheckedAt"], "visibilityCheckedAt")
+    if observed != checked or payload["observedAt"] != payload["visibilityCheckedAt"]:
+        raise PartPayloadInvalid("visibilityCheckedAt", "must exactly equal observedAt")
+    if payload["visibility"] not in _VIEW_EVENT_VISIBILITIES:
+        raise PartPayloadInvalid("visibility", "is not a Google Calendar visibility")
+
+    _validate_view_event_state(payload["title"], "title", maximum=256)
+    _validate_view_event_state(payload["location"], "location", maximum=512)
+
+    timing = payload["timing"]
+    if not isinstance(timing, Mapping):
+        raise PartPayloadInvalid("timing", "must be an object")
+    if timing.get("kind") == "timed":
+        _require_exact_keys(
+            timing,
+            required=frozenset({"kind", "start", "end", "timeZone"}),
+            optional=frozenset(),
+            prefix="timing.",
+        )
+        start = _view_event_timestamp(timing["start"], "timing.start")
+        end = _view_event_timestamp(timing["end"], "timing.end")
+        if end <= start or (end - start).total_seconds() > _VIEW_EVENT_MAX_DURATION_SECONDS:
+            raise PartPayloadInvalid("timing.end", "must be after start by no more than 366 days")
+    elif timing.get("kind") == "all_day":
+        _require_exact_keys(
+            timing,
+            required=frozenset({"kind", "startDate", "endDateExclusive", "timeZone"}),
+            optional=frozenset(),
+            prefix="timing.",
+        )
+        start_date = _view_event_date(timing["startDate"], "timing.startDate")
+        end_date = _view_event_date(timing["endDateExclusive"], "timing.endDateExclusive")
+        if end_date <= start_date or (end_date - start_date).days > 366:
+            raise PartPayloadInvalid(
+                "timing.endDateExclusive", "must be after startDate by no more than 366 days"
+            )
+    else:
+        raise PartPayloadInvalid("timing.kind", "must be timed or all_day")
+    _view_event_zone(timing["timeZone"], "timing.timeZone")
+
+    attendees = payload["attendees"]
+    if not isinstance(attendees, Mapping):
+        raise PartPayloadInvalid("attendees", "must be an object")
+    attendee_state = attendees.get("state")
+    if attendee_state not in _VIEW_EVENT_ATTENDEE_STATES:
+        raise PartPayloadInvalid("attendees.state", "must be present, none or withheld")
+    _require_exact_keys(
+        attendees,
+        required=(
+            frozenset({"state", "names"})
+            if attendee_state == "present"
+            else frozenset({"state"})
+        ),
+        optional=frozenset(),
+        prefix="attendees.",
+    )
+    if attendee_state == "present":
+        names = attendees["names"]
+        if not isinstance(names, list) or not 1 <= len(names) <= 32:
+            raise PartPayloadInvalid("attendees.names", "must contain 1 to 32 display names")
+        seen: set[str] = set()
+        for index, name_value in enumerate(names):
+            name = _view_event_text(name_value, f"attendees.names[{index}]", 256)
+            if name in seen:
+                raise PartPayloadInvalid(f"attendees.names[{index}]", "must be unique")
+            seen.add(name)
+
+
 def _validate_generative_ui(payload: Mapping[str, Any]) -> None:
-    """One Core-computed chart, exactly as Platform's generative renderer decodes it."""
+    """One Core-owned registered generative payload decoded again by Platform."""
+    if payload.get("variant") == GENERATIVE_UI_VIEW_EVENT_VARIANT:
+        _validate_view_event(payload)
+        return
     _require_exact_keys(
         payload,
         required=frozenset({"variant", "title", "xLabel", "yLabel", "points"}),
