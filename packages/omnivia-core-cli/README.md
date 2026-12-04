@@ -53,7 +53,9 @@ The administrative commands are explicitly namespaced and do not change the
 - `service status` dials without starting and reports only a live answer.
 - `service stop` dials first, corroborates the published process identity,
   requests graceful shutdown, then waits for both descriptor withdrawal and
-  process exit. It never removes the descriptor itself.
+  process exit. It never removes the descriptor itself. A published endpoint
+  that does not answer is `stop_not_running` only when the recorded pid no longer
+  exists; otherwise it remains `stop_service_unreachable`.
 
 A service started by `service start` keeps running after the command exits; only
 `service stop` ends it. Workspace ownership, service lifetime and macOS

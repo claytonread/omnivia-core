@@ -21,6 +21,7 @@ from omnivia_core_client import (
     EndpointUnavailableError,
     InstallationServiceConfig,
     ManagedStartError,
+    ProtocolError,
     ServiceClient,
     TransportError,
     connect_managed_local,
@@ -1178,6 +1179,88 @@ def test_windows_stop_retains_the_identity_handle_through_signal_and_exit(
     ]
     assert api.waited == [(api.handle, 0)]
     assert api.closed == [api.handle]
+
+
+# --- stopping a published service that does not answer ------------------------
+
+
+@pytest.mark.parametrize(
+    ("evidence", "probe_error", "expected"),
+    [
+        (SimpleNamespace(pid=4242), ProcessLookupError(), "not_running"),
+        (SimpleNamespace(pid=4242), None, "unreachable"),
+        (SimpleNamespace(pid=4242), PermissionError(), "unreachable"),
+        (SimpleNamespace(pid=4242), OSError(), "unreachable"),
+        (SimpleNamespace(pid=4242), OverflowError(), "unreachable"),
+        (SimpleNamespace(pid=0), ProcessLookupError(), "unreachable"),
+        (None, ProcessLookupError(), "unreachable"),
+    ],
+    ids=("gone", "alive", "denied", "unknown", "overflow", "pid-zero", "no-evidence"),
+)
+def test_an_unanswered_stop_is_not_running_only_when_the_pid_is_proved_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: SimpleNamespace | None,
+    probe_error: Exception | None,
+    expected: str,
+) -> None:
+    def probe(_pid: int, number: int) -> None:
+        assert number == 0, "an unanswered descriptor must never authorize a signal"
+        if probe_error is not None:
+            raise probe_error
+
+    def unanswered(*_args: Any, **_kwargs: Any) -> ServiceClient | None:
+        raise EndpointUnavailableError("unreachable")
+
+    monkeypatch.setattr(ServiceClient, "connect", classmethod(unanswered))
+    monkeypatch.setattr(
+        managed_local,
+        "read_local_descriptor",
+        lambda *_args: SimpleNamespace(process=evidence),
+    )
+    monkeypatch.setattr(managed_local.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(managed_local.os, "kill", probe)
+
+    stopped = managed_local.stop_managed_local(
+        config(tmp_path), deadline=Deadline.after(30)
+    )
+
+    assert stopped.status == expected
+
+
+@pytest.mark.parametrize(
+    "reread",
+    [
+        None,
+        ProtocolError("malformed"),
+        TransportError("non-local"),
+        OSError("unreadable"),
+    ],
+    ids=("missing", "malformed", "refused", "unreadable"),
+)
+def test_a_descriptor_lost_after_an_unanswered_dial_stays_unreachable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reread: Exception | None,
+) -> None:
+    def unanswered(*_args: Any, **_kwargs: Any) -> ServiceClient | None:
+        raise EndpointUnavailableError("unreachable")
+
+    def read_again(*_args: Any) -> None:
+        if reread is not None:
+            raise reread
+
+    monkeypatch.setattr(ServiceClient, "connect", classmethod(unanswered))
+    monkeypatch.setattr(managed_local, "read_local_descriptor", read_again)
+    monkeypatch.setattr(
+        managed_local.os, "kill", lambda *_args: pytest.fail("no pid to probe")
+    )
+
+    stopped = managed_local.stop_managed_local(
+        config(tmp_path), deadline=Deadline.after(30)
+    )
+
+    assert stopped.status == "unreachable"
 
 
 # --- the stop signal, and what it is addressed to -----------------------------

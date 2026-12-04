@@ -93,8 +93,12 @@ from typing import Any, Final, NoReturn
 
 from omnivia_core.contracts.v1 import ServiceProcessEvidence
 from omnivia_core_client.deadline import Deadline
-from omnivia_core_client.discovery import descriptor_path
-from omnivia_core_client.errors import EndpointUnavailableError, ManagedStartError
+from omnivia_core_client.discovery import descriptor_path, read_local_descriptor
+from omnivia_core_client.errors import (
+    ClientError,
+    EndpointUnavailableError,
+    ManagedStartError,
+)
 from omnivia_core_client.owner_private import (
     owner_private_chain,
     owner_private_directory,
@@ -922,10 +926,9 @@ def _process_exists(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except PermissionError:
+    except (OSError, OverflowError):
+        # Only "no such process" proves absence.
         return True
-    except OSError:
-        return False
     return True
 
 
@@ -938,14 +941,29 @@ def stop_managed_local(
 ) -> StopResult:
     """Stop ``config`` only after its live service corroborates process identity.
 
-    A stale descriptor never authorises a signal. Success requires the service
-    to withdraw its own descriptor and the corroborated process to exit within
-    the caller's original deadline.
+    A stale descriptor never authorises a signal. An unanswered one reports
+    ``not_running`` only when its recorded pid is proved absent, and is left in
+    place for the launcher to clean. Success requires the service to withdraw its
+    own descriptor and the corroborated process to exit within the caller's
+    original deadline.
     """
     try:
         client = ServiceClient.connect(config, deadline=deadline)
     except EndpointUnavailableError:
-        return StopResult("unreachable")
+        try:
+            published = read_local_descriptor(
+                config.installation_state, config.workspace_id
+            )
+        except (ClientError, OSError):
+            # The file changed since the dial read it; nothing is proved.
+            return StopResult("unreachable")
+        evidence = None if published is None else published.process
+        # ponytail: only an absent pid proves exit, so a recycled one stays
+        # "unreachable". Start times are not compared here: `ps -o lstart` follows
+        # the caller's TZ and locale, so a mismatch alone would not be proof.
+        if evidence is None or evidence.pid <= 0 or _process_exists(evidence.pid):
+            return StopResult("unreachable")
+        return StopResult("not_running")
     if client is None:
         return StopResult("not_running")
 

@@ -186,9 +186,26 @@ def test_a_stale_descriptor_never_authorizes_a_signal(home: Path) -> None:
             break
         time.sleep(0.05)
 
+    published = _descriptor(home)
     stopped = _cli(home, "stop")
-    assert stopped.returncode == 1
-    assert _document(stopped)["code"] == "stop_service_unreachable"
+    assert stopped.returncode == 0
+    assert _document(stopped)["code"] == "stop_not_running"
+    assert _descriptor(home) == published
+
+    # The same unanswered endpoint, now naming a live process: fail closed, and
+    # signal nothing.
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        path = home / "installation-state" / "runtime" / WORKSPACE_ID / "service.json"
+        process = {**dict(published["process"]), "pid": bystander.pid}
+        path.write_text(json.dumps({**published, "process": process}), encoding="utf-8")
+        refused = _cli(home, "stop")
+        assert refused.returncode == 1
+        assert _document(refused)["code"] == "stop_service_unreachable"
+        assert bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait()
 
 
 def _descriptor(home: Path) -> dict[str, object]:
