@@ -19,7 +19,7 @@ import test_v06_5_s0_mutation_foundation as s0
 from jsonschema import Draft202012Validator
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import FakeClock, SystemClock
-from omnivia_core_runtime.service import chat_provider_route, chat_submit
+from omnivia_core_runtime.service import chat_provider_route, chat_snapshot, chat_submit
 from omnivia_core_runtime.service.application import (
     CHAT_FAMILY_PURPOSES,
     WORKFLOW_FAMILY_PURPOSES,
@@ -2421,6 +2421,98 @@ def test_a_retry_may_stream_a_structured_output(seeded: m1.Owned) -> None:
 
     assert state == "succeeded"
     assert parts == [(RICH_PROSE_PART_TYPE, {"blocks": [{"kind": "table", **table}]})]
+
+
+def test_a_run_stays_open_through_retryable_failures_and_a_final_one_ends_it_failed_once(
+    seeded: m1.Owned,
+) -> None:
+    """Retryable failures leave the Run open however often the user retries.
+
+    Core has no chat retry budget: the Run ends at a failure that ends the Generation.
+    """
+    first = _run_executor(
+        seeded,
+        FakeClock(wall=WALL),
+        lambda _request: (),
+        _executor_config(connection_id=""),
+        "cmd-run-final",
+    )
+    assert first is not None
+
+    def retry(name: str, executor: ChatGenerationExecutor) -> str:
+        response = _dispatcher(seeded, execute_generation=executor.execute).dispatch(
+            _request(
+                _retry_generation_command(command_id=name, job_id=first.generation_job_id),
+                command_name="RetryGeneration",
+                idempotency_key=f"idem-{name}",
+                request_id=f"req-{name}",
+                expected_sequence=SEEDED_SEQUENCE + 1,
+            )
+        )
+        assert isinstance(response, SuccessResponseEnvelope), response
+        status = chat.read_generation_job_status_projection(
+            seeded.connection,
+            workspace_id=WORKSPACE_ID,
+            generation_job_id=first.generation_job_id,
+        )
+        assert status is not None
+        assert status.sanitized_error_code == "provider-unavailable"
+        return status.state
+
+    def executor(config: GenerationExecutorConfig, invoke: Any) -> ChatGenerationExecutor:
+        return ChatGenerationExecutor(
+            connection=seeded.connection,
+            identity=seeded.identity,
+            fencing_generation=seeded.generation,
+            workspace_id=WORKSPACE_ID,
+            clock=FakeClock(wall=WALL),
+            invoke=invoke,
+            config=config,
+        )
+
+    def projected() -> tuple[str, bool]:
+        [projection], _ = chat_snapshot._run_projections(
+            seeded.connection,
+            chat_snapshot._SnapshotQuery(
+                workspace_id=WORKSPACE_ID,
+                conversation_id=CONVERSATION_ID,
+                actor_id="actor",
+                device_id="device",
+            ),
+            [first.generation_job_id],
+        )
+        return projection["displayState"], projection["terminal"]
+
+    unreachable = executor(_executor_config(connection_id=""), lambda _request: ())
+    assert retry("cmd-run-final-1", unreachable) == "retryable"
+    assert _run_status(seeded) == ("running", False)
+    assert projected() == ("running", False)
+
+    def final(request: Any) -> Any:
+        start = next(iter(_stream(request, (), finish=False)))
+        yield start
+        yield {
+            **{
+                key: start[key]
+                for key in ("invocationId", "attemptId", "schemaVersion", "occurredAt", "receivedAt")
+            },
+            "ordinal": 1,
+            "eventType": "error",
+            "errorCode": "provider-unavailable",
+            "safeMessage": "the provider could not answer",
+            "retryable": False,
+            "statusClass": "server_error",
+        }
+
+    assert retry("cmd-run-final-2", executor(_executor_config(), final)) == "failed"
+    assert _run_status(seeded) == ("failed", True)
+    assert projected() == ("failed", True)
+    assert [
+        str(row[0])
+        for row in seeded.connection.execute(
+            "SELECT event_kind FROM omnivia_runtime_events ORDER BY sequence"
+        )
+    ] == ["run_admitted", "run_started", "run_failed"]
 
 
 def test_retry_generation_non_retryable_job_conflicts_without_writes(
