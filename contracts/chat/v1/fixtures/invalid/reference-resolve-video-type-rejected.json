@@ -1,0 +1,10 @@
+{
+  "revalidation": {
+    "kind": "attachment",
+    "referenceId": "att-audio-0001",
+    "outcome": "valid",
+    "sourceRevision": "sha256:9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f"
+  },
+  "mediaType": "video/mp4",
+  "sizeBytes": 48044
+}

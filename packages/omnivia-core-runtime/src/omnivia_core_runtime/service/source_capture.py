@@ -41,7 +41,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
 
-from omnivia_core.contracts.v1 import is_content_checksum, to_canonical_json
+from omnivia_core.contracts.v1 import (
+    EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES,
+    is_content_checksum,
+    to_canonical_json,
+)
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.service.runner import ServiceRunner, ServiceSettings
 from omnivia_core_runtime.storage import repository_identity
@@ -127,6 +131,9 @@ def _validate_request(source_id: str, media_type: str) -> None:
         )
     if len(media_type) > 255 or _MEDIA_TYPE.fullmatch(media_type) is None:
         raise SourceCaptureRefused("media type is outside the accepted domain")
+    if media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES:
+        # This path is driven by arguments and checks no signature (R151 row 23).
+        raise SourceCaptureRefused("audio is captured only through evidence.capture")
 
 
 def _read_source(path: Path) -> bytes:

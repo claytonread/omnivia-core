@@ -4,8 +4,8 @@
 #
 # Source of truth:
 #   contracts/chat/v1/schemas/*.schema.json (13 files)
-#   contracts/chat/v1/fixtures/**           (285 files: FIXTURE-MANIFEST.json
-#                                             plus 288 governed fixtures)
+#   contracts/chat/v1/fixtures/**           (298 files: FIXTURE-MANIFEST.json
+#                                             plus 297 governed fixtures)
 # Approved BASELINE provenance (the governance decision this tree started from;
 # NOT a claim that this tree's bytes are that approved copy -- they are a
 # `review-candidate` that has been widened since, and is neither Approved,
@@ -630,6 +630,16 @@
 #     is at most 128 UTF-8 bytes (`maxLength` counts code points) with no control or
 #     bidirectional formatting character, held where a proposal is persisted as well as
 #     where the provider event arrives. Nothing moves.
+#   queries.schema.json#/$defs/ReferenceResolveResult and ReferenceReadResult
+#     `mediaType` -- R151 row 23 (governed media custody): `audio/mpeg`,
+#     `audio/mp4`, `audio/ogg` and `audio/wav` join the two text types, and the
+#     reference query descriptions state the byte-range semantics an HTTP range
+#     adapter maps to 206 and 416. No query shape changes and every document that
+#     validated before still validates. A strict consumer of the narrower enum
+#     refuses an audio answer, which only audio staged after this change can
+#     produce, so it fails closed; the protocol and contract versions do not
+#     move. Nine governed fixtures accompany it (four valid, five invalid):
+#     counts 288 -> 297 (valid 110 -> 114, invalid 178 -> 183), tree 289 -> 298.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -715,10 +725,10 @@ PROTOCOL_VERSION = "3.0"
 PROTOCOL_MAJOR = "3"
 
 EXPECTED_SCHEMA_COUNT = 13
-EXPECTED_FIXTURE_TREE_COUNT = 289  # FIXTURE-MANIFEST.json + 288 governed fixtures
-EXPECTED_FIXTURE_CASE_COUNT = 288
-EXPECTED_FIXTURE_VALID_COUNT = 110
-EXPECTED_FIXTURE_INVALID_COUNT = 178
+EXPECTED_FIXTURE_TREE_COUNT = 298  # FIXTURE-MANIFEST.json + 297 governed fixtures
+EXPECTED_FIXTURE_CASE_COUNT = 297
+EXPECTED_FIXTURE_VALID_COUNT = 114
+EXPECTED_FIXTURE_INVALID_COUNT = 183
 
 #: A Direction's durable content row is capped at 16384 bytes (migration 0069
 #: `content_json`). The cap applies to the canonical JSON object
@@ -734,7 +744,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "059201029636f9670b53a75ff9c60de64f33052169a58620fce853c161c592e9"
+    "bc2a522aee872184240ffd63e3237e74c02b01a5499b063dfe77bc51ac4d6cee"
 )
 
 

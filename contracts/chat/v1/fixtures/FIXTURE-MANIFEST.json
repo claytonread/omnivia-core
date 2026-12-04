@@ -5,9 +5,9 @@
   "authority": "This manifest is proposal-stage Evidence only. It is not Approved, not Published, not Effective. It lists every normative valid, invalid and canonical-trace fixture in this change set.",
   "schema_host": "https://contracts.omnivia.dev/chat/v1/",
   "counts": {
-    "total": 288,
-    "valid": 110,
-    "invalid": 178
+    "total": 297,
+    "valid": 114,
+    "invalid": 183
   },
   "fixtures": [
     {
@@ -2688,6 +2688,65 @@
       "expect": "invalid",
       "focus": "A revocation reason written as a sentence is refused: a free-text reason from a caller would reach a reviewer as though an authority had said it, so only a bounded lower-case code is representable.",
       "schema_ref": "https://contracts.omnivia.dev/chat/v1/commands.schema.json#/$defs/RevokeToolReviewRequest"
+    },
+    {
+      "path": "fixtures/valid/reference-resolve-audio.json",
+      "expect": "valid",
+      "focus": "R151 row 23: a `valid` resolve of an audio attachment states its audio media type and size, and no bytes.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ReferenceResolveResult"
+    },
+    {
+      "path": "fixtures/valid/reference-read-audio-range.json",
+      "expect": "valid",
+      "focus": "R151 row 23: one bounded range of an audio attachment: its type, the whole size, the offset and the range's bytes in base64.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ReferenceReadResult"
+    },
+    {
+      "path": "fixtures/valid/reference-read-audio-unsatisfiable-start.json",
+      "expect": "valid",
+      "focus": "A range starting at the end of the file is `valid` and empty beside `sizeBytes`, which an HTTP adapter answers as unsatisfiable (416).",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ReferenceReadResult"
+    },
+    {
+      "path": "fixtures/valid/reference-read-audio-query.json",
+      "expect": "valid",
+      "focus": "One audio range stated as two integers, at the 1 MiB read bound.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ReferenceReadQuery"
+    },
+    {
+      "path": "fixtures/invalid/reference-resolve-video-type-rejected.json",
+      "expect": "invalid",
+      "focus": "A video type is not a reference media type: video waits on its own review.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ReferenceResolveResult",
+      "expected_error_contains": "enum"
+    },
+    {
+      "path": "fixtures/invalid/reference-read-query-http-range-syntax-rejected.json",
+      "expect": "invalid",
+      "focus": "Core parses no HTTP range syntax: a `range` member carrying a multipart header value is refused whole.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ReferenceReadQuery",
+      "expected_error_contains": "additionalProperties"
+    },
+    {
+      "path": "fixtures/invalid/reference-read-query-multiple-ranges-rejected.json",
+      "expect": "invalid",
+      "focus": "One query states one range: a list of offsets is refused.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ReferenceReadQuery",
+      "expected_error_contains": "type"
+    },
+    {
+      "path": "fixtures/invalid/reference-read-query-over-bound-length-rejected.json",
+      "expect": "invalid",
+      "focus": "One read is at most 1 MiB, audio included.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ReferenceReadQuery",
+      "expected_error_contains": "maximum"
+    },
+    {
+      "path": "fixtures/invalid/reference-read-refused-with-bytes-rejected.json",
+      "expect": "invalid",
+      "focus": "A refused read carries its failure alone: no media type, size or bytes of the file it refused.",
+      "schema_ref": "https://contracts.omnivia.dev/chat/v1/queries.schema.json#/$defs/ReferenceReadResult",
+      "expected_error_contains": "not"
     }
   ]
 }

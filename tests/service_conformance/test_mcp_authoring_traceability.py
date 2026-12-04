@@ -442,7 +442,7 @@ def _require_historical_pair(records: dict[tuple[str, str], dict[str, Any]]) -> 
 def _require_expired_for_current(records: dict[tuple[str, str], dict[str, Any]]) -> None:
     """Assert every retained record is stale for the live candidate and claims no current bytes.
 
-    The live candidate is manifest 2.9 with 14 restricted and 35 authoring tools, bound to the
+    The live candidate is manifest 2.10 with 14 restricted and 35 authoring tools, bound to the
     current harness and schema digests. A retained record must match none of those.
     """
     harness, schema = _sha256(_HARNESS), _sha256(_RECORD_SCHEMA_PATH)
@@ -745,7 +745,7 @@ ADDENDUM_ENTRIES = [
 ]
 
 #: The live contract, as the current manifest source and traceability record state it.
-CURRENT_MANIFEST_VERSION = "2.9"
+CURRENT_MANIFEST_VERSION = "2.10"
 CURRENT_CATALOGUE_COUNT = 81
 CURRENT_RESTRICTED_INVENTORY = (*RESTRICTED_INVENTORY, ("trigger_health", "trigger.health"))
 CURRENT_ADDITIONS_INVENTORY = (
@@ -834,7 +834,7 @@ def test_the_live_inventories_are_the_fourteen_and_twenty_five_the_current_recor
 # The name keeps its original figures because the dated traceability ledger cites it.
 def test_the_addendum_names_version_2_3_and_the_live_manifest_is_version_2_5() -> None:
     assert f"`{ADDENDUM_MANIFEST_VERSION}`" in ADDENDUM
-    assert MANIFEST_VERSION == CURRENT_MANIFEST_VERSION == "2.9"
+    assert MANIFEST_VERSION == CURRENT_MANIFEST_VERSION == "2.10"
 
 
 # The name keeps its original figures because the dated traceability ledger cites it.

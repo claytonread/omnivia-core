@@ -8355,14 +8355,17 @@ class ApiError:
 
 @dataclass(frozen=True, slots=True)
 class EvidenceCaptureInput:
-    """Input for `evidence.capture`: one caller-supplied UTF-8 text or Markdown artifact to
-    record synchronously as immutable L0 evidence in the selected workspace, for small direct
-    submissions such as notes, excerpts, and model-visible source material. Workspace-scoped:
-    the workspace is the request envelope's selected workspace; this payload never carries a
-    second, independent workspace identifier, nor any path, URL, credential, principal,
-    grant, parser, layer, governance, or storage option. Carries exactly one of
-    `text`/`content_base64`; enforcing that exclusivity, the strict base64/UTF-8 decode, and
-    the decoded-byte bound is a semantic-validation concern, not a wire-shape one.
+    """Input for `evidence.capture`: one caller-supplied artifact -- UTF-8 text or Markdown, or
+    MP3, MP4, Ogg or WAV audio -- to record synchronously as immutable L0 evidence in the
+    selected workspace, for small direct submissions such as notes, excerpts, model-visible
+    source material and short recordings. Workspace-scoped: the workspace is the request
+    envelope's selected workspace; this payload never carries a second, independent workspace
+    identifier, nor any path, URL, credential, principal, grant, parser, layer, governance,
+    or storage option. Carries exactly one of `text`/`content_base64`; enforcing that
+    exclusivity, the strict base64 decode, the UTF-8 requirement on text media, the decoded-
+    byte bound, the stated length and digest and the audio container signature is a semantic-
+    validation concern, not a wire-shape one. Audio travels only in the request document: it
+    is not accepted from a command-line argument.
     """
 
     source_native_id: Identifier
@@ -8372,6 +8375,8 @@ class EvidenceCaptureInput:
     source_version: Identifier | None = None
     event_at: Timestamp | None = None
     observed_at: Timestamp | None = None
+    content_length_bytes: int | None = None
+    content_checksum: EvidenceChecksum | None = None
 
     def to_wire(self) -> dict[str, Any]:
         """Render this value as a JSON-compatible mapping.
@@ -8392,6 +8397,10 @@ class EvidenceCaptureInput:
             wire["event_at"] = self.event_at
         if self.observed_at is not None:
             wire["observed_at"] = self.observed_at
+        if self.content_length_bytes is not None:
+            wire["content_length_bytes"] = self.content_length_bytes
+        if self.content_checksum is not None:
+            wire["content_checksum"] = self.content_checksum
         return wire
 
     @classmethod
@@ -8450,6 +8459,25 @@ class EvidenceCaptureInput:
                     f"{path}.observed_at: null is not a valid value"
                 )
             field_observed_at = _decode_str(raw_observed_at, f"{path}.observed_at")
+        field_content_length_bytes: int | None = None
+        if "content_length_bytes" in mapping:
+            raw_content_length_bytes = mapping["content_length_bytes"]
+            if raw_content_length_bytes is None:
+                raise ContractDecodeError(
+                    f"{path}.content_length_bytes: null is not a valid value"
+                )
+            field_content_length_bytes = _decode_int(
+                raw_content_length_bytes,
+                f"{path}.content_length_bytes",
+            )
+        field_content_checksum: EvidenceChecksum | None = None
+        if "content_checksum" in mapping:
+            raw_content_checksum = mapping["content_checksum"]
+            if raw_content_checksum is None:
+                raise ContractDecodeError(
+                    f"{path}.content_checksum: null is not a valid value"
+                )
+            field_content_checksum = _decode_str(raw_content_checksum, f"{path}.content_checksum")
         return cls(
             source_native_id=field_source_native_id,
             media_type=field_media_type,
@@ -8458,6 +8486,8 @@ class EvidenceCaptureInput:
             source_version=field_source_version,
             event_at=field_event_at,
             observed_at=field_observed_at,
+            content_length_bytes=field_content_length_bytes,
+            content_checksum=field_content_checksum,
         )
 
 

@@ -72,6 +72,8 @@ of the service's own maintenance work.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import shutil
 import signal
@@ -258,6 +260,28 @@ STAGED_SOURCE: dict[str, object] = {
     "content_length_bytes": 4096,
     "media_type": "application/zip",
 }
+
+#: The four audio types `evidence.capture` admits from trusted service-level callers,
+#: each as the least content its container signature accepts.
+AUDIO_OPENINGS: dict[str, bytes] = {
+    "audio/mpeg": b"\xff\xfb\x90\x00",
+    "audio/mp4": b"\x00\x00\x00\x10ftypM4A \x00\x00\x00\x00",
+    "audio/ogg": b"OggS\x00" + bytes(22),
+    "audio/wav": b"RIFF\x04\x00\x00\x00WAVE",
+}
+
+
+def audio_capture_input(media_type: str, source_native_id: str) -> dict[str, Any]:
+    """An `evidence.capture` input the canonical contract accepts, and MCP must not."""
+    content = AUDIO_OPENINGS[media_type]
+    return {
+        "source_native_id": source_native_id,
+        "media_type": media_type,
+        "content_base64": base64.b64encode(content).decode("ascii"),
+        "content_length_bytes": len(content),
+        "content_checksum": "sha256:" + hashlib.sha256(content).hexdigest(),
+    }
+
 
 # --- table names, as 0008 and 0009 declare them -------------------------------
 

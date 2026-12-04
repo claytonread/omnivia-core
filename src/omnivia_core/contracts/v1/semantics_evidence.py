@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
@@ -52,13 +53,16 @@ from omnivia_core.contracts.v1.semantics import (
 
 __all__ = [
     "EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES",
+    "EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES",
     "EVIDENCE_CAPTURE_MAX_CONTENT_BYTES",
     "EVIDENCE_CAPTURE_SOURCE_KIND",
+    "EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES",
     "EVIDENCE_TOMBSTONE_ACTION",
     "EvidenceCaptureSizeLimitError",
     "canonical_timestamp_nanoseconds",
     "decode_evidence_capture_input",
     "decode_evidence_search_input",
+    "evidence_audio_signature_matches",
     "validate_evidence_artifact",
     "validate_evidence_capture_input",
     "validate_evidence_capture_result",
@@ -96,10 +100,22 @@ EVIDENCE_TOMBSTONE_ACTION: Final = "tombstoned"
 """The one `ProvenanceEntry.action` value that counts as recording a tombstoning act. A
 generic `created`/`modified` entry is not evidence that a tombstone was itself audited."""
 
-EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES: Final = frozenset({"text/plain", "text/markdown"})
-"""The exact `evidence.capture` media allowlist (v1.3 section 6.2). No media-type
-parameter such as `charset=` is admitted: the value must match one of these two literal
-strings exactly, not merely start with one."""
+EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES: Final = frozenset({"text/plain", "text/markdown"})
+"""The textual captures (v1.3 section 6.2): content that is UTF-8 and whose words are
+what a search finds."""
+
+EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES: Final = frozenset(
+    {"audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav"}
+)
+"""The audio captures (R151 row 23): opaque bytes, admitted only with the caller's own
+digest and size and a matching container signature. No video type is admitted."""
+
+EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES: Final = (
+    EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES | EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+)
+"""The exact `evidence.capture` media allowlist. No media-type parameter such as
+`charset=` is admitted: the value must match one of these literal strings exactly, not
+merely start with one."""
 
 EVIDENCE_CAPTURE_MAX_CONTENT_BYTES: Final = 1_048_576
 """The decoded-byte ceiling `evidence.capture` content must fall within (v1.3 section
@@ -644,6 +660,73 @@ def validate_evidence_search_result(
             )
 
 
+#: `ftyp` major brands that declare a HEIF or AVIF image or image sequence. Such a file
+#: opens with the same box an MP4 recording does.
+_IMAGE_MAJOR_BRANDS: Final = frozenset(
+    {
+        b"avif",
+        b"avis",
+        b"heic",
+        b"heim",
+        b"heis",
+        b"heix",
+        b"hevc",
+        b"hevx",
+        b"mif1",
+        b"msf1",
+    }
+)
+
+
+def evidence_audio_signature_matches(
+    media_type: str, head: bytes, content_length: int
+) -> bool:
+    """Whether `head`, the first bytes of a `content_length`-byte object, opens with the
+    container signature of `media_type`. False for any media type that is not audio.
+
+    At most the first 27 bytes are read. This proves how the object begins, not that it
+    decodes or plays.
+    """
+    # ponytail: signature only. An MP4 or Ogg container can also carry video or other
+    # tracks; parse the track list if a consumer must be told there is none.
+    if media_type == "audio/wav":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if media_type == "audio/ogg":
+        # A whole fixed page header, in the only stream structure version there is.
+        return len(head) >= 27 and head[:5] == b"OggS\x00"
+    if media_type == "audio/mp4":
+        # The leading `ftyp` box: size, type, major brand, minor version, then brands.
+        box = int.from_bytes(head[:4], "big")
+        return (
+            head[4:8] == b"ftyp"
+            and 16 <= box <= content_length
+            and box % 4 == 0
+            and head[8:12] not in _IMAGE_MAJOR_BRANDS
+        )
+    if media_type != "audio/mpeg":
+        return False
+    if head[:3] == b"ID3":
+        # An ID3v2 header whose synchsafe size leaves something after the tag.
+        if len(head) < 10 or head[3] not in (2, 3, 4) or head[4] == 0xFF:
+            return False
+        if any(byte & 0x80 for byte in head[6:10]):
+            return False
+        size = (head[6] << 21) | (head[7] << 14) | (head[8] << 7) | head[9]
+        return 10 + size < content_length
+    # Otherwise an MPEG audio frame header: sync, a defined version, Layer III or II
+    # (which also refuses ADTS AAC and a UTF-16 byte order mark), a usable bitrate
+    # index and sample rate.
+    return (
+        len(head) >= 4
+        and head[0] == 0xFF
+        and head[1] & 0xE0 == 0xE0
+        and head[1] & 0x18 != 0x08
+        and head[1] & 0x06 in (0x02, 0x04)
+        and head[2] & 0xF0 != 0xF0
+        and head[2] & 0x0C != 0x0C
+    )
+
+
 def _decode_evidence_capture_content(input_: EvidenceCaptureInput) -> bytes:
     """Raise unless `input_` carries exactly one content form, and return its decoded bytes.
 
@@ -655,7 +738,8 @@ def _decode_evidence_capture_content(input_: EvidenceCaptureInput) -> bytes:
     non-alphabet characters, exact padding); and only then is the decoded byte length
     bound (:data:`EVIDENCE_CAPTURE_MAX_CONTENT_BYTES`) checked against the real decoded
     bytes -- `text`'s own UTF-8 encoding is bounded the same way, since a `text` value is
-    already decoded and skips only the base64 step.
+    already decoded and skips only the base64 step. Audio is bytes rather than text: it
+    arrives only as `content_base64`, and those bytes are not required to be UTF-8.
     """
     has_text = input_.text is not None
     has_base64 = input_.content_base64 is not None
@@ -664,6 +748,9 @@ def _decode_evidence_capture_content(input_: EvidenceCaptureInput) -> bytes:
             "exactly one of text/content_base64 is required, "
             f"found {'both' if has_text else 'neither'}"
         )
+    audio = input_.media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+    if audio and has_text:
+        raise ContractSemanticError("audio content is carried only as content_base64")
 
     if has_text:
         text = _require_str(input_.text, "text")
@@ -690,12 +777,13 @@ def _decode_evidence_capture_content(input_: EvidenceCaptureInput) -> bytes:
             raise ContractSemanticError(
                 f"content_base64 is not strict RFC 4648 base64: {error}"
             ) from error
-        try:
-            content.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise ContractSemanticError(
-                f"content_base64 does not decode to valid UTF-8: {error}"
-            ) from error
+        if not audio:
+            try:
+                content.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ContractSemanticError(
+                    f"content_base64 does not decode to valid UTF-8: {error}"
+                ) from error
 
     if len(content) > EVIDENCE_CAPTURE_MAX_CONTENT_BYTES:
         raise EvidenceCaptureSizeLimitError(
@@ -710,12 +798,51 @@ def _decode_evidence_capture_content(input_: EvidenceCaptureInput) -> bytes:
     return content
 
 
+def _validate_evidence_capture_claims(
+    input_: EvidenceCaptureInput, media_type: str, content: bytes
+) -> None:
+    """Check the caller's own claims about `content`, and an audio capture's signature.
+
+    Audio must state both `content_length_bytes` and `content_checksum`; a capture of any
+    media type that states either must state it truthfully. They are only ever checked:
+    what Core persists, it computes from the same bytes itself.
+    """
+    audio = media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+    length = input_.content_length_bytes
+    checksum = input_.content_checksum
+    if audio and (length is None or checksum is None):
+        raise ContractSemanticError(
+            "audio content requires both content_length_bytes and content_checksum"
+        )
+    if length is not None and _require_int(length, "content_length_bytes") != len(
+        content
+    ):
+        raise ContractSemanticError(
+            "content_length_bytes is not the length of the decoded content"
+        )
+    if checksum is not None and (
+        _require_str(checksum, "content_checksum")
+        != f"sha256:{hashlib.sha256(content).hexdigest()}"
+    ):
+        raise ContractSemanticError(
+            "content_checksum is not the lowercase sha256: digest of the decoded content"
+        )
+    if audio and not evidence_audio_signature_matches(
+        media_type, content, len(content)
+    ):
+        raise ContractSemanticError(
+            f"content does not open with the {media_type} container signature"
+        )
+
+
 def validate_evidence_capture_input(input_: object) -> None:
     """Raise unless `input_` is a structurally and semantically valid `evidence.capture`
     input: bounded `source_native_id`/`source_version` identifiers, `media_type` restricted
     to the exact allowlist (:data:`EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES`), exactly one of
-    `text`/`content_base64` present and decodable to 1..1,048,576 bytes of valid UTF-8
-    (:func:`_decode_evidence_capture_content`), and -- when both are present --
+    `text`/`content_base64` present and decodable to 1..1,048,576 bytes -- valid UTF-8 for
+    text media (:func:`_decode_evidence_capture_content`) -- any stated size and digest
+    true, audio additionally stating both and opening with its container signature
+    (:func:`_validate_evidence_capture_claims`), and -- when both are present --
     `event_at` not later than `observed_at`.
     """
     _require_type(input_, EvidenceCaptureInput, "input_")
@@ -729,7 +856,8 @@ def validate_evidence_capture_input(input_: object) -> None:
             f"media_type {media_type!r} is not one of {sorted(EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES)!r}"
         )
 
-    _decode_evidence_capture_content(input_)
+    content = _decode_evidence_capture_content(input_)
+    _validate_evidence_capture_claims(input_, media_type, content)
 
     if input_.source_version is not None:
         _validate_identifier(input_.source_version, "source_version")
@@ -762,6 +890,8 @@ def decode_evidence_capture_input(
             "media_type",
             "text",
             "content_base64",
+            "content_length_bytes",
+            "content_checksum",
             "source_version",
             "event_at",
             "observed_at",

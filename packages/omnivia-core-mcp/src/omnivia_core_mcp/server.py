@@ -149,6 +149,7 @@ from omnivia_core_client.owner_private import replace_owner_private_if_current
 
 from omnivia_core.contracts.v1 import (
     EVIDENCE_CAPTURE_MAX_CONTENT_BYTES,
+    EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES,
     CapabilityRequirement,
     ClientIdentity,
     ContractDecodeError,
@@ -1319,16 +1320,27 @@ def _refuse_uncanonical(
     every constraint, so a caller reading it has what it needs to correct the
     call.
 
-    Only the operations :data:`_CANONICAL_INPUT` names are checked. Nothing here
-    is a second opinion about them: an operation absent from that table is sent
-    exactly as it always was.
+    Only the operations :data:`_CANONICAL_INPUT` names are checked, and with one
+    exception nothing here is a second opinion about them: an operation absent from
+    that table is sent exactly as it always was. The exception is that
+    `evidence.capture` through MCP is text only, although the contract also admits
+    audio from trusted service-level callers (R151 row 23). The advertised schema
+    says so, and a media type outside the contract's own text set is refused here.
     """
     decode = _CANONICAL_INPUT.get(exposed.operation)
     if decode is None:
         return False
     try:
-        if exposed.operation == "evidence.capture" and _capture_exceeds_limit(payload):
-            return True
+        if exposed.operation == "evidence.capture":
+            # An allow-list, and ahead of the size branch, which sends what it finds.
+            media_type = payload.get("media_type")
+            if not (
+                isinstance(media_type, str)
+                and media_type in EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES
+            ):
+                raise ContractSemanticError("MCP captures text media only")
+            if _capture_exceeds_limit(payload):
+                return True
         decode(dict(payload))
     except EvidenceCaptureSizeLimitError:
         # The Application Contract gives an over-limit capture its own canonical

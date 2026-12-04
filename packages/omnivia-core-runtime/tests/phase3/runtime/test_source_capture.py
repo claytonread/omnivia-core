@@ -45,14 +45,18 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def _capture(
-    workspace: Path, installation: Path, source: Path, source_id: str = "source-1"
+    workspace: Path,
+    installation: Path,
+    source: Path,
+    source_id: str = "source-1",
+    media_type: str = "text/plain",
 ):
     return capture_local_source(
         workspace_root=workspace,
         installation_root=installation,
         source_path=source,
         source_id=source_id,
-        media_type="text/plain",
+        media_type=media_type,
         core_version=SERVER_VERSION,
     )
 
@@ -150,6 +154,19 @@ def test_capture_refuses_nonregular_and_oversized_sources(tmp_path: Path) -> Non
         handle.truncate(MAX_SOURCE_BYTES + 1)
     with pytest.raises(SourceCaptureRefused, match="capture size limit"):
         _capture(workspace, installation, oversized)
+
+
+@pytest.mark.parametrize(
+    "media_type", ["audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav"]
+)
+def test_audio_is_never_captured_from_a_path(tmp_path: Path, media_type: str) -> None:
+    """R151 row 23: audio enters through `evidence.capture`, which checks its signature."""
+    workspace, installation = _workspace(tmp_path)
+    source = tmp_path / "recording"
+    source.write_bytes(b"RIFF\x04\x00\x00\x00WAVE")
+    with pytest.raises(SourceCaptureRefused, match="only through evidence.capture"):
+        _capture(workspace, installation, source, media_type=media_type)
+    assert not list((workspace / "blobs").rglob("*/*"))
 
 
 def test_legacy_publish_blob_facade_raises_source_capture_refused(

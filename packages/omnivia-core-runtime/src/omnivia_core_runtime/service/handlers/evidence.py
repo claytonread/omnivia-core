@@ -4,7 +4,8 @@
 architectural claim, stated here because it is a property of the *pair* rather than of
 either handler: a capture may not report success until the content it captured is
 findable by the search handler above it, and the step that makes that true runs after the
-durable business commit rather than inside it. Everything else about it is the ordinary
+durable business commit rather than inside it. Audio (R151 row 23) has no words, so what
+must be findable there is its source identity. Everything else about it is the ordinary
 mutation path every other workspace mutation in this build takes.
 
 --
@@ -103,6 +104,7 @@ from omnivia_core.contracts.v1 import (
     ERROR_CODE_STALE_PROJECTION,
     EVIDENCE_CAPTURE_MAX_CONTENT_BYTES,
     EVIDENCE_CAPTURE_SOURCE_KIND,
+    EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES,
     RETRY_CLASS_RETRYABLE,
     RETRY_CLASS_RETRYABLE_AFTER_DELAY,
     ContractDecodeError,
@@ -543,16 +545,23 @@ class EvidenceHandlers:
            step that is particular to this operation, and :meth:`_publish_projection`
            carries its own argument.
 
-        **The submitted text is inert.** It is decoded, hashed, written to a blob and
-        indexed. Nothing in this path opens a URL, resolves a path from it, evaluates it,
-        or reads a key out of it: the only fields consulted are the six the contract
-        declares, and the source identity is built from `source_native_id` alone. A
-        submission that spells out `file:///etc/passwd`, `{"role": "admin"}` or an
-        absolute path is a document containing those characters and is treated as one.
+        **The submitted content is inert.** It is decoded, hashed, written to a blob and,
+        when it is text, indexed; audio is only checked for its container signature, by
+        the contract decode above, and is never decoded or played. Nothing in this path
+        opens a URL, resolves a path from it, evaluates it, or reads a key out of it: the
+        only fields consulted are the ones the contract declares, and the source identity
+        is built from `source_native_id` alone. A submission that spells out
+        `file:///etc/passwd`, `{"role": "admin"}` or an absolute path is a document
+        containing those characters and is treated as one.
         """
         submitted = self._decode(context)
         content = _content_bytes(submitted)
-        witness = _lexical_witness(content, submitted.source_native_id)
+        textual = submitted.media_type in EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES
+        witness = (
+            _lexical_witness(content, submitted.source_native_id)
+            if textual
+            else submitted.source_native_id
+        )
         checksum = f"sha256:{hashlib.sha256(content).hexdigest()}"
         length = len(content)
 
@@ -669,6 +678,7 @@ class EvidenceHandlers:
             evidence_id=captured if isinstance(captured, str) else "",
             principal=context.principal,
             witness=witness,
+            content_expected=textual,
         )
         return AuditedOperationResult(outcome.result, outcome.audit_ref)
 
@@ -682,6 +692,7 @@ class EvidenceHandlers:
         evidence_id: str,
         principal: str,
         witness: str,
+        content_expected: bool,
     ) -> None:
         """Gate A: bring `evidence.search` level with this commit, or do not report success.
 
@@ -720,7 +731,9 @@ class EvidenceHandlers:
         own statement that *this* evidence id was composed from content, read off the value
         `open_search_projection` returned. It then runs the content-derived witness
         through the same authorized frontier and production ranker as
-        `evidence.search`; no identity-only marker can satisfy that check.
+        `evidence.search`; no identity-only marker can satisfy that check. Audio is the
+        exception (`content_expected` false): the projection never indexes its bytes, so
+        its witness is the source identity and only the ranked match is required.
 
         `build_search_projection` is idempotent and re-derives its position from the
         database, so calling it here is the same maintenance call startup makes, not a
@@ -763,7 +776,9 @@ class EvidenceHandlers:
                 matches = rank_projected(
                     projected, witness, limit=len(projected.candidates)
                 )
-                if evidence_id not in projection.content_indexed or not any(
+                if (
+                    content_expected and evidence_id not in projection.content_indexed
+                ) or not any(
                     candidate.evidence_id == evidence_id for candidate in matches
                 ):
                     failed = True
@@ -917,16 +932,19 @@ def _capture_idempotency_equivalences(
     older Core may instead contain the caller's exact spelling (including a text form
     or a valid non-canonical pad-bit spelling), so those contract-computed
     fingerprints are retained as read-only replay aliases.  They can answer an
-    existing claim but are never written for a new one.
+    existing claim but are never written for a new one.  Audio has no text form.
     """
     original = submitted.to_wire()
     canonical = dict(original)
     canonical.pop("text", None)
     canonical["content_base64"] = base64.b64encode(content).decode("ascii")
 
-    text_form = dict(canonical)
-    text_form.pop("content_base64")
-    text_form["text"] = content.decode("utf-8")
+    spellings = [original]
+    if submitted.media_type in EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES:
+        text_form = dict(canonical)
+        text_form.pop("content_base64")
+        text_form["text"] = content.decode("utf-8")
+        spellings.append(text_form)
 
     def equivalence_for(payload: Mapping[str, Any]) -> IdempotencyEquivalence:
         return idempotency_equivalence(
@@ -939,7 +957,7 @@ def _capture_idempotency_equivalences(
 
     primary = equivalence_for(canonical)
     alternatives: list[IdempotencyEquivalence] = []
-    for spelling in (original, text_form):
+    for spelling in spellings:
         candidate = equivalence_for(spelling)
         if candidate.fingerprint != primary.fingerprint and all(
             candidate.fingerprint != existing.fingerprint

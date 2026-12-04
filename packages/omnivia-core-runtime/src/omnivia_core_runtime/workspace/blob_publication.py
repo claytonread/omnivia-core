@@ -332,8 +332,8 @@ def read_verified_blob_range(
     do not verify. A range past the end is cut at the end; one starting there is empty.
     """
     # ponytail: a full re-hash per range, so a file of N MiB read in 1 MiB ranges hashes
-    # about N*N MiB (25 MiB, StageAttachment's text bound: ~625 MiB, ~11 s at the measured
-    # 18 ms/MiB); per-chunk digests if large text or a PDF is read in many ranges.
+    # about N*N MiB (25 MiB, StageAttachment's bound: ~625 MiB, ~11 s at the measured
+    # 18 ms/MiB); per-chunk digests if large text, audio or a PDF is read in many ranges.
     try:
         descriptor = _opened_blob(blob_path(blobs_root, digest))
     except (BlobPublicationRefused, OSError):

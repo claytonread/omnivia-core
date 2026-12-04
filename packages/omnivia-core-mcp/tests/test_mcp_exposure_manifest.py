@@ -37,6 +37,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import _mcp_v06_3_fixture as fixture
 import pytest
 from omnivia_core_mcp import manifest
 from omnivia_core_mcp.generated_schema_projection import SCHEMAS
@@ -306,7 +307,7 @@ def test_the_manifest_version_names_this_surface() -> None:
     minor one: a cached `1.1` listing is not a subset of what this advertises,
     it is the whole of one of two answers.
     """
-    assert manifest.MANIFEST_VERSION == "2.9"
+    assert manifest.MANIFEST_VERSION == "2.10"
 
 
 def test_captured_source_commit_is_explicitly_omitted_from_model_facing_mcp() -> None:
@@ -836,6 +837,56 @@ def test_the_advertised_payloads_are_closed() -> None:
             continue
         assert schema["unevaluatedProperties"] is False, entry.operation
         assert schema.get("additionalProperties") is not True, entry.operation
+
+
+@pytest.mark.parametrize(
+    "media_type", ["audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav"]
+)
+def test_the_advertised_capture_schema_refuses_audio(media_type: str) -> None:
+    """R151 row 23: the canonical contract admits audio; MCP advertises text only.
+
+    The type and each claim audio requires are refused on their own, by the same
+    validator a host would run.
+    """
+    jsonschema = pytest.importorskip("jsonschema")
+    validator = jsonschema.Draft202012Validator(
+        manifest.input_schema(get_operation_metadata("evidence.capture"))
+    )
+
+    def accepts(document: dict[str, object]) -> bool:
+        return bool(validator.is_valid({"input": document, "idempotency_key": "k-1"}))
+
+    for text_type in ("text/plain", "text/markdown"):
+        base = {"source_native_id": "note-1", "media_type": text_type}
+        assert accepts({**base, "text": "words"})
+        assert accepts({**base, "content_base64": "d29yZHM="})
+    text = {"source_native_id": "note-1", "media_type": "text/plain", "text": "words"}
+    assert not accepts({**text, "media_type": media_type})
+    assert not accepts(fixture.audio_capture_input(media_type, "recording-1"))
+    claims = fixture.audio_capture_input(media_type, "recording-1")
+    for claim in ("content_length_bytes", "content_checksum"):
+        assert not accepts({**text, claim: claims[claim]})
+
+
+def test_the_capture_narrowing_is_the_mcp_projection_alone() -> None:
+    wrapper = manifest.input_schema(get_operation_metadata("evidence.capture"))
+    properties = wrapper["properties"]["input"]["properties"]
+    assert properties["media_type"]["enum"] == ["text/markdown", "text/plain"]
+    assert set(properties) == {
+        "source_native_id",
+        "media_type",
+        "text",
+        "content_base64",
+        "source_version",
+        "event_at",
+        "observed_at",
+    }
+    assert "audio" not in json.dumps(wrapper).lower()
+    # The canonical contract the service decodes still states both claims.
+    canonical = generator().load_documents()["evidence"]["$defs"]
+    assert {"content_length_bytes", "content_checksum"} <= set(
+        canonical["EvidenceCaptureInput"]["properties"]
+    )
 
 
 def test_an_operation_with_no_generated_schema_is_refused_not_guessed_at() -> None:

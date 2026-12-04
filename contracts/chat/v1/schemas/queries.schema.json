@@ -327,7 +327,7 @@
     },
     "ReferenceResolveQuery": {
       "title": "ReferenceResolveQuery",
-      "description": "R151.D13 (F1): one attachment's current state for the Document Reference viewer, at the revision its Message pinned. Read authority is revalidated at every call and never inherited from the Conversation: the Workspace and actor are the request's own, the Conversation must be accessible, the actor must have staged this reference in this Conversation, its stage must not be released, the actor's evidence-label grant must admit the file and its source must not be tombstoned (deleted). A reference the actor did not stage here is `not_found`, the same answer as one that does not exist, so the result reveals nothing about a file the caller may not see. Text and Markdown only; a PDF waits on its own review.",
+      "description": "R151.D13 (F1): one attachment's current state for the Document Reference viewer, at the revision its Message pinned. Read authority is revalidated at every call and never inherited from the Conversation: the Workspace and actor are the request's own, the Conversation must be accessible, the actor must have staged this reference in this Conversation, its stage must not be released, the actor's evidence-label grant must admit the file and its source must not be tombstoned (deleted). A reference the actor did not stage here is `not_found`, the same answer as one that does not exist, so the result reveals nothing about a file the caller may not see. Text, Markdown and audio (`audio/mpeg`, `audio/mp4`, `audio/ogg`, `audio/wav`; R151 row 23) only; a PDF and video each wait on their own review.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "conversationId", "referenceId", "requestId", "sourceRevision", "workspaceId"],
@@ -348,7 +348,7 @@
       "required": ["revalidation"],
       "properties": {
         "revalidation": { "$ref": "https://contracts.omnivia.dev/chat/v1/references.schema.json#/$defs/ReferenceRevalidation" },
-        "mediaType": { "enum": ["text/plain", "text/markdown"] },
+        "mediaType": { "enum": ["text/plain", "text/markdown", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav"] },
         "sizeBytes": { "type": "integer", "minimum": 0 },
         "displayName": {
           "type": "string",
@@ -367,7 +367,7 @@
     },
     "ReferenceReadQuery": {
       "title": "ReferenceReadQuery",
-      "description": "R151.D13 (F1-3): a bounded byte range of one text or Markdown attachment, at the revision its Message pinned, for the Document Reference viewer and a provider request alike. The read authority is ReferenceResolveQuery's, revalidated at this call and not carried over from an earlier one, so a file deleted or revoked between two reads refuses the second. `offset` and `length` count bytes: a range past the end is cut at the end, and one starting at or past it is empty. The whole object is re-verified against its content address at every read. There is no path, URL or raw-store authority.",
+      "description": "R151.D13 (F1-3): a bounded byte range of one text, Markdown or audio attachment, at the revision its Message pinned, for the Document Reference viewer, a media surface (R151 row 23) and a provider request alike. The read authority is ReferenceResolveQuery's, revalidated at this call and not carried over from an earlier one, so a file deleted or revoked between two reads refuses the second. `offset` and `length` count bytes: a range past the end is cut at the end, and one starting at or past it is empty. So a `valid` answer holds exactly `min(length, sizeBytes - offset)` bytes while `offset` is below `sizeBytes` and none otherwise, and it reaches the end of the file exactly when `offset` plus that count equals `sizeBytes`: an HTTP adapter answers an empty one as an unsatisfiable range (416) and any other as that partial range (206). One query states one range as these two integers; Core parses no HTTP range syntax, takes no list of ranges, and leaves a suffix range for the adapter to place from `sizeBytes`. The whole object is re-verified against its content address at every read. There is no path, URL or raw-store authority, and the bytes carry no playback, fetch or download authority.",
       "type": "object",
       "additionalProperties": false,
       "required": ["actorId", "conversationId", "length", "offset", "referenceId", "requestId", "sourceRevision", "workspaceId"],
@@ -383,7 +383,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 1048576,
-          "description": "At most 1 MiB per read, so its base64 fits one bounded reply; a larger file (StageAttachment admits text up to 25 MiB) is read in several ranges."
+          "description": "At most 1 MiB per read, so its base64 fits one bounded reply; a larger file (StageAttachment admits up to 25 MiB) is read in several ranges."
         }
       }
     },
@@ -395,7 +395,7 @@
       "required": ["revalidation"],
       "properties": {
         "revalidation": { "$ref": "https://contracts.omnivia.dev/chat/v1/references.schema.json#/$defs/ReferenceRevalidation" },
-        "mediaType": { "enum": ["text/plain", "text/markdown"] },
+        "mediaType": { "enum": ["text/plain", "text/markdown", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav"] },
         "sizeBytes": { "type": "integer", "minimum": 0 },
         "offset": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
         "contentBase64": { "type": "string", "maxLength": 1398104, "pattern": "^[A-Za-z0-9+/]*={0,2}$(?![\\s\\S])" }

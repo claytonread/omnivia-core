@@ -52,6 +52,7 @@ from omnivia_core_client import (
 from test_v06_6_dispatch import (
     WORKSPACE,
     RecordingTransport,
+    RefusingTransport,
     client,
     echo,
     response_metadata,
@@ -545,3 +546,28 @@ def test_a_probe_answer_that_does_not_correlate_is_not_returned_either(
     assert captured.out == ""
     assert only_document(captured.err) == NO_ANSWER
     assert SECRET not in captured.err
+
+
+@pytest.mark.parametrize("media_type", ["audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav"])
+def test_audio_is_never_captured_from_a_command_line_argument(
+    media_type: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R151 row 23: `--input-json` is argv, so audio is a usage error before a call."""
+    capture = ["evidence", "capture", "--idempotency-key", "audio-key", "--input-json"]
+    document: dict[str, object] = {
+        "source_native_id": SECRET,
+        "media_type": media_type,
+        "content_base64": "UklGRg==",
+    }
+    assert invoke([*capture, json.dumps(document)], RefusingTransport()) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.endswith("error: the command arguments are not valid\n")
+    assert SECRET not in captured.err
+    # Text is still sent as it always was, and an unhashable media type is the service's to refuse.
+    for sendable in ("text/plain", [media_type]):
+        transport = RecordingTransport()
+        document = {"source_native_id": "note-1", "media_type": sendable, "text": "words"}
+        assert invoke([*capture, json.dumps(document)], transport) == 0
+        assert len(transport.calls) == 1
+        capsys.readouterr()

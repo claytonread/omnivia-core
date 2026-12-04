@@ -1,0 +1,12 @@
+{
+  "revalidation": {
+    "kind": "attachment",
+    "referenceId": "att-audio-0001",
+    "outcome": "valid",
+    "sourceRevision": "sha256:9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f"
+  },
+  "mediaType": "audio/wav",
+  "sizeBytes": 44,
+  "offset": 8,
+  "contentBase64": "V0FWRWZtdCA="
+}

@@ -15,7 +15,8 @@ canonical Application Contract v1 reference the operation catalogue names. Each
 value is a closed JSON Schema 2020-12 document: the referenced definition
 verbatim, plus its complete transitive ``$defs`` closure, with every canonical
 absolute reference rewritten to a local ``#/$defs/...`` one. Nothing here needs
-network resolution, and nothing here is hand-written.
+network resolution, and nothing here is edited by hand. One definition is not
+verbatim: the generator narrows ``evidence.capture``'s input to text capture.
 """
 
 from __future__ import annotations
@@ -4542,7 +4543,11 @@ SCHEMAS: Final[dict[str, dict[str, Any]]] = {
             },
             "media_type": {
                 "$ref": "#/$defs/evidence__MediaType",
-                "description": "Media type of the submitted content. Restricted to `text/plain` or `text/markdown`; parameters such as `charset=` are forbidden -- enforcing that allowlist is a semantic-validation concern, not a wire-shape one.",
+                "description": "Media type of the submitted content. Restricted to `text/plain` or `text/markdown`; parameters such as `charset=` are forbidden.",
+                "enum": [
+                    "text/markdown",
+                    "text/plain",
+                ],
             },
             "text": {
                 "type": "string",

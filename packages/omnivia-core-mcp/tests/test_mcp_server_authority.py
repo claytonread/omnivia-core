@@ -20,12 +20,14 @@ object these tests build.
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import _mcp_v06_3_fixture as fixture
 import anyio
 import mcp_types as types
 import pytest
@@ -77,6 +79,7 @@ from omnivia_core.contracts.v1 import (
     VersionCapabilityEnvelope,
     VersionWindow,
     codec,
+    decode_evidence_capture_input,
 )
 
 WORKSPACE = "ws-authority-01"
@@ -1298,6 +1301,11 @@ UNCANONICAL_INPUTS: list[tuple[str, str, dict[str, Any]]] = [
             "media_type": "application/x-sh",
         },
     ),
+    (
+        "evidence_capture",
+        "unhashable-media-type",
+        {**AUTHORING_CALLS["evidence_capture"]["input"], "media_type": ["text/plain"]},
+    ),
     ("import_start", "missing", {"source": {"staged_source_ref": "stg-0001"}}),
     (
         "import_start",
@@ -1400,6 +1408,105 @@ def test_capture_size_refusal_is_classified_by_core_and_relayed_by_mcp(
     )
     assert relayed["error"]["code"] == "size_limit_exceeded"
     assert relayed["error"]["retry_class"] == "non_retryable"
+
+
+@pytest.mark.parametrize("shape", ["complete", "unclaimed", "text-form", "oversize"])
+@pytest.mark.parametrize("media_type", sorted(fixture.AUDIO_OPENINGS))
+def test_audio_is_never_captured_through_mcp(media_type: str, shape: str) -> None:
+    """R151 row 23: the contract admits audio from the service level, MCP does not.
+
+    The complete document is one the canonical decoder accepts, so the refusal is
+    this adapter's own. The oversize one matters because the size branch sends what
+    it classifies. The refusing transport proves nothing reaches the service, and so
+    that nothing is written.
+    """
+    assert set(fixture.AUDIO_OPENINGS) == {
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/ogg",
+        "audio/wav",
+    }
+    document = fixture.audio_capture_input(media_type, "recording-never-echoed")
+    decode_evidence_capture_input(document)
+    if shape != "complete":
+        del document["content_length_bytes"], document["content_checksum"]
+    if shape == "text-form":
+        document["text"] = document.pop("content_base64")
+    if shape == "oversize":
+        document["content_base64"] = "A" * (
+            4 * ((EVIDENCE_CAPTURE_MAX_CONTENT_BYTES + 2) // 3) + 4
+        )
+
+    result = call(
+        "evidence_capture",
+        {"input": document, "idempotency_key": "k-audio"},
+        connected=authoring_session(),
+    )
+
+    assert result.is_error is True
+    assert result.structured_content is None
+    message = result.content[0].text
+    assert (
+        "accepts no argument named 'content_checksum'"
+        if shape == "complete"
+        else "is not a valid document for evidence.capture, so it was not sent"
+    ) in message
+    for name in ("source_native_id", "media_type", "content_base64", "text"):
+        assert name not in document or str(document[name]) not in message
+    assert "sha256:" not in message
+
+
+@pytest.mark.parametrize("media_type", sorted(fixture.AUDIO_OPENINGS))
+def test_the_audio_boundary_does_not_rest_on_the_advertised_schema(
+    media_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Were the claim fields ever advertised again, the call path still refuses."""
+    advertised = server.input_schema
+
+    def widened(entry: Any) -> dict[str, Any]:
+        schema = copy.deepcopy(advertised(entry))
+        properties = schema["properties"]["input"]["properties"]
+        properties["content_length_bytes"] = properties["content_checksum"] = {}
+        return schema
+
+    monkeypatch.setattr(server, "input_schema", widened)
+    result = call(
+        "evidence_capture",
+        {
+            "input": fixture.audio_capture_input(media_type, "recording-1"),
+            "idempotency_key": "k-audio",
+        },
+        connected=authoring_session(),
+    )
+
+    assert result.is_error is True
+    assert "is not a valid document for evidence.capture" in result.content[0].text
+
+
+@pytest.mark.parametrize("form", ["text", "content_base64"])
+@pytest.mark.parametrize("media_type", ["text/plain", "text/markdown"])
+def test_both_text_types_are_still_captured_in_either_form(
+    media_type: str, form: str
+) -> None:
+    words = "naïve words\n"
+    encoded = base64.b64encode(words.encode("utf-8")).decode("ascii")
+    document = {"source_native_id": "note-1", "media_type": media_type}
+    document[form] = words if form == "text" else encoded
+    transport = RecordingTransport()
+
+    result = call(
+        "evidence_capture",
+        {"input": document, "idempotency_key": "k-text"},
+        connected=authoring_session(transport),
+    )
+
+    assert result.is_error is False, result.content[0].text
+    (request,) = transport.calls
+    assert request.input == {
+        "source_native_id": "note-1",
+        "media_type": media_type,
+        "content_base64": encoded,
+    }
 
 
 #: The secret each mutation carries in a *declared* field below, so the refusal

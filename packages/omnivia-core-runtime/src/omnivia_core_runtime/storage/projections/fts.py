@@ -100,8 +100,8 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from omnivia_core.contracts.v1 import (
-    EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES,
     EVIDENCE_CAPTURE_MAX_CONTENT_BYTES,
+    EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES,
 )
 from omnivia_core_runtime.ownership.fencing import fenced_transaction
 from omnivia_core_runtime.ownership.identity import ServiceInstanceIdentity
@@ -158,12 +158,12 @@ VOCAB_TABLE: Final = "omnivia_evidence_search_vocabulary"
 CHECKPOINT_BATCH: Final = 256
 
 #: The media types whose stored bytes this projection indexes as text, which is exactly
-#: the set `evidence.capture` admits. Taken from the contract rather than restated, so
-#: the operation that can submit text and the projection that must make it findable
-#: cannot come to disagree about what text is. Anything else -- a PDF, an archive, a
-#: connector's binary asset -- is indexed by its identity surface alone, because
-#: tokenising bytes that are not text produces noise rather than search.
-INDEXED_MEDIA_TYPES: Final = EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES
+#: the set `evidence.capture` admits as text. Taken from the contract rather than
+#: restated, so the operation that can submit text and the projection that must make it
+#: findable cannot come to disagree about what text is. Anything else -- captured audio,
+#: a PDF, an archive, a connector's binary asset -- is indexed by its identity surface
+#: alone, because tokenising bytes that are not text produces noise rather than search.
+INDEXED_MEDIA_TYPES: Final = EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES
 
 #: The most content this projection reads back out of one blob. The capture ceiling, so
 #: everything `evidence.capture` can store is indexed whole; a larger object that some

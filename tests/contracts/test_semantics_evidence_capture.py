@@ -4,7 +4,8 @@ Covers :func:`~omnivia_core.contracts.v1.semantics_evidence.validate_evidence_ca
 and :func:`~omnivia_core.contracts.v1.semantics_evidence.validate_evidence_capture_result`:
 the exactly-one-of `text`/`content_base64` rule, the strict base64/UTF-8 decode, the
 [1, 1_048_576]-byte bound (checked on the encoded length before any base64 allocation, and
-again on the real decoded bytes), the `event_at`/`observed_at` ordering rule, and the result's
+again on the real decoded bytes), the caller's stated size and digest, the audio captures'
+extra rules, the `event_at`/`observed_at` ordering rule, and the result's
 `source`/`media_type`/`content_checksum`/`content_length_bytes`/`capture_disposition` shape.
 
 Standard library only, matching the module under test.
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import hashlib
 
 import pytest
 
@@ -323,3 +325,93 @@ def test_result_capture_disposition_already_captured_is_accepted() -> None:
     validate_evidence_capture_result(
         dataclasses.replace(VALID_RESULT, capture_disposition="already_captured")
     )
+
+
+# --------------------------------------------------------------------------
+# Stated size and digest, and audio captures (R151 row 23)
+# --------------------------------------------------------------------------
+
+_WAVE = b"RIFF\x04\x00\x00\x00WAVE"
+
+
+def _digest(content: bytes) -> str:
+    return "sha256:" + hashlib.sha256(content).hexdigest()
+
+
+AUDIO_INPUT = EvidenceCaptureInput(
+    source_native_id="clip-1",
+    media_type="audio/wav",
+    content_base64=base64.b64encode(_WAVE).decode("ascii"),
+    content_length_bytes=len(_WAVE),
+    content_checksum=_digest(_WAVE),
+)
+
+
+def test_a_text_capture_may_state_its_size_and_digest_and_is_held_to_them() -> None:
+    stated = dataclasses.replace(
+        VALID_INPUT, content_length_bytes=5, content_checksum=_digest(b"hello")
+    )
+    validate_evidence_capture_input(stated)
+    for changed in (
+        dataclasses.replace(stated, content_length_bytes=4),
+        dataclasses.replace(stated, content_length_bytes=True),
+        dataclasses.replace(stated, content_checksum=_digest(b"other")),
+        dataclasses.replace(stated, content_checksum=_digest(b"hello").upper()),
+        dataclasses.replace(stated, content_checksum="md5:" + "0" * 32),
+    ):
+        with pytest.raises(
+            ContractSemanticError, match="content_(length_bytes|checksum)"
+        ):
+            validate_evidence_capture_input(changed)
+
+
+def test_an_audio_capture_is_admitted_through_the_closed_operation_decoder() -> None:
+    validate_evidence_capture_input(AUDIO_INPUT)
+    assert decode_evidence_capture_input(AUDIO_INPUT.to_wire()) == AUDIO_INPUT
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        pytest.param({"content_length_bytes": None}, "requires both", id="no-size"),
+        pytest.param({"content_checksum": None}, "requires both", id="no-digest"),
+        pytest.param(
+            {"content_base64": None, "text": "RIFF"},
+            "only as content_base64",
+            id="text",
+        ),
+        pytest.param(
+            {"media_type": "audio/mp4"}, "container signature", id="signature"
+        ),
+        pytest.param({"media_type": "audio/aac"}, "media_type", id="unlisted-audio"),
+        pytest.param({"media_type": "video/mp4"}, "media_type", id="video"),
+    ],
+)
+def test_an_audio_capture_is_refused_without_its_claims_or_signature(
+    changes: dict[str, str | None], message: str
+) -> None:
+    with pytest.raises(ContractSemanticError, match=message):
+        validate_evidence_capture_input(dataclasses.replace(AUDIO_INPUT, **changes))  # type: ignore[arg-type]
+
+
+def test_an_audio_capture_over_the_bound_is_a_size_refusal() -> None:
+    content = _WAVE + bytes(EVIDENCE_CAPTURE_MAX_CONTENT_BYTES)
+    with pytest.raises(EvidenceCaptureSizeLimitError):
+        validate_evidence_capture_input(
+            dataclasses.replace(
+                AUDIO_INPUT,
+                content_base64=base64.b64encode(content).decode("ascii"),
+                content_length_bytes=len(content),
+                content_checksum=_digest(content),
+            )
+        )
+
+
+def test_an_audio_result_is_accepted_and_a_video_one_is_not() -> None:
+    validate_evidence_capture_result(
+        dataclasses.replace(VALID_RESULT, media_type="audio/mpeg")
+    )
+    with pytest.raises(ContractSemanticError, match="media_type"):
+        validate_evidence_capture_result(
+            dataclasses.replace(VALID_RESULT, media_type="video/mp4")
+        )

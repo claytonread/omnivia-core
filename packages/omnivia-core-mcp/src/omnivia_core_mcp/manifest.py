@@ -119,8 +119,10 @@ __all__ = [
 #: mutations and two as reads; `2.8` adds the two project-context operations to the
 #: authoring profile, one as a mutation and one as a read; `2.9` re-projects the trigger
 #: schemas for schedules (`trigger_declare` takes a `schedule`, and `trigger_ingest` states
-#: its two refusals), with no tool added or withdrawn.
-MANIFEST_VERSION: Final = "2.9"
+#: its two refusals), with no tool added or withdrawn; `2.10` enumerates
+#: `evidence_capture`'s `media_type` as text only, now that the canonical contract also
+#: admits audio, which MCP does not.
+MANIFEST_VERSION: Final = "2.10"
 
 #: The two profiles, named exactly as the configuration document names them. A
 #: profile selects a whole fixed inventory; it never filters one.

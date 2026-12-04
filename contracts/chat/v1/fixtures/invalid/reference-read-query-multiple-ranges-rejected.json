@@ -1,0 +1,13 @@
+{
+  "requestId": "req-audio-0001",
+  "workspaceId": "ws-0001",
+  "conversationId": "conv-0001",
+  "actorId": "actor-0001",
+  "referenceId": "att-audio-0001",
+  "sourceRevision": "sha256:9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+  "offset": [
+    0,
+    2048
+  ],
+  "length": 1024
+}

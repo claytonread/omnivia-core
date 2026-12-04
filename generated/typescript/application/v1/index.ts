@@ -5355,14 +5355,16 @@ export interface ApiError {
 }
 
 /**
- * Input for `evidence.capture`: one caller-supplied UTF-8 text or Markdown artifact to record
- * synchronously as immutable L0 evidence in the selected workspace, for small direct submissions
- * such as notes, excerpts, and model-visible source material. Workspace-scoped: the workspace is
- * the request envelope's selected workspace; this payload never carries a second, independent
- * workspace identifier, nor any path, URL, credential, principal, grant, parser, layer,
- * governance, or storage option. Carries exactly one of `text`/`content_base64`; enforcing that
- * exclusivity, the strict base64/UTF-8 decode, and the decoded-byte bound is a semantic-
- * validation concern, not a wire-shape one.
+ * Input for `evidence.capture`: one caller-supplied artifact -- UTF-8 text or Markdown, or MP3,
+ * MP4, Ogg or WAV audio -- to record synchronously as immutable L0 evidence in the selected
+ * workspace, for small direct submissions such as notes, excerpts, model-visible source material
+ * and short recordings. Workspace-scoped: the workspace is the request envelope's selected
+ * workspace; this payload never carries a second, independent workspace identifier, nor any
+ * path, URL, credential, principal, grant, parser, layer, governance, or storage option. Carries
+ * exactly one of `text`/`content_base64`; enforcing that exclusivity, the strict base64 decode,
+ * the UTF-8 requirement on text media, the decoded-byte bound, the stated length and digest and
+ * the audio container signature is a semantic-validation concern, not a wire-shape one. Audio
+ * travels only in the request document: it is not accepted from a command-line argument.
  */
 export interface EvidenceCaptureInput {
   /**
@@ -5371,17 +5373,20 @@ export interface EvidenceCaptureInput {
    */
   readonly source_native_id: Identifier;
   /**
-   * Media type of the submitted content. Restricted to `text/plain` or `text/markdown`;
-   * parameters such as `charset=` are forbidden -- enforcing that allowlist is a semantic-
+   * Media type of the submitted content. Restricted to `text/plain`, `text/markdown`,
+   * `audio/mpeg`, `audio/mp4`, `audio/ogg` or `audio/wav`; parameters such as `charset=` are
+   * forbidden and no video type is admitted -- enforcing that allowlist is a semantic-
    * validation concern, not a wire-shape one.
    */
   readonly media_type: MediaType;
   /**
-   * UTF-8 text form of the content. Exactly one of `text`/`content_base64` is required.
+   * UTF-8 text form of the content, for text media only. Exactly one of
+   * `text`/`content_base64` is required.
    */
   readonly text?: string;
   /**
-   * Strict RFC 4648 base64 of UTF-8 bytes. Exactly one of `text`/`content_base64` is required.
+   * Strict RFC 4648 base64 of the content bytes, which for text media must be UTF-8. Exactly
+   * one of `text`/`content_base64` is required.
    */
   readonly content_base64?: string;
   /**
@@ -5398,6 +5403,16 @@ export interface EvidenceCaptureInput {
    * Optional canonical observation-time claim.
    */
   readonly observed_at?: Timestamp;
+  /**
+   * The caller's own length of the decoded content in bytes. Required for audio; wherever it
+   * is stated it must equal what Core decodes.
+   */
+  readonly content_length_bytes?: number;
+  /**
+   * The caller's own lowercase `sha256:<64 hex digits>` digest of the decoded content.
+   * Required for audio; wherever it is stated it must equal what Core computes.
+   */
+  readonly content_checksum?: EvidenceChecksum;
 }
 
 /**

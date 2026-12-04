@@ -62,6 +62,7 @@ from omnivia_core_client import (
 )
 
 from omnivia_core.contracts.v1 import (
+    EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES,
     ContractSemanticError,
     CoreSafeStatusV1,
     CoreTargetV1,
@@ -451,6 +452,7 @@ def main(
             parser.error("--workspace-id is required for this command")
         if isinstance(command, ApplicationCommand):
             _check_mutation_metadata(parser, command, arguments)
+            _refuse_audio_argument(parser, command, arguments)
     except SystemExit as requested:
         # argparse exits rather than returning, and this function is declared to
         # return a status. Both are the same number.
@@ -863,6 +865,25 @@ def _check_mutation_metadata(
             parser.error(f"{flag} is required for this command")
         if not supported and supplied is not None:
             parser.error(f"{flag} is not accepted by this command")
+
+
+def _refuse_audio_argument(
+    parser: argparse.ArgumentParser,
+    command: ApplicationCommand,
+    arguments: argparse.Namespace,
+) -> None:
+    """Keep audio bytes off the command line (R151 row 23).
+
+    `--input-json` is a process argument, which other local processes can read, so an
+    audio capture is a usage error here, before a connection and quoting nothing.
+    """
+    media_type = arguments.input_json.get("media_type")
+    if (
+        command.operation == "evidence.capture"
+        and isinstance(media_type, str)
+        and media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+    ):
+        parser.error("audio is not accepted on the command line")
 
 
 def _absolute_path(value: str) -> Path:

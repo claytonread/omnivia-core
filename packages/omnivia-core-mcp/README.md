@@ -152,7 +152,7 @@ path, so the server cannot supply the `--workspace` value itself.
 the operation catalogue. A newly registered Core operation stays absent from MCP
 until somebody adds it to `manifest.py` and tests it.
 
-Manifest version `2.9` advertises fourteen tools under the `restricted` profile,
+Manifest version `2.10` advertises fourteen tools under the `restricted` profile,
 in this order:
 
 | Tool | Operation | Purpose | Scopes | Capability |
@@ -209,6 +209,11 @@ admits exactly those by name rather than by catalogue metadata, refusing at
 import any other entry that is not a read. Each of the fifteen requires a
 caller-chosen idempotency key, and `import.start` always answers with a job that
 `job.get` and the paged `job.events` observe.
+
+`evidence_capture` is text only: `text/plain` or `text/markdown`. The canonical
+`evidence.capture` contract also admits audio from trusted service-level callers;
+this adapter does not advertise it, and refuses any other media type before a
+request is sent.
 
 The authoring additions are available only after the installed owner path
 records explicit authoring intent and Core grants the dedicated MCP principal
@@ -311,7 +316,7 @@ redacted record. Qualification by actual Claude Code and Codex CLI processes is
 tracked separately from those SDK-driven tests and must not be inferred from a
 configuration-form round trip. The retained real-host records are historical
 evidence for manifest `2.3` (thirteen restricted and eighteen authoring tools);
-they do not qualify the live `2.9` candidate.
+they do not qualify the live `2.10` candidate.
 
 **The shared-client integration is closed.** `server.connect` composes
 `ServiceClient` for both managed-local and remote mode. The shared client owns

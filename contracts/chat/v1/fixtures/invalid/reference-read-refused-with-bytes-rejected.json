@@ -1,0 +1,16 @@
+{
+  "revalidation": {
+    "kind": "attachment",
+    "referenceId": "att-audio-0001",
+    "outcome": "invalid",
+    "failure": {
+      "referenceId": "att-audio-0001",
+      "reason": "permission_denied",
+      "safeMessage": "this file can no longer be opened"
+    }
+  },
+  "mediaType": "audio/mpeg",
+  "sizeBytes": 417,
+  "offset": 0,
+  "contentBase64": "SUQz"
+}

@@ -318,6 +318,20 @@ async def _journey(config: Path, principal_id: str) -> dict[str, Any]:
                 ),
                 "capture_replay": await call("evidence_capture", capture),
                 "memory_replay": await call("memory_create", memory),
+                # R151 row 23: audio the contract accepts is not accepted here. Named
+                # under the token, so a write would be a second artifact just below.
+                "audio": [
+                    await call(
+                        "evidence_capture",
+                        {
+                            "input": fixture.audio_capture_input(
+                                media_type, f"{TOKEN}-audio-{index}"
+                            ),
+                            "idempotency_key": f"{TOKEN}-audio-{index}",
+                        },
+                    )
+                    for index, media_type in enumerate(fixture.AUDIO_OPENINGS)
+                ],
                 # Read back *after* both replays, because "the replay answered
                 # from the settled outcome" and "the replay wrote a second row
                 # that happened to look the same" are indistinguishable from the
@@ -401,6 +415,8 @@ def test_the_standalone_authoring_journey_runs_on_an_empty_workspace() -> None:
     * `evidence_capture` writes the note -- content in the call, no path, no URL,
       no credential -- and it comes back with the checksum over its own UTF-8
       bytes, its byte count and the source tuple it declared;
+    * a complete audio capture of each of the four types the contract admits is
+      refused by this adapter, without reaching the service or leaving an artifact;
     * `evidence_search` finds that artifact, so the write is readable in the same
       session rather than eventually;
     * `memory_create` proposes a fact citing that artifact, recorded as the
@@ -524,8 +540,14 @@ def test_the_standalone_authoring_journey_runs_on_an_empty_workspace() -> None:
 
     (replayed_artifact,) = _answer(observed, "evidence_after_replay")["evidence"]
     assert replayed_artifact["evidence_id"] == captured["evidence_id"], (
-        "the replay left a second artifact"
+        "the replay left a second artifact, or an audio capture left one"
     )
+    assert len(observed["audio"]) == 4, "not every audio type was tried"
+    for called in observed["audio"]:
+        assert called["is_error"] is True, "an audio capture was accepted"
+        assert "was refused by the service" not in called["content"][0]["text"], (
+            "an audio capture reached the service"
+        )
     (replayed_candidate,) = _answer(observed, "candidates_after_replay")["records"]
     replayed_id = replayed_candidate["provenance"]["identity"]["record_id"]
     assert replayed_id == provenance["identity"]["record_id"], (

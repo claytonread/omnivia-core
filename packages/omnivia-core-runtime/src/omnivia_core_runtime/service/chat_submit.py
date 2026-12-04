@@ -103,7 +103,11 @@ from omnivia_core.chat_contract.v1 import (
     negotiate_protocol_version,
     to_canonical_json,
 )
-from omnivia_core.contracts.v1 import ERROR_CODE_INVALID_REQUEST
+from omnivia_core.contracts.v1 import (
+    ERROR_CODE_INVALID_REQUEST,
+    EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES,
+    evidence_audio_signature_matches,
+)
 from omnivia_core.contracts.v1.generated import (
     ChatCommandInput,
     ChatCommandResult,
@@ -206,6 +210,7 @@ from omnivia_core_runtime.storage.connection import StorageError
 from omnivia_core_runtime.storage.trigger_telemetry import (
     SCHEDULE_OCCURRENCE_KEY_PREFIX,
 )
+from omnivia_core_runtime.workspace.blob_publication import read_verified_blob_range
 
 __all__ = [
     "CANCEL_QUEUED_SUBMISSION_COMMAND",
@@ -4923,18 +4928,19 @@ _MAX_ACTIVE_STAGED_ATTACHMENTS: Final = _MAX_REFERENCE_COUNT
 #: later slice that knows the provider's limits may move it.
 _MAX_ATTACHMENT_BYTES: Final = 25 * 1024 * 1024
 #: Exact media types (the evidence column admits no parameters) a file may have to be
-#: staged. A deny-by-default list: an unlisted type is refused, not guessed at.
-_ATTACHMENT_MEDIA_TYPES: Final = frozenset(
-    {
-        "text/plain",
-        "text/markdown",
-        "application/pdf",
-        "image/png",
-        "image/jpeg",
-        "image/gif",
-        "image/webp",
-    }
-)
+#: staged. A deny-by-default list: an unlisted type is refused, not guessed at. The audio
+#: types are `evidence.capture`'s own, and are proved against the bytes at staging.
+_ATTACHMENT_MEDIA_TYPES: Final = EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES | {
+    "text/plain",
+    "text/markdown",
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+}
+#: More of an audio object's opening than its container signature reads.
+_AUDIO_HEAD_BYTES: Final = 64
 
 _ATTACHMENT_UNKNOWN: Final = (
     "the attachment reference does not name a file this workspace holds"
@@ -4946,6 +4952,9 @@ _ATTACHMENT_TOO_LARGE: Final = (
     "the file this attachment names is larger than an attachment may be"
 )
 _ATTACHMENT_MEDIA: Final = "the media type of the file this attachment names is not an accepted attachment type"
+_ATTACHMENT_AUDIO: Final = (
+    "the audio this attachment names does not match its recorded type and digest"
+)
 _ATTACHMENT_REVISION: Final = (
     "the file's source revision is not the revision this attachment was staged at"
 )
@@ -5125,8 +5134,30 @@ def _stage_attachment(request: _AttachmentCommand, blobs_root: Path) -> ChatComm
             raise ChatAggregateConflict(_ATTACHMENT_TOO_LARGE)
         if evidence.media_type not in _ATTACHMENT_MEDIA_TYPES:
             raise ChatAggregateConflict(_ATTACHMENT_MEDIA)
-        if attachment_unavailable(evidence, blobs_root, rehash=True):
+        audio = evidence.media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+        # Audio is re-hashed by the read of its opening below instead.
+        if attachment_unavailable(evidence, blobs_root, rehash=not audio):
             raise ChatAggregateConflict(_ATTACHMENT_UNAVAILABLE)
+        if audio:
+            # `evidence.capture` is not the only writer of evidence, so audio is proved
+            # again here: its recorded checksum names the stored bytes, and those bytes
+            # open as the type recorded for them.
+            head = read_verified_blob_range(
+                blobs_root,
+                evidence.blob_content_digest,
+                evidence.content_length_bytes,
+                offset=0,
+                count=_AUDIO_HEAD_BYTES,
+            )
+            if head is None:
+                raise ChatAggregateConflict(_ATTACHMENT_UNAVAILABLE)
+            if (
+                evidence.content_checksum != evidence.blob_content_digest
+                or not evidence_audio_signature_matches(
+                    evidence.media_type, head, evidence.content_length_bytes
+                )
+            ):
+                raise ChatAggregateConflict(_ATTACHMENT_AUDIO)
         # R151.D7: release this actor's abandoned stages first, so one a crash or a lost
         # answer left behind cannot hold the cap past the expiry backstop.
         expire_abandoned_stages(

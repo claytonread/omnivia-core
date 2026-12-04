@@ -18,6 +18,10 @@ present in both, byte-identical, and ``--check`` is what keeps it honest: the
 canonical schemas move, this gate fails, and the regenerated module is a
 reviewable diff rather than a runtime surprise.
 
+**One definition is narrowed.** `evidence.capture` also admits audio for trusted
+service-level callers; MCP advertises it as text capture only
+(:func:`narrow_to_text_capture`). Every other definition is projected verbatim.
+
 **What is deliberately not generated.** The exposure set. This script reads its
 operation names from :data:`EXPOSED_OPERATIONS` below -- a mirror of
 ``omnivia_core_mcp.manifest.AUTHORING_MANIFEST``, the widest profile, held to it
@@ -73,7 +77,10 @@ TARGET = (
 
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from omnivia_core.contracts.v1 import get_operation_metadata  # noqa: E402
+from omnivia_core.contracts.v1 import (  # noqa: E402
+    EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES,
+    get_operation_metadata,
+)
 
 #: The operations the curated MCP exposure manifest advertises, in the order of
 #: its widest profile. A mirror, not a source: the manifest is the allow-list,
@@ -159,7 +166,8 @@ canonical Application Contract v1 reference the operation catalogue names. Each
 value is a closed JSON Schema 2020-12 document: the referenced definition
 verbatim, plus its complete transitive ``$defs`` closure, with every canonical
 absolute reference rewritten to a local ``#/$defs/...`` one. Nothing here needs
-network resolution, and nothing here is hand-written.
+network resolution, and nothing here is edited by hand. One definition is not
+verbatim: the generator narrows ``evidence.capture``'s input to text capture.
 """
 
 from __future__ import annotations
@@ -309,9 +317,50 @@ def project(documents: dict[str, dict[str, Any]], root_ref: str) -> dict[str, An
     return projected
 
 
+def narrow_to_text_capture(documents: dict[str, dict[str, Any]]) -> None:
+    """Narrow `evidence.capture`'s input, in place and before projection, to text.
+
+    The canonical contract also admits audio (R151 row 23), from trusted service-level
+    callers only. MCP authoring stays text only: the two claim fields audio requires are
+    not advertised (their definition leaves the closure with them), `media_type` is
+    pinned to the contract's own text set, and the prose that mentions audio is restated.
+    `omnivia_core_mcp.server` refuses the same at the call. A canonical field this
+    expects and no longer finds is a `KeyError`, so the narrowing is reviewed again.
+    """
+    capture = documents["evidence"]["$defs"]["EvidenceCaptureInput"]
+    properties = capture["properties"]
+    del properties["content_length_bytes"], properties["content_checksum"]
+    capture["description"] = (
+        "Input for `evidence.capture`: one caller-supplied UTF-8 text or Markdown "
+        "artifact to record synchronously as immutable L0 evidence in the selected "
+        "workspace, for small direct submissions such as notes, excerpts, and "
+        "model-visible source material. Workspace-scoped: the workspace is the request "
+        "envelope's selected workspace; this payload never carries a second, "
+        "independent workspace identifier, nor any path, URL, credential, principal, "
+        "grant, parser, layer, governance, or storage option. Carries exactly one of "
+        "`text`/`content_base64`; enforcing that exclusivity, the strict base64/UTF-8 "
+        "decode, and the decoded-byte bound is a semantic-validation concern, not a "
+        "wire-shape one."
+    )
+    properties["media_type"]["enum"] = sorted(EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES)
+    properties["media_type"]["description"] = (
+        "Media type of the submitted content. Restricted to `text/plain` or "
+        "`text/markdown`; parameters such as `charset=` are forbidden."
+    )
+    properties["text"]["description"] = (
+        "UTF-8 text form of the content. Exactly one of `text`/`content_base64` is "
+        "required."
+    )
+    properties["content_base64"]["description"] = (
+        "Strict RFC 4648 base64 of UTF-8 bytes. Exactly one of "
+        "`text`/`content_base64` is required."
+    )
+
+
 def projections() -> dict[str, dict[str, Any]]:
     """Every advertised schema, keyed by the canonical ref the catalogue names."""
     documents = load_documents()
+    narrow_to_text_capture(documents)
     refs: list[str] = list(WRAPPER_REFS)
     for operation in EXPOSED_OPERATIONS:
         entry = get_operation_metadata(operation)

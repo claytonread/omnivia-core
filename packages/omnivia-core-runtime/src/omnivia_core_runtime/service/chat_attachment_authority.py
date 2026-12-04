@@ -37,6 +37,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
+from omnivia_core.contracts.v1 import (
+    EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES,
+    EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES,
+)
 from omnivia_core_runtime.storage.chat_attachments import (
     AttachmentEvidence,
     StagedAttachment,
@@ -48,7 +52,7 @@ from omnivia_core_runtime.workspace.blob_publication import blob_is_intact
 
 __all__ = [
     "ATTACHMENT_PART_TYPE",
-    "REFERENCE_TEXT_MEDIA_TYPES",
+    "REFERENCE_MEDIA_TYPES",
     "AttachmentRefusal",
     "AttachmentRefused",
     "PinnedAttachment",
@@ -262,9 +266,12 @@ def revalidate_attachments(
     return tuple(pinned)
 
 
-#: The media types the Document Reference viewer reads (R151.D13: text and Markdown
-#: first, whose bytes are the text; PDF waits on its own review).
-REFERENCE_TEXT_MEDIA_TYPES: Final = frozenset({"text/plain", "text/markdown"})
+#: The media types a staged reference may be read as: text and Markdown (R151.D13, whose
+#: bytes are the text) and audio (R151 row 23, proved against its bytes at staging). PDF
+#: and video wait on their own review.
+REFERENCE_MEDIA_TYPES: Final = (
+    EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES | EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+)
 
 #: Why a document reference cannot be read, as the contract's own `ReferenceFailureReason`:
 #: D13's deleted (`not_found`: never staged here, released, its source tombstoned or its
@@ -309,7 +316,8 @@ def resolve_reference(
     stage must not be released, the actor's evidence-label grant must admit it (else
     `permission_denied`, D13's revoked), its source must not be tombstoned (else
     `not_found`, D13's deleted), `source_revision` must be the revision pinned at staging,
-    verified bytes must still be there, and it must be text or Markdown.
+    verified bytes must still be there, and its type must be one of
+    :data:`REFERENCE_MEDIA_TYPES`.
 
     `rehash` re-reads the bytes against their address, so an object altered in place is
     `not_found` rather than `valid` with its name; only a caller that verifies the whole
@@ -347,6 +355,6 @@ def resolve_reference(
         raise ReferenceUnavailable("source_revision_unavailable")
     if attachment_unavailable(evidence, blobs_root, rehash=rehash):
         raise ReferenceUnavailable("not_found")
-    if evidence.media_type not in REFERENCE_TEXT_MEDIA_TYPES:
+    if evidence.media_type not in REFERENCE_MEDIA_TYPES:
         raise ReferenceUnavailable("target_incompatible")
     return row, evidence
