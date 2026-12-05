@@ -207,6 +207,10 @@ class ServiceRunner:
         #: operation. A managed launcher must match this before it may attach to
         #: whichever instance won a startup race.
         self.workspace_authorization: str | None = None
+        #: Digest of the summary publication config this instance was composed with, or
+        #: `None` when launched without one. Returned by readiness, so a managed start can
+        #: match it exactly before it attaches.
+        self.summary_publication_digest: str | None = None
         #: What the fenced runtime startup pass found and repaired, once it has run.
         #: `None` before startup and for an instance whose recovery refused, so a reader
         #: can tell "nothing was found" from "the pass never reached a verdict".

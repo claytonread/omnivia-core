@@ -380,6 +380,20 @@ def test_a_ready_legacy_service_cannot_answer_for_registered_path_with_same_byte
     assert _service_pids(home) == [owner_pid]
 
 
+# --- the closed failure vocabulary ---
+
+
+def test_the_failure_classes_an_adapter_branches_on_are_closed() -> None:
+    assert {failure.value for failure in ManagedStartFailure} == {
+        "missing_workspace",
+        "incompatible_service",
+        "timeout",
+        "spawn_failure",
+        "readiness_failure",
+        "summary_publication_mismatch",
+    }
+
+
 # --- R004-11: an incompatible service is not replaced silently ---
 
 

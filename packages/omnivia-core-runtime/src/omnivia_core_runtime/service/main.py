@@ -113,6 +113,8 @@ from omnivia_core_runtime.service.legacy_import import (
     import_legacy_notes,
 )
 from omnivia_core_runtime.service.managed_start import (
+    ManagedStartFailure,
+    ManagedStartResult,
     ManagedStartStatus,
     managed_start,
     render_result,
@@ -144,6 +146,8 @@ from omnivia_core_runtime.service.source_capture import (
 from omnivia_core_runtime.service.summary_release import (
     FirstPublicationSummaryReleaseAuthority,
     SummaryFirstPublication,
+    SummaryPublicationConfigRefused,
+    load_summary_publication_config,
 )
 from omnivia_core_runtime.service.transport import (
     LOCAL_SCHEME,
@@ -410,7 +414,8 @@ def _build_production_application_surface(
     # recorded exception: the host carries the SIGNED manifest bytes and the approved
     # anchors in, and the wrapper answers first for the summary workflow only when the
     # owner has separately recorded activation (`enabled=True`). With the default the
-    # publication is inert and the recorded authority answers exactly as before.
+    # publication is inert and the recorded authority answers exactly as before. The
+    # packaged service gets one only from `--summary-publication-config`.
     #
     # *The wait policy is still injected*, because this repository ships no approval
     # store: absent, `workflow.control`'s `resolve_wait` refuses at the domain step with
@@ -662,6 +667,28 @@ def build_parser() -> argparse.ArgumentParser:
             "propagated to the service as part of that authorization snapshot"
         ),
     )
+    parser.add_argument(
+        "--summary-publication-config",
+        default=None,
+        type=Path,
+        metavar="FILE",
+        help=(
+            "JSON document carrying the App Release first publication of the workspace "
+            "summary: manifestB64, signatureB64, trustAnchors and enabled. Off when "
+            "absent, and inert unless enabled is true. Read before anything is "
+            "advertised; an unusable file refuses startup. Propagated through "
+            "--managed-start, which attaches only to a service started with the same "
+            "bytes, or with none when none are given. Ignored under --check-only"
+        ),
+    )
+    parser.add_argument(
+        "--expected-summary-publication-digest",
+        default=None,
+        help=(
+            "sha256 binding for --summary-publication-config; --managed-start passes "
+            "the service it starts the digest of the bytes it read"
+        ),
+    )
     return parser
 
 
@@ -814,15 +841,33 @@ def _managed_start(args: argparse.Namespace) -> int:
     if args.endpoint is None:
         sys.stderr.write("--managed-start needs --endpoint: the address to serve\n")
         return 2
-    result = managed_start(
-        workspace_root=args.workspace,
-        installation_root=args.installation_state,
-        endpoint_uri=args.endpoint,
-        expected_manifest_digest=args.expected_manifest_digest,
-        required_absent_manifest=args.required_absent_manifest,
-        core_version=args.core_version,
-        log_path=args.managed_start_log,
-    )
+    try:
+        # Read here, at the composition root, before anything is discovered or spawned:
+        # an unusable document neither attaches nor starts.
+        publication: tuple[Path, str] | None = None
+        if args.summary_publication_config is not None:
+            _, digest = load_summary_publication_config(
+                args.summary_publication_config,
+                expected_digest=args.expected_summary_publication_digest,
+            )
+            publication = (args.summary_publication_config, digest)
+    except SummaryPublicationConfigRefused as refusal:
+        result = ManagedStartResult(
+            status=ManagedStartStatus.FAILED,
+            failure=ManagedStartFailure.SPAWN_FAILURE,
+            reason=f"not starting: {refusal}",
+        )
+    else:
+        result = managed_start(
+            workspace_root=args.workspace,
+            installation_root=args.installation_state,
+            endpoint_uri=args.endpoint,
+            expected_manifest_digest=args.expected_manifest_digest,
+            required_absent_manifest=args.required_absent_manifest,
+            summary_publication=publication,
+            core_version=args.core_version,
+            log_path=args.managed_start_log,
+        )
     sys.stdout.write(render_result(result))
     sys.stdout.flush()
     if result.status is ManagedStartStatus.FAILED:
@@ -923,6 +968,11 @@ def main(
     `dependency_unavailable` after the grant and before any write, which is the honest
     answer for a build that cannot say whether a resolution was approved.
 
+    `--summary-publication-config` is the one launch input that reaches Workflow release:
+    the App Release first publication of the workspace summary, composed over Core's own
+    authority rather than in place of it. A recorded release always answers first, and
+    without the option nothing is composed.
+
     `resolve_credential` is the trusted credential resolver seam. It is a parameter
     rather than something read from the environment or a file because this lane
     deliberately ships no credential store, no token format and no principal registry:
@@ -975,6 +1025,15 @@ def main(
         # The same kind of process, committing one fenced transaction per note.
         return _import_legacy(args)
 
+    if (
+        args.expected_summary_publication_digest is not None
+        and args.summary_publication_config is None
+    ):
+        sys.stderr.write(
+            "--expected-summary-publication-digest needs --summary-publication-config\n"
+        )
+        return 2
+
     if args.managed_start:
         # This process serves nothing and owns nothing. It arbitrates, may start an
         # independent service, waits for that service to answer, and exits. Every
@@ -1026,6 +1085,21 @@ def main(
             )
         except KnowledgeProjectsRefused as refused:
             sys.stderr.write(f"refusing to serve: {refused}\n")
+            return 2
+
+    # The summary publication, if this launch carries one: read once, on the same rule.
+    summary_publication: SummaryFirstPublication | None = None
+    summary_publication_digest: str | None = None
+    if args.summary_publication_config is not None and not args.check_only:
+        try:
+            summary_publication, summary_publication_digest = (
+                load_summary_publication_config(
+                    args.summary_publication_config,
+                    expected_digest=args.expected_summary_publication_digest,
+                )
+            )
+        except SummaryPublicationConfigRefused as refusal:
+            sys.stderr.write(f"refusing to serve: {refusal}\n")
             return 2
 
     source_work: Callable[[], object] | None = None
@@ -1128,7 +1202,10 @@ def main(
             admission_authority=admission_authorities.get(
                 started.workspace_id, NO_OUTCOME_ADMISSIONS
             ),
+            summary_first_publication=summary_publication,
         )
+        # Claimed only once composed with it, and before any transport can be asked.
+        started.summary_publication_digest = summary_publication_digest
         # One router, handed to both transports. That is the whole of how HTTP shares
         # the probe router and the application dispatcher rather than growing its own:
         # there is one object, and neither transport knows the other exists.

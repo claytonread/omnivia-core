@@ -15,17 +15,23 @@ record: `WorkspaceWorkflowReleaseAuthority` re-resolves it, and a later offer ne
 replaces it. The publication is not kept or re-verified after that, so retiring a key does
 not revoke a release already adopted.
 
-Disabled by default, and nothing in production composes it.
+Disabled by default. The packaged service composes it only when launched with the host's
+document (:func:`load_summary_publication_config`), and only that document's
+`enabled: true` lets it answer.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import re
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any, Final
 
 from cryptography.exceptions import InvalidSignature
@@ -62,6 +68,22 @@ SUMMARY_RELEASE_IDENTITY_DOMAIN: Final = "omnivia-app-release-workflow-identity.
 SUMMARY_RELEASE_SIGNATURE_DOMAIN: Final = "omnivia-app-release-workflow-signature.v1"
 MAX_SUMMARY_RELEASE_MANIFEST_BYTES: Final = 64 * 1024
 MAX_SUMMARY_RELEASE_SIGNATURE_BYTES: Final = 4 * 1024
+#: The host's launch document: both documents in base64 and a few anchors fit well inside.
+MAX_SUMMARY_PUBLICATION_CONFIG_BYTES: Final = 128 * 1024
+#: A rotation needs two overlapping keys; this is room to spare.
+MAX_SUMMARY_TRUST_ANCHORS: Final = 16
+
+_CONFIG_MEMBERS: Final = frozenset(
+    {"manifestB64", "signatureB64", "trustAnchors", "enabled"}
+)
+_ANCHOR_MEMBERS: Final = frozenset({"keyId", "publicKeyHex", "notBefore", "notAfter"})
+_PUBLIC_KEY_HEX: Final = re.compile(r"[0-9a-f]{64}")
+#: One spelling with a stated offset: `fromisoformat` alone also takes any separator.
+#: Not the contract's `Timestamp`, which is `Z` only; a host may state an offset.
+_INSTANT: Final = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-][0-9]{2}:[0-5][0-9])"
+)
 
 _TEXT_MEMBERS: Final = ("workflow_id", "workflow_version")
 _DIGEST_MEMBERS: Final = (
@@ -131,6 +153,134 @@ class SummaryFirstPublication:
 
     def publication(self) -> AppReleasePublication:
         return AppReleasePublication(manifest=self.manifest, signature=self.signature)
+
+
+class SummaryPublicationConfigRefused(Exception):
+    """The launch document cannot be used. One fixed sentence, nothing from the file."""
+
+
+def load_summary_publication_config(
+    path: Path, *, expected_digest: str | None = None
+) -> tuple[SummaryFirstPublication, str]:
+    """The carrier one launch document states, and the digest of exactly those bytes.
+
+    The digest is the launch fact a managed start matches a service against. Nothing is
+    verified or adopted here: the authority does both, at `workflow.start`.
+    """
+    raw = _read_config(path)
+    digest = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+    if expected_digest is not None and digest != expected_digest:
+        raise SummaryPublicationConfigRefused(
+            "the summary publication config is not the one selected"
+        )
+    return parse_summary_publication_config(raw), digest
+
+
+def parse_summary_publication_config(raw: bytes) -> SummaryFirstPublication:
+    """`{manifestB64, signatureB64, trustAnchors, enabled}`, closed and bounded."""
+    carrier: SummaryFirstPublication | None = None
+    try:
+        carrier = _carrier(
+            parse_canonical_document(raw, limit=MAX_SUMMARY_PUBLICATION_CONFIG_BYTES)
+        )
+    except (TypeError, ValueError):
+        # The JSON, base64, timestamp and anchor refusals alike. Not chained: their text
+        # can quote the document.
+        pass
+    if carrier is None:
+        raise SummaryPublicationConfigRefused(
+            "the summary publication config is not a valid document"
+        )
+    return carrier
+
+
+def _read_config(path: Path) -> bytes:
+    """At most one byte past the bound, from a regular file only we or root can write."""
+    # `O_NONBLOCK` so a FIFO cannot hold the open; it is refused by kind once open.
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    raw: bytes | None = None
+    try:
+        descriptor = os.open(path, flags)
+        try:
+            status = os.fstat(descriptor)
+            # Whoever can write it, its owner included, chooses what is trusted. Windows
+            # mode bits and `st_uid` are emulations and are not read.
+            others_write = os.name != "nt" and (
+                status.st_uid not in (0, os.geteuid())
+                or status.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            )
+            if stat.S_ISREG(status.st_mode) and not others_write:
+                with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                    raw = handle.read(MAX_SUMMARY_PUBLICATION_CONFIG_BYTES + 1)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError):
+        pass
+    if raw is None:
+        raise SummaryPublicationConfigRefused(
+            "the summary publication config cannot be read from a regular file that "
+            "only its owner can write"
+        )
+    return raw
+
+
+def _carrier(document: Mapping[str, Any]) -> SummaryFirstPublication:
+    if set(document) != _CONFIG_MEMBERS:
+        raise ValueError("the document is outside its closed shape")
+    anchors, enabled = document["trustAnchors"], document["enabled"]
+    if not isinstance(anchors, list) or not 0 < len(anchors) <= MAX_SUMMARY_TRUST_ANCHORS:
+        raise ValueError("the anchor list is outside its bounds")
+    if not isinstance(enabled, bool):
+        raise TypeError("enabled is not a boolean")
+    trusted = tuple(_launch_anchor(item) for item in anchors)
+    # `verify_summary_release` treats a shared key id as a caller's defect and raises.
+    if len({anchor.key_id for anchor in trusted}) != len(trusted):
+        raise ValueError("two trust anchors share one key id")
+    return SummaryFirstPublication(
+        manifest=_canonical_base64(
+            document["manifestB64"], MAX_SUMMARY_RELEASE_MANIFEST_BYTES
+        ),
+        signature=_canonical_base64(
+            document["signatureB64"], MAX_SUMMARY_RELEASE_SIGNATURE_BYTES
+        ),
+        trust_anchors=trusted,
+        enabled=enabled,
+    )
+
+
+def _launch_anchor(item: object) -> TrustAnchor:
+    if not (
+        isinstance(item, dict)
+        and set(item) == _ANCHOR_MEMBERS
+        and all(isinstance(value, str) for value in item.values())
+        and is_identifier(item["keyId"])
+        and _PUBLIC_KEY_HEX.fullmatch(item["publicKeyHex"])
+        and _INSTANT.fullmatch(item["notBefore"])
+        and _INSTANT.fullmatch(item["notAfter"])
+    ):
+        raise ValueError("an anchor is outside its closed shape")
+    # `TrustAnchor` itself holds the window to timezone-aware and ordered.
+    return TrustAnchor(
+        key_id=item["keyId"],
+        public_key=bytes.fromhex(item["publicKeyHex"]),
+        not_before=datetime.fromisoformat(item["notBefore"]),
+        not_after=datetime.fromisoformat(item["notAfter"]),
+    )
+
+
+def _canonical_base64(value: object, limit: int) -> bytes:
+    """The bytes behind the one padded standard spelling, non-empty and within `limit`."""
+    if not isinstance(value, str):
+        raise TypeError("not base64 text")
+    decoded = base64.b64decode(value, validate=True)
+    if not 0 < len(decoded) <= limit or base64.b64encode(decoded).decode() != value:
+        raise ValueError("not canonical base64 within its bound")
+    return decoded
 
 
 def _material(*, candidate: bool) -> dict[str, Any]:

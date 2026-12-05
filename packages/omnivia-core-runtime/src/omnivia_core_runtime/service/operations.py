@@ -541,7 +541,7 @@ def readiness(context: OperationContext) -> Mapping[str, Any]:
         raise OperationError(
             ERROR_CODE_INTERNAL_NON_RECOVERABLE, "no service is attached"
         )
-    return {
+    answer: dict[str, Any] = {
         "ready": lifecycle.state.advertises_writable,
         "state": lifecycle.state.value,
         "unmet": lifecycle.readiness.unmet(),
@@ -551,6 +551,12 @@ def readiness(context: OperationContext) -> Mapping[str, Any]:
         # response does not disclose a local workspace path.
         "workspace_authorization": getattr(service, "workspace_authorization", None),
     }
+    # The same coordination for a summary publication config, as a digest only. Absent
+    # unless this instance was composed with one, so every other answer is unchanged.
+    publication = getattr(service, "summary_publication_digest", None)
+    if publication is not None:
+        answer["summary_publication_digest"] = publication
+    return answer
 
 
 def discovery(context: OperationContext) -> Mapping[str, Any]:

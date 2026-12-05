@@ -37,6 +37,11 @@ not waiting for readiness. This dials `core.readiness` on the advertised endpoin
 and believes the answer the running service's own lifecycle object gives, which is
 the same thing `omnivia start`'s `status` does and for the same reason.
 
+**The summary publication config is part of the selection.** Success means the answering
+service was composed with exactly the bytes requested, or with none when none were
+requested; any other ready service is `summary_publication_mismatch` and is left
+running. It must be stopped before that request can be retried.
+
 **This creates no workspace.** An unbootstrapped directory is refused with
 `missing_workspace` and nothing is written. `omnivia-core-service --init` is Packet B.
 
@@ -147,9 +152,9 @@ class ManagedStartStatus(str, Enum):
 
 
 class ManagedStartFailure(str, Enum):
-    """The deterministic failure classes R004-08 requires.
+    """The deterministic failure classes of R004-08, plus the publication mismatch.
 
-    Closed on purpose. An adapter branches on these, so a sixth class appearing
+    Closed on purpose. An adapter branches on these, so a new class appearing
     unannounced is a breaking change to the result contract, not a detail.
     """
 
@@ -158,6 +163,7 @@ class ManagedStartFailure(str, Enum):
     TIMEOUT = "timeout"
     SPAWN_FAILURE = "spawn_failure"
     READINESS_FAILURE = "readiness_failure"
+    SUMMARY_PUBLICATION_MISMATCH = "summary_publication_mismatch"
 
 
 @dataclass(frozen=True)
@@ -165,8 +171,8 @@ class ManagedStartResult:
     """What the invoking adapter receives, and the whole of it.
 
     `status` answers R004-08's "attached to an existing service or started a new
-    one". `failure` is set on exactly the failed results and is one of five closed
-    names. `service` is the usable connection descriptor -- step 7 -- merged with
+    one". `failure` is set on exactly the failed results and is one of the closed
+    `ManagedStartFailure` names. `service` is the usable connection descriptor -- step 7 -- merged with
     the live readiness answer, so a caller that renders a status line needs no
     second dial of its own.
     """
@@ -221,6 +227,7 @@ def managed_start(
     endpoint_uri: str,
     expected_manifest_digest: str | None = None,
     required_absent_manifest: Path | None = None,
+    summary_publication: tuple[Path, str] | None = None,
     core_version: str = "0.1.0",
     log_path: Path | None = None,
     timeout_seconds: float = MANAGED_START_TIMEOUT_SECONDS,
@@ -231,6 +238,9 @@ def managed_start(
     runtime directory this path already owns. The CLI passes its existing
     `<home>/run/service.log` so its convention is unchanged; an adapter with no
     such convention can leave it alone.
+
+    `summary_publication` is a config path and the digest of the bytes the caller read
+    and admitted from it. Reading it is the caller's: this path opens no such document.
     """
     layout = WorkspaceLayout(root=workspace_root)
     try:
@@ -307,6 +317,18 @@ def managed_start(
                         required_absent_manifest=required_absent_manifest,
                     )
                 ):
+                    if not _composed_with(answer, summary_publication):
+                        # A service's composition is fixed for its lifetime, so waiting
+                        # cannot change this, and it is not this launcher's to stop.
+                        return ManagedStartResult(
+                            status=ManagedStartStatus.FAILED,
+                            failure=ManagedStartFailure.SUMMARY_PUBLICATION_MISMATCH,
+                            reason=(
+                                "a service is ready but its summary publication "
+                                "config is not the one requested"
+                            ),
+                            descriptor=existing,
+                        )
                     return ManagedStartResult(
                         status=ManagedStartStatus.ATTACHED,
                         reason=decision.reason,
@@ -329,6 +351,7 @@ def managed_start(
                     endpoint_uri=endpoint_uri,
                     expected_manifest_digest=bound_digest,
                     required_absent_manifest=required_absent_manifest,
+                    publication=summary_publication,
                     expected_authorization=expected_authorization,
                     core_version=core_version,
                     log_path=(
@@ -365,6 +388,7 @@ def _spawn_and_wait(
     endpoint_uri: str,
     expected_manifest_digest: str,
     required_absent_manifest: Path | None,
+    publication: tuple[Path, str] | None,
     expected_authorization: str,
     core_version: str,
     log_path: Path,
@@ -396,6 +420,7 @@ def _spawn_and_wait(
             endpoint_uri=endpoint_uri,
             expected_manifest_digest=expected_manifest_digest,
             required_absent_manifest=required_absent_manifest,
+            publication=publication,
             core_version=core_version,
             log_path=log_path,
         )
@@ -437,6 +462,7 @@ def _spawn_and_wait(
                     expected_digest=expected_manifest_digest,
                     required_absent_manifest=required_absent_manifest,
                 )
+                and _composed_with(answer, publication)
             ):
                 return ManagedStartResult(
                     status=ManagedStartStatus.STARTED,
@@ -501,6 +527,7 @@ def _spawn(
     required_absent_manifest: Path | None,
     core_version: str,
     log_path: Path,
+    publication: tuple[Path, str] | None = None,
 ) -> subprocess.Popen[bytes]:
     """Start the service as a detached child, logging to `log_path`.
 
@@ -539,6 +566,18 @@ def _spawn(
         if required_absent_manifest is not None:
             arguments.extend(
                 ["--required-absent-manifest", str(required_absent_manifest)]
+            )
+        if publication is not None:
+            # The path and the digest of the bytes this launcher read, never the
+            # contents: the child refuses to serve any other document.
+            config_path, config_digest = publication
+            arguments.extend(
+                [
+                    "--summary-publication-config",
+                    str(config_path),
+                    "--expected-summary-publication-digest",
+                    config_digest,
+                ]
             )
         return subprocess.Popen(
             arguments,
@@ -663,6 +702,17 @@ def _dial_readiness(
     if answer.get("workspace_authorization") != expected_authorization:
         return None
     return answer
+
+
+def _composed_with(
+    answer: Mapping[str, Any], publication: tuple[Path, str] | None
+) -> bool:
+    """Whether the answering service's publication config is exactly the one requested.
+
+    Both ways: asking for none does not match a service composed with one.
+    """
+    requested = None if publication is None else publication[1]
+    return bool(answer.get("summary_publication_digest") == requested)
 
 
 def _authorization_holds(
