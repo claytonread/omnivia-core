@@ -35,7 +35,10 @@ from omnivia_core_runtime.service.chat_query import resolve_chat_query
 from omnivia_core_runtime.service.chat_submit import _safe_display_name
 from omnivia_core_runtime.service.operations import OperationContext, OperationError
 from omnivia_core_runtime.storage import chat, chat_attachments
-from omnivia_core_runtime.storage.migrations import materialise_phase0_baseline
+from omnivia_core_runtime.storage.migrations import (
+    load_migrations,
+    materialise_phase0_baseline,
+)
 from omnivia_core_runtime.workspace.blob_publication import blob_path
 from test_chat_attachments import _ref, _refused, _seed_file
 from test_chat_offline_queue import owned, seeded  # noqa: F401  (pytest fixtures)
@@ -406,11 +409,9 @@ def test_0088_upgrades_an_existing_stage_with_no_name_and_it_still_resolves(tmp_
         finally:
             holder.connection.close()
 
-    # 89 (V1-3c) the voice session table, 90 (governed actions 2b) the effect guards,
-    # 91 trigger schedules, 92 action approvals, 93 agent handoffs, 94 provider token
-    # reservations, 95 B2 run-dispatch reservations and 96 B2 generated-content
-    # observations follow; this upgrade still ends at head (0096).
-    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == [88, 89, 90, 91, 92, 93, 94, 95, 96]
+    # 0088 and every later migration apply in order, up to the current catalogue head.
+    head = load_migrations()[-1].version
+    assert [migration.version for migration in t34.apply_remaining_migrations(path)] == list(range(88, head + 1))
     upgraded = m1.take_ownership(path)
     try:
         service = att._service(upgraded)
