@@ -235,9 +235,19 @@ most 1 MiB under the unchanged frame limit, and is held by the service in memory
 until it is committed: an upload lasts at most five minutes, two may be open at
 once, and none survives a restart. Committing is an ordinary `evidence.capture`
 settlement, replayed by its idempotency key; the same key used once here and once
-with the content in the request is an `idempotency_conflict`. Only the container
-signature is checked, not the tracks inside it. `--timeout-ms` defaults to
-`120000` for this command.
+with the content in the request is an `idempotency_conflict`.
+
+Both this command and Core admit only a strict, supported subset of audio-only
+containers, judged over the whole recording. Every MP4 track must have the `soun`
+handler and only `mp4a` (declaring an MPEG audio decoder) or `alac` sample
+entries, inside a closed set of known boxes: video-bearing, encrypted, unknown or
+misplaced structures are refused, so are a text chapter track and other codecs in
+MP4 (Opus, FLAC, AC-3, PCM). Media data and the content of metadata boxes are not
+searched, so what a title says does not matter; cover art is metadata. An Ogg
+must be whole pages whose every logical stream identifies as Opus, Vorbis, Speex
+or FLAC and reaches its end-of-stream page. MP3 and WAV are checked by their
+signature. Nothing is decoded: decoder compatibility is proven later by the
+authorised local player. `--timeout-ms` defaults to `120000` for this command.
 
 ## The 3 service probes
 

@@ -62,23 +62,92 @@ from omnivia_core.contracts.v1 import (
     ResponseEnvelope,
     codec,
 )
+from omnivia_core.contracts.v1.semantics_evidence import _ogg_page_checksum
 
 MIB = 1024 * 1024
 #: Placed in the source identity and the bytes: no refusal may say it.
 SECRET = "quillfeather"
-#: What each admitted container opens with, at the least its signature check needs.
+
+
+def _box(kind: bytes, body: bytes) -> bytes:
+    return (8 + len(body)).to_bytes(4, "big") + kind + body
+
+
+def track(handler: bytes = b"soun", entry: bytes = b"mp4a") -> bytes:
+    """A track of `handler` described by one sample entry stated to be `entry`, shaped
+    as audio whose `esds` declares an MPEG-4 audio decoder."""
+    decoder = b"\x04\x0d\x40\x15" + bytes(11)
+    esds = _box(b"esds", bytes(4) + b"\x03\x12" + bytes(3) + decoder)
+    # Reserved bytes and a data reference, then a version 0 sound description.
+    description = bytes(6) + b"\x00\x01" + bytes(8) + b"\x00\x02\x00\x10" + bytes(4)
+    sample = _box(entry, description + b"\xac\x44\x00\x00" + esds)
+    stsd = _box(b"stsd", bytes(4) + (1).to_bytes(4, "big") + sample)
+    hdlr = _box(b"hdlr", bytes(8) + handler + bytes(12))
+    return _box(b"trak", _box(b"mdia", hdlr + _box(b"minf", _box(b"stbl", stsd))))
+
+
+def movie(*tracks: bytes) -> bytes:
+    """An MP4 of `tracks`, one of sound when none is given, then media data running to
+    the end of the object."""
+    return (
+        _box(b"ftyp", b"M4A \x00\x00\x00\x00M4A mp42")
+        + _box(b"moov", b"".join(tracks) or track())
+        + b"\x00\x00\x00\x00mdat"
+    )
+
+
+def ogg_page(
+    sequence: int, flags: int, lacing: list[int], body: bytes, serial: int = 1
+) -> bytes:
+    """One page of logical stream `serial`. The contract's own tests hold the checksum
+    used here to a separate implementation."""
+    page = (
+        b"OggS\x00"
+        + bytes([flags])
+        + bytes(8)
+        + serial.to_bytes(4, "little")
+        + sequence.to_bytes(4, "little")
+        + bytes(4)
+        + bytes([len(lacing), *lacing])
+        + body
+    )
+    return page[:22] + _ogg_page_checksum(page).to_bytes(4, "little") + page[26:]
+
+
+def _opening_page(identification: bytes) -> bytes:
+    return ogg_page(0, 0x02, [len(identification)], identification)
+
+
+#: What each admitted container opens with: all that verifies it, so that filler may
+#: follow. An Ogg stream is the exception: it goes on in whole pages to an ending one.
 HEADS = {
     "audio/mpeg": b"\xff\xfb\x90\x00",
-    "audio/mp4": (24).to_bytes(4, "big") + b"ftypM4A \x00\x00\x00\x00M4A mp42",
-    "audio/ogg": b"OggS\x00" + bytes(22),
+    "audio/mp4": movie(),
+    "audio/ogg": _opening_page(b"OpusHead\x01\x02" + bytes(9)),
     "audio/wav": b"RIFF\x00\x00\x00\x00WAVE",
 }
 
 
 def audio(size: int, media_type: str = "audio/wav", *, fill: str = SECRET) -> bytes:
+    """An object of exactly `size` bytes that verifies as `media_type`."""
     head = HEADS[media_type]
     body = fill.encode("ascii")
-    return head + (body * (size // len(body) + 1))[: size - len(head)]
+    filler = body * (size // len(body) + 1)
+    if media_type != "audio/ogg":
+        return head + filler[: size - len(head)]
+    pages, left = [head], size - len(head)
+    while left:
+        take = min(left, 60_000)
+        if 0 < left - take < 28:  # leave the next page room for its header
+            take -= 28
+        full, rest = divmod(take - 27, 255)
+        lacing = [254] * full + ([rest - 1] if rest else [])
+        ends = 0x04 if take == left else 0
+        pages.append(ogg_page(len(pages), ends, lacing, filler[: sum(lacing)]))
+        left -= take
+    content = b"".join(pages)
+    assert len(content) == size
+    return content
 
 
 def digest(content: bytes) -> str:
@@ -400,6 +469,56 @@ def test_staged_bytes_that_are_not_what_was_claimed_record_nothing(
 ) -> None:
     response = Staging(router).record(claims(claimed), sent)
     assert "not what" in refused(response, "invalid_request")
+    assert stored(owned) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("media_type", "content"),
+    [
+        pytest.param(
+            "audio/mp4",
+            movie(track(b"vide", b"avc1")) + b"frames",
+            id="mp4-video-track",
+        ),
+        pytest.param(
+            "audio/mp4",
+            movie(track(), track(b"vide", b"avc1")),
+            id="mp4-video-beside-sound",
+        ),
+        pytest.param(
+            "audio/mp4",
+            movie(track(b"soun", b"avc1")),
+            id="mp4-video-entry-in-a-sound-track",
+        ),
+        pytest.param("audio/mp4", HEADS["audio/mp4"][:24], id="mp4-no-movie"),
+        pytest.param(
+            "audio/ogg",
+            ogg_page(0, 0x06, [42], b"\x80theora" + bytes(35)),
+            id="ogg-theora",
+        ),
+        pytest.param("audio/ogg", HEADS["audio/ogg"], id="ogg-without-an-ending-page"),
+        pytest.param("audio/ogg", b"OggS\x00" + bytes(22), id="ogg-bare-header"),
+    ],
+)
+def test_a_container_not_verified_as_audio_is_recorded_by_neither_route(
+    owned: cap.Served, router: Any, media_type: str, content: bytes
+) -> None:
+    """Each opens with its type's signature, states its true size and digest, and holds
+    video or too little to rule video out."""
+    staging = Staging(router)
+    response = staging.record(claims(content, media_type=media_type), content)
+    assert "not what" in refused(response, "invalid_request")
+    assert len(staging.uploads) == 0
+    inline = claims(
+        content,
+        key="idem-inline",
+        media_type=media_type,
+        content_base64=base64.b64encode(content).decode("ascii"),
+    )
+    answer = router.dispatch(inline)
+    assert isinstance(answer, ErrorResponseEnvelope), answer
+    assert answer.error.code == "invalid_request"
+    assert SECRET not in answer.error.message
     assert stored(owned) == (0, 0, 0)
 
 

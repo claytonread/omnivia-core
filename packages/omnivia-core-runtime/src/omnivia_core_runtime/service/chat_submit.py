@@ -110,7 +110,7 @@ from omnivia_core.contracts.v1 import (
     ERROR_CODE_INVALID_REQUEST,
     EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES,
     EVIDENCE_CAPTURE_MAX_AUDIO_BYTES,
-    evidence_audio_signature_matches,
+    evidence_audio_content_is_admitted,
 )
 from omnivia_core.contracts.v1.generated import (
     ChatCommandInput,
@@ -4972,7 +4972,8 @@ _MAX_ACTIVE_STAGED_ATTACHMENTS: Final = _MAX_REFERENCE_COUNT
 _MAX_ATTACHMENT_BYTES: Final = 25 * 1024 * 1024
 #: Exact media types (the evidence column admits no parameters) a file may have to be
 #: staged. A deny-by-default list: an unlisted type is refused, not guessed at. The audio
-#: types are `evidence.capture`'s own, and are proved against the bytes at staging.
+#: types are `evidence.capture`'s own, and are held to its policy over all their bytes
+#: at staging.
 _ATTACHMENT_MEDIA_TYPES: Final = EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES | {
     "text/plain",
     "text/markdown",
@@ -4982,8 +4983,6 @@ _ATTACHMENT_MEDIA_TYPES: Final = EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES | {
     "image/gif",
     "image/webp",
 }
-#: More of an audio object's opening than its container signature reads.
-_AUDIO_HEAD_BYTES: Final = 64
 
 _ATTACHMENT_UNKNOWN: Final = (
     "the attachment reference does not name a file this workspace holds"
@@ -5127,8 +5126,9 @@ def _stage_attachment(request: _AttachmentCommand, blobs_root: Path) -> ChatComm
     A reference already active for this actor and conversation is a conflict, not a
     silent success, so a caller that lost track learns that. A removed reference stages
     again as the same row (version advances) and only at the revision it was first
-    staged at. The full blob is re-hashed here, once, at admission; later reads only
-    prove the object is still there at its length.
+    staged at. The full blob is re-hashed here, once, at admission, and audio is also
+    held whole to the contract's audio admission policy; later reads only prove the
+    object is still there at its length.
     """
 
     def command(
@@ -5180,27 +5180,25 @@ def _stage_attachment(request: _AttachmentCommand, blobs_root: Path) -> ChatComm
             raise ChatAggregateConflict(_ATTACHMENT_TOO_LARGE)
         if evidence.media_type not in _ATTACHMENT_MEDIA_TYPES:
             raise ChatAggregateConflict(_ATTACHMENT_MEDIA)
-        # Audio is re-hashed by the read of its opening below instead.
+        # Audio is re-hashed by the read of the whole object below instead.
         if attachment_unavailable(evidence, blobs_root, rehash=not audio):
             raise ChatAggregateConflict(_ATTACHMENT_UNAVAILABLE)
         if audio:
-            # `evidence.capture` is not the only writer of evidence, so audio is proved
-            # again here: its recorded checksum names the stored bytes, and those bytes
-            # open as the type recorded for them.
-            head = read_verified_blob_range(
+            # `evidence.capture` is not the only writer of evidence, so audio is held to
+            # its policy again here, over every stored byte: the recorded checksum names
+            # the stored object, and that object is admitted as the recorded type.
+            content = read_verified_blob_range(
                 blobs_root,
                 evidence.blob_content_digest,
                 evidence.content_length_bytes,
                 offset=0,
-                count=_AUDIO_HEAD_BYTES,
+                count=evidence.content_length_bytes,
             )
-            if head is None:
+            if content is None:
                 raise ChatAggregateConflict(_ATTACHMENT_UNAVAILABLE)
             if (
                 evidence.content_checksum != evidence.blob_content_digest
-                or not evidence_audio_signature_matches(
-                    evidence.media_type, head, evidence.content_length_bytes
-                )
+                or not evidence_audio_content_is_admitted(evidence.media_type, content)
             ):
                 raise ChatAggregateConflict(_ATTACHMENT_AUDIO)
         # R151.D7: release this actor's abandoned stages first, so one a crash or a lost

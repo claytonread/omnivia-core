@@ -569,7 +569,7 @@ class EvidenceHandlers:
            carries its own argument.
 
         **The submitted content is inert.** It is decoded, hashed, written to a blob and,
-        when it is text, indexed; audio is only checked for its container signature, by
+        when it is text, indexed; audio is only held to the audio-only subset, by
         the contract decode above, and is never decoded or played. Nothing in this path
         opens a URL, resolves a path from it, evaluates it, or reads a key out of it: the
         only fields consulted are the ones the contract declares, and the source identity

@@ -22,8 +22,12 @@ import base64
 import binascii
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+import zlib
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from functools import partial
 from typing import Final
 
 from omnivia_core.contracts.v1.compatibility import ContractSemanticError
@@ -64,6 +68,7 @@ __all__ = [
     "decode_evidence_capture_input",
     "decode_evidence_search_input",
     "decode_staged_evidence_capture_input",
+    "evidence_audio_content_is_admitted",
     "evidence_audio_signature_matches",
     "validate_evidence_artifact",
     "validate_evidence_capture_input",
@@ -110,8 +115,9 @@ what a search finds."""
 EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES: Final = frozenset(
     {"audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav"}
 )
-"""The audio captures (R151 row 23): opaque bytes, admitted only with the caller's own
-digest and size and a matching container signature. No video type is admitted."""
+"""The audio captures (R151 row 23): bytes never decoded, admitted only with the caller's
+own digest and size and as :func:`evidence_audio_content_is_admitted` allows. No video type
+is admitted."""
 
 EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES: Final = (
     EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES | EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
@@ -715,11 +721,10 @@ def evidence_audio_signature_matches(
     """Whether `head`, the first bytes of a `content_length`-byte object, opens with the
     container signature of `media_type`. False for any media type that is not audio.
 
-    At most the first 27 bytes are read. This proves how the object begins, not that it
-    decodes or plays.
+    At most the first 27 bytes are read. This proves how the object begins, not what the
+    rest of it holds, which :func:`evidence_audio_content_is_admitted` judges over the
+    whole object, and not that it decodes or plays.
     """
-    # ponytail: signature only. An MP4 or Ogg container can also carry video or other
-    # tracks; parse the track list if a consumer must be told there is none.
     if media_type == "audio/wav":
         return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
     if media_type == "audio/ogg":
@@ -756,6 +761,520 @@ def evidence_audio_signature_matches(
         and head[2] & 0xF0 != 0xF0
         and head[2] & 0x0C != 0x0C
     )
+
+
+# --- the admitted MP4 subset ------------------------------------------------------------
+#
+# `audio/mp4` is admitted as a closed subset of ISO base media (ISO/IEC 14496-12 and -14)
+# and QuickTime, drawn from what ffmpeg and Apple's writers lay out for sound. Each box is
+# walked, or left unopened, only where this admits it, and any other box in a walked one
+# refuses the object. Media data, free space and the bodies of unopened boxes are never
+# read, so what a title or a comment says is never judged.
+#
+# ponytail: closed, so a writer's unlisted box or codec refuses its file. Before admitting
+# one, check that a lenient demuxer, ffmpeg for one, reads no further boxes out of it.
+
+
+#: For each walked box (`file` is the object itself), the boxes it leaves unopened. Free
+#: space may stand in any of them.
+_MP4_LEAVES: Final[Mapping[bytes, frozenset[bytes]]] = {
+    container: frozenset(leaves.split())
+    for container, leaves in (
+        (b"file", b"ftyp mdat mfra pdin sidx styp uuid"),
+        (b"moov", b"mvhd iods uuid"),
+        (b"mvex", b"mehd trex"),
+        (b"moof", b"mfhd uuid"),
+        (b"traf", b"tfhd tfdt trun sbgp sgpd subs uuid"),
+        (b"trak", b"tkhd uuid"),
+        (b"edts", b"elst"),
+        (b"mdia", b"mdhd elng"),
+        (b"minf", b"smhd"),
+        (b"dinf", b"dref"),
+        (
+            b"stbl",
+            (
+                b"stts ctts cslg stsc stsz stz2 stco co64 stss stps stsh stdp sdtp"
+                b" sbgp sgpd subs padb"
+            ),
+        ),
+        (b"meta", b"keys"),
+        # An item of an `ilst`. Whatever a demuxer takes the item itself for, it finds
+        # only these inside.
+        (b"item", b"data mean name"),
+    )
+}
+_MP4_FREE_SPACE: Final = (b"free", b"skip")
+#: What `udta` holds unopened besides the `©` text atoms: user data of QuickTime, 3GPP and
+#: of Apple, Microsoft and Samsung recordings.
+_MP4_USER_DATA: Final = frozenset(
+    b"SDLN XMP_ Xtra albm auth chpl clsf cprt date dscp free gnre kywd loci ludt name"
+    b" perf rtng skip smrd smta titl uuid yrrc".split()
+)
+#: What an `ilst` item is named, besides a `©` atom or an index into `keys`: iTunes' own.
+_MP4_ITEMS: Final = frozenset(
+    b"---- aART akID apID atID catg cmID cnID covr cpil cprt desc disk egid flvr geID"
+    b" gnre hdvd keyw ldes ownr pcst pgap plID purd purl rtng sfID shwm soaa soal soar"
+    b" soco sonm sosn stik tmpo trkn tven tves tvnn tvsh tvsn".split()
+) | {b"xid "}
+
+#: The sample entries admitted, MP4 audio and Apple Lossless, each with the box that must
+#: configure its decoder. Every other entry is refused, `enca` (encrypted) among them.
+_MP4_AUDIO_SAMPLE_ENTRIES: Final = {b"mp4a": b"esds", b"alac": b"alac"}
+#: Where an entry's own boxes begin, by its sound description version: QuickTime's
+#: version 1 states 16 bytes more ahead of them.
+_MP4_SOUND_DESCRIPTION_BYTES: Final = {0: 28, 1: 44}
+#: What an entry may hold beside its decoder configuration: bit rate, channel layouts and
+#: Apple's source bit depth.
+_MP4_SAMPLE_ENTRY_LEAVES: Final = frozenset(
+    {b"btrt", b"chan", b"chnl", b"sbtd", *_MP4_FREE_SPACE}
+)
+#: The `objectTypeIndication` values (ISO/IEC 14496-1) an `mp4a` decoder may state: MPEG-4
+#: audio, the three MPEG-2 AAC profiles, and MPEG-2 and MPEG-1 audio.
+_MP4_AUDIO_OBJECT_TYPES: Final = frozenset({0x40, 0x66, 0x67, 0x68, 0x69, 0x6B})
+
+
+def _mp4_boxes(
+    content: bytes, span: tuple[int, int]
+) -> Iterator[tuple[bytes, int, int]]:
+    """Each box directly inside `span`, as its type and where its body starts and ends.
+
+    `ValueError` for a box that does not fit inside `span` or is too small for its own
+    header. A size of zero, "to the end of the file", is honoured only where `span` is the
+    whole object.
+    """
+    offset, end = span
+    whole = span == (0, len(content))
+    while offset < end:
+        header = 8
+        size = int.from_bytes(content[offset : offset + 4], "big")
+        kind = content[offset + 4 : offset + 8]
+        if size == 1:
+            header = 16
+            size = int.from_bytes(content[offset + 8 : offset + 16], "big")
+        elif size == 0 and whole:
+            size = end - offset
+        # This also refuses a header cut short: no size then satisfies both bounds.
+        if not header <= size <= end - offset:
+            raise ValueError("a box does not fit")
+        yield kind, offset + header, offset + size
+        offset += size
+
+
+def _mp4_walk(
+    content: bytes,
+    span: tuple[int, int],
+    container: bytes,
+    opened: Mapping[bytes, Callable[[bytes, tuple[int, int]], object]] | None = None,
+) -> Counter[bytes]:
+    """Walk every box directly inside `span`, the body of a `container`, and count types.
+
+    A box is one of `opened`, whose check runs over its body, or one `container` leaves
+    unopened (:data:`_MP4_LEAVES`) or free space. `ValueError` for any other.
+    """
+    leaves = _MP4_LEAVES[container]
+    seen: Counter[bytes] = Counter()
+    for kind, start, end in _mp4_boxes(content, span):
+        check = None if opened is None else opened.get(kind)
+        if check is not None:
+            check(content, (start, end))
+        elif kind not in leaves and kind not in _MP4_FREE_SPACE:
+            raise ValueError("a box is not admitted here")
+        seen[kind] += 1
+    return seen
+
+
+def _mp4_require_one(seen: Counter[bytes], *kinds: bytes) -> None:
+    if any(seen[kind] != 1 for kind in kinds):
+        raise ValueError("a required box is absent or repeated")
+
+
+def _mp4_empty(content: bytes, span: tuple[int, int]) -> None:
+    """A placeholder box, which a demuxer would read a body of as something else."""
+    if span[0] != span[1]:
+        raise ValueError("a placeholder box is not empty")
+
+
+def _mp4_handler(
+    content: bytes, span: tuple[int, int], admitted: tuple[bytes, ...]
+) -> None:
+    """A `hdlr` naming one of the `admitted` handler types."""
+    start, end = span
+    # Version and flags, a predefined word, the handler type, 12 reserved bytes.
+    if end - start < 24 or content[start] != 0:
+        raise ValueError("a handler is unreadable")
+    if content[start + 8 : start + 12] not in admitted:
+        raise ValueError("a handler is not admitted here")
+
+
+def _mp4_descriptor(content: bytes, span: tuple[int, int], tag: int) -> tuple[int, int]:
+    """The body span of the MPEG-4 descriptor of type `tag` that `span` opens with."""
+    offset, end = span
+    if offset < end and content[offset] == tag:
+        length = 0
+        # The length is up to four bytes of seven bits each, all but the last marked.
+        for at in range(offset + 1, min(offset + 5, end)):
+            length = length << 7 | content[at] & 0x7F
+            if content[at] < 0x80:
+                if length > end - at - 1:
+                    break
+                return at + 1, at + 1 + length
+    raise ValueError("a descriptor is missing or does not fit")
+
+
+def _mp4_audio_decoder(content: bytes, span: tuple[int, int]) -> None:
+    """An `esds`, which configures an `mp4a` entry's decoder, declaring an audio one.
+
+    The entry's type alone does not say: the same descriptor can name a video codec.
+    """
+    start, end = span
+    if content[start : start + 4] != bytes(4):
+        raise ValueError("a decoder configuration is unreadable")
+    stream, stream_end = _mp4_descriptor(content, (start + 4, end), 0x03)
+    # An identifier and flags; any of the upper three flags puts more ahead of the decoder.
+    if stream_end - stream < 3 or content[stream + 2] & 0xE0:
+        raise ValueError("an elementary stream descriptor is not admitted")
+    config, config_end = _mp4_descriptor(content, (stream + 3, stream_end), 0x04)
+    # Object type, stream type (5 is audio), a buffer size and two bit rates.
+    if (
+        config_end - config < 13
+        or content[config] not in _MP4_AUDIO_OBJECT_TYPES
+        or content[config + 1] >> 2 != 0x05
+    ):
+        raise ValueError("the decoder is not an audio decoder")
+
+
+def _mp4_entry_boxes(
+    content: bytes, span: tuple[int, int], kind: bytes
+) -> Iterator[tuple[bytes, int, int]]:
+    """The boxes of a `kind` sample entry, and in place of a QuickTime `wave` those it
+    holds beside the format's name, its `mp4a` placeholder and its empty terminator."""
+    for name, start, end in _mp4_boxes(content, span):
+        if name != b"wave":
+            yield name, start, end
+            continue
+        for nested, inner, inner_end in _mp4_boxes(content, (start, end)):
+            body = content[inner:inner_end]
+            if (nested, body) not in (
+                (b"frma", kind),
+                (b"mp4a", bytes(4)),
+                (bytes(4), b""),
+            ):
+                yield nested, inner, inner_end
+
+
+def _mp4_sample_entry(content: bytes, kind: bytes, span: tuple[int, int]) -> None:
+    """A sample entry of an admitted audio type, with exactly one decoder configuration."""
+    start, end = span
+    configuration = _MP4_AUDIO_SAMPLE_ENTRIES.get(kind)
+    fixed = _MP4_SOUND_DESCRIPTION_BYTES.get(
+        int.from_bytes(content[start + 8 : start + 10], "big")
+    )
+    if configuration is None or fixed is None or end - start < fixed:
+        raise ValueError("a sample entry is not an admitted audio entry")
+    configurations = 0
+    for name, inner, inner_end in _mp4_entry_boxes(content, (start + fixed, end), kind):
+        if name == configuration:
+            if name == b"esds":
+                _mp4_audio_decoder(content, (inner, inner_end))
+            configurations += 1
+        elif name not in _MP4_SAMPLE_ENTRY_LEAVES:
+            raise ValueError("a box is not admitted in a sample entry")
+    if configurations != 1:
+        raise ValueError("a decoder configuration is absent or repeated")
+
+
+def _mp4_sample_descriptions(content: bytes, span: tuple[int, int]) -> None:
+    """An `stsd`: at least one sample entry, exactly as many as it states and filling it,
+    each of them audio."""
+    offset, end = span
+    # Version and flags, then the number of entries.
+    if end - offset < 8 or content[offset : offset + 4] != bytes(4):
+        raise ValueError("a sample description is unreadable")
+    entries = int.from_bytes(content[offset + 4 : offset + 8], "big")
+    offset += 8
+    if entries < 1:
+        raise ValueError("a sample description describes nothing")
+    for _ in range(entries):
+        # An entry states a 32-bit size: ffmpeg reads no other form here.
+        size = int.from_bytes(content[offset : offset + 4], "big")
+        if not 8 <= size <= end - offset:
+            raise ValueError("a sample entry does not fit")
+        kind = content[offset + 4 : offset + 8]
+        _mp4_sample_entry(content, kind, (offset + 8, offset + size))
+        offset += size
+    if offset != end:
+        raise ValueError("a sample description holds more than its entries")
+
+
+def _mp4_sample_table(content: bytes, span: tuple[int, int]) -> None:
+    seen = _mp4_walk(content, span, b"stbl", {b"stsd": _mp4_sample_descriptions})
+    _mp4_require_one(seen, b"stsd")
+
+
+def _mp4_media_information(content: bytes, span: tuple[int, int]) -> None:
+    seen = _mp4_walk(
+        content,
+        span,
+        b"minf",
+        {
+            # QuickTime states where the media data is with a handler of its own.
+            b"hdlr": partial(_mp4_handler, admitted=(b"url ", b"alis")),
+            b"dinf": partial(_mp4_walk, container=b"dinf"),
+            b"stbl": _mp4_sample_table,
+        },
+    )
+    _mp4_require_one(seen, b"stbl")
+
+
+def _mp4_media(content: bytes, span: tuple[int, int]) -> None:
+    """A track's `mdia`: one sound handler and one `minf`."""
+    seen = _mp4_walk(
+        content,
+        span,
+        b"mdia",
+        {
+            b"hdlr": partial(_mp4_handler, admitted=(b"soun",)),
+            b"minf": _mp4_media_information,
+        },
+    )
+    _mp4_require_one(seen, b"hdlr", b"minf")
+
+
+def _mp4_item_list(content: bytes, span: tuple[int, int]) -> None:
+    for kind, start, end in _mp4_boxes(content, span):
+        if kind in _MP4_FREE_SPACE:
+            continue
+        # An index into `keys` is a small number; every other item is a known name.
+        if not (kind in _MP4_ITEMS or kind[:1] == b"\xa9" or kind[:2] == bytes(2)):
+            raise ValueError("a metadata item is not admitted")
+        _mp4_walk(content, (start, end), b"item")
+
+
+def _mp4_metadata(content: bytes, span: tuple[int, int]) -> None:
+    """A `meta` of item metadata, as ISO writes it (a full box) or QuickTime (a plain one)."""
+    start, end = span
+    if content[start : start + 4] == bytes(4):
+        start += 4
+    # Its handler comes first: ffmpeg searches a `meta` for one and reads boxes from there.
+    if content[start + 4 : start + 8] != b"hdlr":
+        raise ValueError("metadata does not open with its handler")
+    seen = _mp4_walk(
+        content,
+        (start, end),
+        b"meta",
+        {
+            b"hdlr": partial(_mp4_handler, admitted=(b"mdir", b"mdta")),
+            b"ilst": _mp4_item_list,
+        },
+    )
+    _mp4_require_one(seen, b"hdlr")
+
+
+def _mp4_user_data(content: bytes, span: tuple[int, int]) -> None:
+    for kind, start, end in _mp4_boxes(content, span):
+        if kind == b"meta":
+            _mp4_metadata(content, (start, end))
+        elif not (kind in _MP4_USER_DATA or kind[:1] == b"\xa9"):
+            raise ValueError("a user data box is not admitted")
+
+
+def _mp4_track(content: bytes, span: tuple[int, int]) -> None:
+    seen = _mp4_walk(
+        content,
+        span,
+        b"trak",
+        {
+            b"mdia": _mp4_media,
+            b"edts": partial(_mp4_walk, container=b"edts"),
+            b"udta": _mp4_user_data,
+            b"meta": _mp4_metadata,
+        },
+    )
+    _mp4_require_one(seen, b"mdia")
+
+
+def _mp4_movie(content: bytes, span: tuple[int, int]) -> None:
+    seen = _mp4_walk(
+        content,
+        span,
+        b"moov",
+        {
+            b"trak": _mp4_track,
+            b"mvex": partial(_mp4_walk, container=b"mvex"),
+            b"udta": _mp4_user_data,
+            b"meta": _mp4_metadata,
+        },
+    )
+    if not seen[b"trak"]:
+        raise ValueError("a movie holds no track")
+
+
+def _mp4_tracks_are_all_sound(content: bytes) -> bool:
+    """Whether `content` is the admitted MP4 subset: one `ftyp` and one `moov` of at least
+    one track; every track with one `mdia`, `hdlr` (of type `soun`), `minf`, `stbl` and
+    `stsd`; every sample entry admitted audio (:data:`_MP4_AUDIO_SAMPLE_ENTRIES`); and no
+    box, there or in a movie fragment or metadata, that the subset does not admit.
+
+    One pass over the box tree, which is no deeper than the subset itself.
+    """
+    fragment = partial(
+        _mp4_walk,
+        container=b"moof",
+        opened={b"traf": partial(_mp4_walk, container=b"traf")},
+    )
+    try:
+        seen = _mp4_walk(
+            content,
+            (0, len(content)),
+            b"file",
+            {b"moov": _mp4_movie, b"moof": fragment, b"wide": _mp4_empty},
+        )
+        _mp4_require_one(seen, b"ftyp", b"moov")
+    except ValueError:
+        return False
+    return True
+
+
+#: The identification packet of each audio codec admitted in Ogg, as how it opens and the
+#: least it holds: Opus (RFC 7845), Vorbis, Speex, and the FLAC-to-Ogg mapping 1.x.
+_OGG_AUDIO_IDENTIFICATION: Final = re.compile(
+    rb"OpusHead.{11}|\x01vorbis.{23}|Speex   .{72}|\x7fFLAC\x01.{3}fLaC.{38}",
+    re.DOTALL,
+)
+#: As much of a first packet as is kept: what the longest of those needs.
+_OGG_IDENTIFICATION_BYTES: Final = 80
+# ponytail: bounds the state a hostile object can make this hold. Raise it if a recording
+# chained or multiplexed from more logical streams must be admitted.
+_OGG_MAX_STREAMS: Final = 256
+#: Each byte value with its bits in reverse order.
+_REVERSED_BITS: Final = bytes(int(f"{value:08b}"[::-1], 2) for value in range(256))
+
+
+@dataclass(slots=True)
+class _OggStream:
+    """What is carried from one page of a logical stream to its next."""
+
+    sequence: int
+    #: The opening of the first packet, until it is complete and recognised.
+    identification: bytearray | None
+    #: The last page left a packet to be continued.
+    unfinished: bool = False
+    ended: bool = False
+
+
+def _ogg_page_checksum(page: bytes) -> int:
+    """The checksum `page` should state, its own checksum field taken as zero (RFC 3533).
+
+    Ogg runs the CRC-32 polynomial 0x04C11DB7 unreflected from zero; `zlib.crc32` runs its
+    reflection. So zlib is given each byte bit-reversed over a zero register, and the
+    register it ends with is reversed back.
+    """
+    reflected = (page[:22] + bytes(4) + page[26:]).translate(_REVERSED_BITS)
+    register = zlib.crc32(reflected, 0xFFFFFFFF) ^ 0xFFFFFFFF
+    return int.from_bytes(
+        register.to_bytes(4, "little").translate(_REVERSED_BITS), "big"
+    )
+
+
+def _ogg_streams_are_all_audio(content: bytes) -> bool:
+    """Whether `content` is whole Ogg pages from end to end, and every logical stream in
+    them opens with a recognised audio codec's identification packet and ends with an
+    end-of-stream page: a stored recording is a complete object, never a live stream.
+
+    Streams may be multiplexed or chained. False for a page cut short or failing its
+    checksum (a player would skip it and look for pages inside it); a stream begun twice,
+    or among the data pages of streams still open; a page of a stream not begun or already
+    ended; a packet continued wrongly or left unfinished at its stream's end; and a stream
+    with no end-of-stream page, as one cut between two pages has. Only first packets are
+    read.
+    """
+    streams: dict[int, _OggStream] = {}
+    live = 0
+    beginning = True
+    offset = 0
+    while offset < len(content):
+        header = content[offset : offset + 27]
+        if len(header) < 27 or header[:5] != b"OggS\x00" or header[5] > 0x07:
+            return False
+        flags, segments = header[5], header[26]
+        body = offset + 27 + segments
+        lacing = content[offset + 27 : body]
+        end = body + sum(lacing)
+        if len(lacing) < segments or end > len(content):
+            return False
+        if _ogg_page_checksum(content[offset:end]) != int.from_bytes(
+            header[22:26], "little"
+        ):
+            return False
+        serial = int.from_bytes(header[14:18], "little")
+        sequence = int.from_bytes(header[18:22], "little")
+        stream = streams.get(serial)
+        if flags & 0x02:  # beginning of stream
+            # A new group may begin only once every stream before it has ended.
+            beginning = beginning or not live
+            if stream is not None or not beginning or not lacing:
+                return False
+            if len(streams) == _OGG_MAX_STREAMS:
+                return False
+            stream = streams[serial] = _OggStream(sequence, bytearray())
+            live += 1
+        else:
+            beginning = False
+            if stream is None or stream.ended:
+                return False
+            # A page missing from within the first packet would leave it unproved.
+            if stream.identification is not None and sequence != stream.sequence + 1:
+                return False
+        if bool(flags & 0x01) != stream.unfinished:  # continued packet
+            return False
+        if stream.identification is not None:
+            size, complete = 0, False
+            for value in lacing:
+                size += value
+                if value < 255:
+                    complete = True
+                    break
+            room = _OGG_IDENTIFICATION_BYTES - len(stream.identification)
+            stream.identification += content[body : body + min(size, room)]
+            if complete:
+                if not _OGG_AUDIO_IDENTIFICATION.match(stream.identification):
+                    return False
+                stream.identification = None
+        if lacing:
+            stream.unfinished = lacing[-1] == 255
+        if flags & 0x04:  # end of stream
+            if stream.unfinished:
+                return False
+            stream.ended = True
+            live -= 1
+        stream.sequence = sequence
+        offset = end
+    # An ending page leaves no packet unfinished, so this is all that is left to ask.
+    return bool(streams) and not live
+
+
+def evidence_audio_content_is_admitted(media_type: str, content: bytes) -> bool:
+    """Whether the whole object `content` is admitted as `media_type` audio (R151 row 23):
+    the one policy that both capture routes and chat's `StageAttachment` apply.
+
+    Every type must open with its signature (:func:`evidence_audio_signature_matches`).
+    `audio/mp4` and `audio/ogg` can carry other tracks, so those two are also walked from
+    end to end: an MP4 must be the subset whose every track is a sound track of admitted
+    audio (:func:`_mp4_tracks_are_all_sound`), and an Ogg whole pages whose every logical
+    stream is a recognised audio codec and reaches its end
+    (:func:`_ogg_streams_are_all_audio`). MPEG audio and WAV are held to the signature
+    alone. Nothing is decoded, so this does not prove that anything plays. False for any
+    media type not audio.
+    """
+    _require_str(media_type, "media_type")
+    _require_type(content, bytes, "content")
+    if not evidence_audio_signature_matches(media_type, content, len(content)):
+        return False
+    if media_type == "audio/mp4":
+        return _mp4_tracks_are_all_sound(content)
+    if media_type == "audio/ogg":
+        return _ogg_streams_are_all_audio(content)
+    return True
 
 
 def _decode_evidence_capture_content(input_: EvidenceCaptureInput) -> bytes:
@@ -832,7 +1351,7 @@ def _decode_evidence_capture_content(input_: EvidenceCaptureInput) -> bytes:
 def _validate_evidence_capture_claims(
     input_: EvidenceCaptureInput, media_type: str, content: bytes
 ) -> None:
-    """Check the caller's own claims about `content`, and an audio capture's signature.
+    """Check the caller's own claims about `content`, and that audio content is admitted.
 
     Audio must state both `content_length_bytes` and `content_checksum`; a capture of any
     media type that states either must state it truthfully. They are only ever checked:
@@ -858,11 +1377,9 @@ def _validate_evidence_capture_claims(
         raise ContractSemanticError(
             "content_checksum is not the lowercase sha256: digest of the decoded content"
         )
-    if audio and not evidence_audio_signature_matches(
-        media_type, content, len(content)
-    ):
+    if audio and not evidence_audio_content_is_admitted(media_type, content):
         raise ContractSemanticError(
-            f"content does not open with the {media_type} container signature"
+            f"content is not a verified audio-only {media_type} container"
         )
 
 
@@ -872,9 +1389,9 @@ def validate_evidence_capture_input(input_: object) -> None:
     to the exact allowlist (:data:`EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES`), exactly one of
     `text`/`content_base64` present and decodable to 1..1,048,576 bytes -- valid UTF-8 for
     text media (:func:`_decode_evidence_capture_content`) -- any stated size and digest
-    true, audio additionally stating both and opening with its container signature
-    (:func:`_validate_evidence_capture_claims`), and -- when both are present --
-    `event_at` not later than `observed_at`.
+    true, audio additionally stating both and being admitted audio of its type over all
+    its bytes (:func:`evidence_audio_content_is_admitted`), and -- when both are present
+    -- `event_at` not later than `observed_at`.
     """
     _require_type(input_, EvidenceCaptureInput, "input_")
     assert isinstance(input_, EvidenceCaptureInput)
@@ -989,7 +1506,7 @@ def validate_staged_evidence_capture_content(
     input_: EvidenceCaptureInput, content: bytes
 ) -> None:
     """Raise unless `content` is exactly what a staged capture's claims describe: the
-    stated length and digest, and the media type's container signature."""
+    stated length and digest, and admitted audio of the media type."""
     _validate_evidence_capture_claims(input_, input_.media_type, content)
 
 

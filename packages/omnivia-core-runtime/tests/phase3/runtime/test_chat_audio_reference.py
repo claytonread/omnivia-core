@@ -41,19 +41,14 @@ MIB = 1024 * 1024
 EVIDENCE = "omnivia_evidence_artifacts"
 _FILL = bytes((index * 31 + 7) % 256 for index in range(2000))
 
-#: One synthetic object per admitted type: its container signature, then filler.
+#: One synthetic object per admitted type, each verifying as it: filler is its media.
 AUDIO = {
     # RIFF/WAVE and the start of a `fmt ` chunk.
     "audio/wav": b"RIFF" + (2012).to_bytes(4, "little") + b"WAVEfmt " + _FILL,
-    # A first Ogg page header: version 0, beginning of stream, one segment.
-    "audio/ogg": b"OggS\x00\x02"
-    + bytes(8)
-    + b"\x01\x00\x00\x00"
-    + bytes(8)
-    + b"\x01\x1e"
-    + _FILL,
-    # A 24-byte `ftyp` box.
-    "audio/mp4": (24).to_bytes(4, "big") + b"ftypM4A \x00\x00\x00\x00M4A mp42" + _FILL,
+    # One Opus stream in whole pages.
+    "audio/ogg": staged.audio(2028, "audio/ogg"),
+    # A 24-byte `ftyp` box, a movie of one sound track, then media data to the end.
+    "audio/mp4": staged.HEADS["audio/mp4"] + _FILL,
     # An ID3v2.4 tag of ten bytes, then a Layer III frame header.
     "audio/mpeg": b"ID3\x04\x00\x00\x00\x00\x00\x0a"
     + bytes(10)
@@ -171,7 +166,7 @@ def test_captured_audio_stages_resolves_and_reads_back_in_ranges(
         assert len(piece) == min(700, len(content) - offset)
         pieces.append(piece)
         offset += len(piece)
-    assert len(pieces) == 3 and b"".join(pieces) == content
+    assert len(pieces) >= 3 and b"".join(pieces) == content
     assert (
         ref._bytes(ref._read(svc, reference, revision, len(content) - 1, 700))
         == content[-1:]
@@ -278,6 +273,18 @@ def test_staging_refuses_audio_that_does_not_match_its_record(
         pytest.param("audio/aac", {}, False, id="unlisted-audio"),
         pytest.param("audio/mp4", {"publish": False}, False, id="no-bytes"),
         pytest.param("audio/mp4", {}, True, id="substituted-bytes"),
+        pytest.param(
+            "audio/mp4",
+            {"declared_length": len(AUDIO["audio/mp4"]) - 1},
+            False,
+            id="recorded-length-short",
+        ),
+        pytest.param(
+            "audio/mp4",
+            {"declared_length": len(AUDIO["audio/mp4"]) + 1},
+            False,
+            id="recorded-length-long",
+        ),
     ],
 )
 def test_staging_refuses_unusable_audio(
@@ -291,6 +298,78 @@ def test_staging_refuses_unusable_audio(
         )
     _refused(att._stage(svc, "audio-bad"), "conflict")
     assert att._row(svc, "audio-bad") is None
+
+
+def _theora(sequence: int, flags: int, serial: int) -> bytes:
+    identification = b"\x80theora" + bytes(35)
+    return staged.ogg_page(sequence, flags, [42], identification, serial=serial)
+
+
+_OPUS_BEGINS = staged.HEADS["audio/ogg"]
+_OPUS_ENDS = staged.ogg_page(1, 0x04, [1], b"a")
+
+
+@pytest.mark.parametrize(
+    ("media_type", "content"),
+    [
+        pytest.param(
+            "audio/mp4",
+            staged.movie(staged.track(b"vide", b"avc1")) + _FILL,
+            id="mp4-video-only",
+        ),
+        pytest.param(
+            "audio/mp4",
+            staged.movie(staged.track(), staged.track(b"vide", b"avc1")) + _FILL,
+            id="mp4-audio-and-video",
+        ),
+        pytest.param(
+            "audio/mp4",
+            staged.movie(staged.track(b"soun", b"avc1")) + _FILL,
+            id="mp4-video-entry-in-a-sound-track",
+        ),
+        pytest.param(
+            "audio/mp4",
+            staged.movie(staged.track(b"soun", b"enca")) + _FILL,
+            id="mp4-encrypted-entry",
+        ),
+        pytest.param(
+            "audio/mp4",
+            staged.movie(staged.track(b"soun", b"zzzz")) + _FILL,
+            id="mp4-unknown-entry",
+        ),
+        pytest.param(
+            "audio/mp4", staged.HEADS["audio/mp4"][:24], id="mp4-without-a-movie"
+        ),
+        pytest.param("audio/ogg", _theora(0, 0x06, 1), id="ogg-video-only"),
+        pytest.param(
+            "audio/ogg",
+            _OPUS_BEGINS + _theora(0, 0x02, 2) + _OPUS_ENDS + _theora(1, 0x04, 2),
+            id="ogg-audio-and-video",
+        ),
+        pytest.param("audio/ogg", _OPUS_BEGINS, id="ogg-without-an-ending-page"),
+        pytest.param(
+            "audio/ogg",
+            # Cut between two whole pages: every page left is true to its checksum.
+            staged.audio(150_000, "audio/ogg").rpartition(b"OggS")[0],
+            id="ogg-cut-between-pages",
+        ),
+    ],
+)
+def test_staging_refuses_audio_another_writer_recorded_that_capture_refuses(
+    svc: Any, router: Any, media_type: str, content: bytes
+) -> None:
+    """Each opens as its type does, so only the whole-object policy tells it apart."""
+    assert evidence_audio_signature_matches(media_type, content, len(content))
+    before = _stored(svc)
+    captured = _capture(router, media_type, content)
+    assert isinstance(captured, ErrorResponseEnvelope), captured
+    assert (captured.error.code, _stored(svc)) == ("invalid_request", before)
+    _seed_file(svc, "audio-foreign", content, media_type=media_type)
+    counts = _counts(svc)
+    response = att._stage(svc, "audio-foreign")
+    _refused(response, "conflict")
+    assert response.error.message == chat_submit._ATTACHMENT_AUDIO
+    assert _counts(svc) == counts and att._row(svc, "audio-foreign") is None
 
 
 # --- the staging size bounds, per media type --------------------------------------------
@@ -312,7 +391,12 @@ def test_staging_admits_audio_to_32_mib_and_other_files_to_25_mib(
 
     One object of `size` per case, padded in a single allocation.
     """
-    content = AUDIO.get(media_type, b"%PDF-1.7\n").ljust(size, b"\0")
+    content = (
+        # An Ogg stream cannot be padded: its object is whole pages to the ending one.
+        staged.audio(size, media_type)
+        if media_type == "audio/ogg"
+        else AUDIO.get(media_type, b"%PDF-1.7\n").ljust(size, b"\0")
+    )
     _seed_file(svc, "file-bound", content, media_type=media_type)
     del content
     before = _counts(svc)

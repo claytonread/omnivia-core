@@ -8364,7 +8364,13 @@ class EvidenceCaptureInput:
     or storage option. Carries exactly one of `text`/`content_base64`; enforcing that
     exclusivity, the strict base64 decode, the UTF-8 requirement on text media, the 1048576
     decoded-byte bound on either content form, audio included, the stated length and digest
-    and the audio container signature is a semantic-validation concern, not a wire-shape one.
+    and the admission of audio is a semantic-validation concern, not a wire-shape one. Only a
+    strict, supported audio-only container subset is admitted: every MP4 track has the `soun`
+    handler and only supported audio sample entries (`mp4a` declaring an MPEG audio decoder,
+    or `alac`), every Ogg logical stream identifies a supported audio codec (Opus, Vorbis,
+    Speex or FLAC) and reaches its end-of-stream page, and MP3 and WAV are checked by their
+    signature. Video-bearing and unknown MP4 and Ogg structures are refused here; nothing is
+    decoded, so decoder compatibility is still proven later by the authorised local player.
     Audio is never accepted from a command-line argument. The installation-local staged audio
     route, which is not part of this contract, states an audio capture's claims without
     `text` or `content_base64` and carries its bytes outside the request document.

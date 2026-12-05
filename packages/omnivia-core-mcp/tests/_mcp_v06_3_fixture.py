@@ -261,12 +261,48 @@ STAGED_SOURCE: dict[str, object] = {
     "media_type": "application/zip",
 }
 
+
+def _box(kind: bytes, body: bytes) -> bytes:
+    return (8 + len(body)).to_bytes(4, "big") + kind + body
+
+
+#: An `mp4a` sample entry (reserved bytes, a data reference, a sound description) whose
+#: `esds` declares an MPEG-4 audio decoder.
+_MP4A_ENTRY = _box(
+    b"mp4a",
+    bytes(6)
+    + b"\x00\x01"
+    + bytes(8)
+    + b"\x00\x02\x00\x10"
+    + bytes(4)
+    + b"\xac\x44\x00\x00"
+    + _box(
+        b"esds", bytes(4) + b"\x03\x12" + bytes(3) + b"\x04\x0d\x40\x15" + bytes(11)
+    ),
+)
+_SOUND_TRACK = _box(
+    b"mdia",
+    _box(b"hdlr", bytes(8) + b"soun" + bytes(12))
+    + _box(
+        b"minf",
+        _box(b"stbl", _box(b"stsd", bytes(4) + b"\x00\x00\x00\x01" + _MP4A_ENTRY)),
+    ),
+)
+
 #: The four audio types `evidence.capture` admits from trusted service-level callers,
-#: each as the least content its container signature accepts.
+#: each as about the least content the contract verifies as that type.
 AUDIO_OPENINGS: dict[str, bytes] = {
     "audio/mpeg": b"\xff\xfb\x90\x00",
-    "audio/mp4": b"\x00\x00\x00\x10ftypM4A \x00\x00\x00\x00",
-    "audio/ogg": b"OggS\x00" + bytes(22),
+    # A file type box, then a movie of one sound track.
+    "audio/mp4": _box(b"ftyp", b"M4A \x00\x00\x00\x00")
+    + _box(b"moov", _box(b"trak", _SOUND_TRACK)),
+    # One page, with its checksum, holding all of an Opus stream's identification packet.
+    "audio/ogg": b"OggS\x00\x06"
+    + bytes(8)
+    + b"\x01\x00\x00\x00"
+    + bytes(4)
+    + b"\xf0\xb1\xb2\xbd\x01\x13OpusHead\x01\x01"
+    + bytes(9),
     "audio/wav": b"RIFF\x04\x00\x00\x00WAVE",
 }
 
