@@ -640,6 +640,10 @@
 #     produce, so it fails closed; the protocol and contract versions do not
 #     move. Nine governed fixtures accompany it (four valid, five invalid):
 #     counts 288 -> 297 (valid 110 -> 114, invalid 178 -> 183), tree 289 -> 298.
+#   queries.schema.json#/$defs/ReferenceReadQuery `length` -- R151 row 23,
+#     description only: StageAttachment's size bound is per media type, 32 MiB
+#     for the four audio types (`evidence.capture`'s staged-recording ceiling)
+#     and still 25 MiB for every other type. Nothing moves.
 # The first five are additive-compatible under CHAT-RUNTIME-CONTRACT-V1-
 # COMPATIBILITY-AND-MIGRATION.md §3, as is the sixth above; the F2b carrier
 # rename, the three bridge protocol changes and the two D07 protocol changes are
@@ -744,7 +748,7 @@ DIRECTION_CONTENT_MAX_UTF8_BYTES = 16384
 #: or extra file under ``contracts/chat/v1`` changes this digest and fails
 #: ``--check`` closed. Repinned deliberately, never to make a check pass.
 EXPECTED_RESOURCE_INVENTORY_DIGEST = (
-    "bc2a522aee872184240ffd63e3237e74c02b01a5499b063dfe77bc51ac4d6cee"
+    "d286a65b3a9a907c914d9c355a29ac25d54fd6145cb4e8448731f4aeb9314d81"
 )
 
 

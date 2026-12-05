@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 import test_application_audit_idempotency_migration as m1
+import test_chat_attachment_lifecycle as d7
 import test_chat_attachment_submission as sub
 import test_chat_attachments as att
 import test_chat_document_reference as ref
@@ -275,12 +276,6 @@ def test_staging_refuses_audio_that_does_not_match_its_record(
     [
         pytest.param("video/mp4", {}, False, id="video"),
         pytest.param("audio/aac", {}, False, id="unlisted-audio"),
-        pytest.param(
-            "audio/mp4",
-            {"declared_length": 25 * MIB + 1},
-            False,
-            id="over-the-stage-bound",
-        ),
         pytest.param("audio/mp4", {"publish": False}, False, id="no-bytes"),
         pytest.param("audio/mp4", {}, True, id="substituted-bytes"),
     ],
@@ -296,6 +291,109 @@ def test_staging_refuses_unusable_audio(
         )
     _refused(att._stage(svc, "audio-bad"), "conflict")
     assert att._row(svc, "audio-bad") is None
+
+
+# --- the staging size bounds, per media type --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("media_type", "size", "admitted"),
+    [
+        *((media_type, 32 * MIB, True) for media_type in sorted(AUDIO)),
+        *((media_type, 32 * MIB + 1, False) for media_type in sorted(AUDIO)),
+        ("application/pdf", 25 * MIB, True),
+        ("application/pdf", 25 * MIB + 1, False),
+    ],
+)
+def test_staging_admits_audio_to_32_mib_and_other_files_to_25_mib(
+    svc: Any, media_type: str, size: int, admitted: bool
+) -> None:
+    """The bytes are real and published, so past a bound only the size refuses them.
+
+    One object of `size` per case, padded in a single allocation.
+    """
+    content = AUDIO.get(media_type, b"%PDF-1.7\n").ljust(size, b"\0")
+    _seed_file(svc, "file-bound", content, media_type=media_type)
+    del content
+    before = _counts(svc)
+    response = att._stage(svc, "file-bound")
+    if admitted:
+        assert isinstance(response, SuccessResponseEnvelope), response
+        assert att._written(before, _counts(svc)) == {att.STAGED: 1}
+    else:
+        _refused(response, "conflict")
+        assert response.error.message == chat_submit._ATTACHMENT_TOO_LARGE
+        assert _counts(svc) == before and att._row(svc, "file-bound") is None
+
+
+def test_a_32_mib_recording_keeps_its_staged_facts_across_a_reopen(
+    tmp_path: Path,
+) -> None:
+    """The whole route at the bound: staged capture, `StageAttachment`, both reads."""
+    path = tmp_path / "r151-audio-bound.sqlite"
+    s0.materialise_phase0_baseline(path)
+    m1.bootstrap_and_migrate(path)
+    holder = m1.take_ownership(path)
+    try:
+        gb05._seed_restart_workspace(holder)
+        service = att._service(holder)
+        content = AUDIO["audio/wav"].ljust(32 * MIB, b"\0")
+        revision = att._digest(content)
+        request = cap.capture_request(
+            request_id="req-bound",
+            key="audio-bound",
+            workspace_id=WORKSPACE_ID,
+            source_native_id="recording-bound",
+            media_type="audio/wav",
+            text=None,
+            content_length_bytes=len(content),
+            content_checksum=revision,
+        )
+        router = cap.build_dispatcher(
+            service, principal=PRINCIPAL, workspace_id=WORKSPACE_ID
+        )
+        held = cap.captured(staged.Staging(router).record(request, content)).evidence_id
+        del content
+        response = att._stage(
+            service,
+            held,
+            command_id="cmd-stage-bound",
+            displayName="/home/me/Team call.wav",
+        )
+        assert isinstance(response, SuccessResponseEnvelope), response
+    finally:
+        holder.connection.close()
+
+    reopened = m1.take_ownership(path)
+    try:
+        service = att._service(reopened)
+        row = att._row(service, held)
+        assert row is not None and row.display_name == "Team call.wav"
+        # The list's closed summary has no name member: only an authorised resolve
+        # returns the stored name (R151.D13).
+        assert d7._listed(service)["attachments"] == [
+            d7._summary(
+                held,
+                revision,
+                "active",
+                "available",
+                mediaType="audio/wav",
+                sizeBytes=32 * MIB,
+            )
+        ]
+        assert ref._resolved(service, held, revision) == {
+            "revalidation": {
+                "kind": "attachment",
+                "referenceId": held,
+                "outcome": "valid",
+                "sourceRevision": revision,
+            },
+            "mediaType": "audio/wav",
+            "sizeBytes": 32 * MIB,
+            "displayName": "Team call.wav",
+        }
+    finally:
+        reopened.connection.close()
 
 
 # --- the `media.asset` part a submit writes beside audio --------------------------------

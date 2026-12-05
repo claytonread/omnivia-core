@@ -109,6 +109,7 @@ from omnivia_core.chat_contract.v1 import (
 from omnivia_core.contracts.v1 import (
     ERROR_CODE_INVALID_REQUEST,
     EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES,
+    EVIDENCE_CAPTURE_MAX_AUDIO_BYTES,
     evidence_audio_signature_matches,
 )
 from omnivia_core.contracts.v1.generated import (
@@ -4964,8 +4965,10 @@ _MAX_SOURCE_REVISION: Final = 128
 #: The active staged attachments one actor holds in one conversation, which is
 #: `SaveDraftRequest.attachmentReferences.maxItems` so a full stage can always be saved.
 _MAX_ACTIVE_STAGED_ATTACHMENTS: Final = _MAX_REFERENCE_COUNT
-#: This slice's own bound, not a contract one: the largest file it stages, in bytes. A
-#: later slice that knows the provider's limits may move it.
+#: This slice's own bound, not a contract one: the largest file it stages that is not
+#: audio, in bytes. A later slice that knows the provider's limits may move it. Audio's
+#: bound is the contract's staged-recording ceiling, `EVIDENCE_CAPTURE_MAX_AUDIO_BYTES`
+#: (R151 row 23), so a recording Core captures can also be staged.
 _MAX_ATTACHMENT_BYTES: Final = 25 * 1024 * 1024
 #: Exact media types (the evidence column admits no parameters) a file may have to be
 #: staged. A deny-by-default list: an unlisted type is refused, not guessed at. The audio
@@ -5170,11 +5173,13 @@ def _stage_attachment(request: _AttachmentCommand, blobs_root: Path) -> ChatComm
         result_ref = f"{_ATTACHMENT_RESULT_REF_PREFIX}{request.attachment_reference_id}@{revision}"
         if len(revision) > _MAX_SOURCE_REVISION or len(result_ref) > _MAX_RESULT_REF:
             raise ChatAggregateConflict(_ATTACHMENT_REVISION_UNSTATABLE)
-        if evidence.content_length_bytes > _MAX_ATTACHMENT_BYTES:
+        audio = evidence.media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+        if evidence.content_length_bytes > (
+            EVIDENCE_CAPTURE_MAX_AUDIO_BYTES if audio else _MAX_ATTACHMENT_BYTES
+        ):
             raise ChatAggregateConflict(_ATTACHMENT_TOO_LARGE)
         if evidence.media_type not in _ATTACHMENT_MEDIA_TYPES:
             raise ChatAggregateConflict(_ATTACHMENT_MEDIA)
-        audio = evidence.media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
         # Audio is re-hashed by the read of its opening below instead.
         if attachment_unavailable(evidence, blobs_root, rehash=not audio):
             raise ChatAggregateConflict(_ATTACHMENT_UNAVAILABLE)
