@@ -1,7 +1,8 @@
 """R151 row 23: governed audio custody on the capture, staging and reference route.
 
 Synthetic bytes in a scratch workspace: capture over `evidence.capture`, stage with
-`StageAttachment`, then the F1 resolve and range reads. Nothing here plays anything.
+`StageAttachment`, then the F1 resolve and range reads, and the `media.asset` part
+`SubmitMessage` writes beside the audio attachment. Nothing here plays anything.
 """
 
 # ruff: noqa: F811
@@ -9,19 +10,24 @@ Synthetic bytes in a scratch workspace: capture over `evidence.capture`, stage w
 from __future__ import annotations
 
 import base64
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
+import test_application_audit_idempotency_migration as m1
 import test_chat_attachment_submission as sub
 import test_chat_attachments as att
 import test_chat_document_reference as ref
+import test_chat_offline_queue as gb05
 import test_evidence_capture_vertical as cap
+import test_v06_5_s0_mutation_foundation as s0
 from omnivia_core_runtime.service import chat_submit
-from omnivia_core_runtime.storage import chat_attachments
+from omnivia_core_runtime.storage import chat, chat_attachments
 from omnivia_core_runtime.workspace.blob_publication import blob_path
 from test_chat_attachments import _refused, _seed_file
 from test_chat_offline_queue import owned, seeded  # noqa: F401  (pytest fixtures)
-from test_chat_submit_message_resolver import PRINCIPAL, WORKSPACE_ID
+from test_chat_submit_message_resolver import PRINCIPAL, WORKSPACE_ID, _counts
 
 from omnivia_core.contracts.v1 import (
     ErrorResponseEnvelope,
@@ -289,6 +295,183 @@ def test_staging_refuses_unusable_audio(
         )
     _refused(att._stage(svc, "audio-bad"), "conflict")
     assert att._row(svc, "audio-bad") is None
+
+
+# --- the `media.asset` part a submit writes beside audio --------------------------------
+
+
+def _asset(revision: str, media_type: str, size: int) -> dict[str, Any]:
+    """The payload Platform decodes, spelled out here rather than asked of Core."""
+    return {
+        "resourceRef": "aud:" + revision.removeprefix("sha256:"),
+        "title": f"{media_type} \u00b7 {size} B",
+        "mediaType": media_type,
+        "byteSize": size,
+    }
+
+
+def _attached(reference_id: str, revision: str, media_type: str, size: int) -> dict[str, Any]:
+    return {
+        "attachmentReference": att._ref(reference_id, revision),
+        "mediaType": media_type,
+        "sizeBytes": size,
+    }
+
+
+def _shape(parts: list[chat.MessagePart]) -> list[tuple[Any, ...]]:
+    return [(p.part_index, p.part_type, p.provenance, p.visibility) for p in parts]
+
+
+@pytest.mark.parametrize("media_type", sorted(AUDIO))
+def test_submitted_audio_gains_one_media_asset_the_provider_never_sees(
+    svc: Any, router: Any, media_type: str
+) -> None:
+    content = AUDIO[media_type]
+    revision = att._digest(content)
+    held = cap.captured(_capture(router, media_type, content)).evidence_id
+    assert isinstance(
+        att._stage(svc, held, command_id="cmd-stage-audio"), SuccessResponseEnvelope
+    )
+    head = sub._head(svc)
+    first = sub._submit(svc, [att._ref(held)], head=head)
+    assert isinstance(first, SuccessResponseEnvelope), first
+
+    parts = sub._parts(svc, "cmd-c7a-submit.msg")
+    assert _shape(parts) == [
+        (0, "text", "human", "standard"),
+        (1, "attachment", "human", "standard"),
+        (2, "media.asset", "system", "standard"),
+    ]
+    assert dict(parts[1].payload) == _attached(held, revision, media_type, len(content))
+    # Exactly these four fields: no `durationMs`, reference, revision, byte, path or URL.
+    assert dict(parts[2].payload) == _asset(revision, media_type, len(content))
+
+    # A replay answers from the stored outcome: no second sibling.
+    before = _counts(svc)
+    replay = sub._submit(svc, [att._ref(held)], head=head)
+    assert isinstance(replay, SuccessResponseEnvelope)
+    assert replay.result == first.result
+    assert sub._only_replayed(before, _counts(svc))
+
+    provider = sub._Provider()
+    job_id = sub._executor(svc, provider).execute_next()
+    assert job_id == "cmd-c7a-submit.gen"
+    assert sub._job_outcome(svc, job_id)[:2] == ("succeeded", None)
+    (request,) = provider.requests
+    assert sub._plain(request.messages[-1]["parts"]) == [
+        {"kind": "text", "text": "look at these"},
+        {"kind": "file", "attachmentReference": att._ref(held, revision)},
+    ]
+    wire = json.dumps(request.to_wire())
+    assert "aud:" not in wire and "media.asset" not in wire
+    assert f"{len(content)} B" not in wire
+    (attempt,) = svc.connection.execute(
+        "SELECT generation_attempt_id FROM omnivia_chat_generation_attempts"
+    ).fetchone()
+    manifest = chat.read_request_manifest(
+        svc.connection, workspace_id=WORKSPACE_ID, generation_attempt_id=attempt
+    )
+    assert manifest is not None
+    sent = next(
+        message
+        for message in manifest.manifest_body["modelVisible"]["messages"]
+        if message["messageId"] == "cmd-c7a-submit.msg"
+    )
+    assert [part["partType"] for part in sent["parts"]] == ["text", "attachment"]
+
+
+def test_each_audio_attachment_is_followed_by_its_own_asset_in_request_order(
+    svc: Any,
+) -> None:
+    files = {
+        "note": ("text/plain", b"plain words"),
+        "clip-ogg": ("audio/ogg", AUDIO["audio/ogg"]),
+        "doc": ("text/markdown", b"# heading"),
+        "clip-wav": ("audio/wav", AUDIO["audio/wav"]),
+    }
+    revisions = {
+        name: ref._staged(svc, name, content, media_type=media_type)
+        for name, (media_type, content) in files.items()
+    }
+    response = sub._submit(svc, [att._ref(name) for name in files])
+    assert isinstance(response, SuccessResponseEnvelope), response
+
+    parts = sub._parts(svc, "cmd-c7a-submit.msg")
+    assert [part.part_index for part in parts] == list(range(7))
+    assert [(part.part_type, dict(part.payload)) for part in parts[1:]] == [
+        ("attachment", _attached("note", revisions["note"], "text/plain", 11)),
+        ("attachment", _attached("clip-ogg", revisions["clip-ogg"], "audio/ogg", 2028)),
+        ("media.asset", _asset(revisions["clip-ogg"], "audio/ogg", 2028)),
+        ("attachment", _attached("doc", revisions["doc"], "text/markdown", 9)),
+        ("attachment", _attached("clip-wav", revisions["clip-wav"], "audio/wav", 2016)),
+        ("media.asset", _asset(revisions["clip-wav"], "audio/wav", 2016)),
+    ]
+    assert parts[6].payload["title"] == "audio/wav \u00b7 2016 B"
+    assert [part.provenance for part in parts] == [
+        "human",
+        "human",
+        "human",
+        "system",
+        "human",
+        "human",
+        "system",
+    ]
+
+
+def test_a_drained_audio_turn_keeps_its_asset_across_a_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "r151-media-asset.sqlite"
+    s0.materialise_phase0_baseline(path)
+    m1.bootstrap_and_migrate(path)
+    holder = m1.take_ownership(path)
+    try:
+        gb05._seed_restart_workspace(holder)
+        gb05._give_principal_a_view_state(holder)
+        service = att._service(holder)
+        revision = ref._staged(service, "clip", AUDIO["audio/mp4"], media_type="audio/mp4")
+        queued = sub._enqueue(service, [att._ref("clip")])
+        assert isinstance(queued, SuccessResponseEnvelope), queued
+        # The queue row holds the reference only; the Message and its parts come at drain.
+        assert sub._queue_row(service).references == sub._tagged(("clip", revision))
+        drained = sub._drain(service, [att._ref("clip", revision)])
+        assert isinstance(drained, SuccessResponseEnvelope), drained
+        stored = sub._parts(service, "cmd-c7a-drain.msg")
+    finally:
+        holder.connection.close()
+
+    reopened = m1.take_ownership(path)
+    try:
+        service = att._service(reopened)
+        assert sub._parts(service, "cmd-c7a-drain.msg") == stored
+        snapshot = gb05._snapshot(service, request_id="req-r151-media-asset")
+        (message,) = [
+            item
+            for item in snapshot["path"]["messages"]
+            if item["messageId"] == "cmd-c7a-drain.msg"
+        ]
+        assert message["role"] == "user"
+        assert [
+            (part["index"], part["type"], part["provenance"]) for part in message["parts"]
+        ] == [(0, "text", "human"), (1, "attachment", "human"), (2, "media.asset", "system")]
+        assert dict(message["parts"][2]["payload"]) == _asset(
+            revision, "audio/mp4", len(AUDIO["audio/mp4"])
+        )
+    finally:
+        reopened.connection.close()
+
+
+def test_audio_whose_revision_is_not_its_digest_writes_nothing(svc: Any) -> None:
+    """Only a forged stage gets here: `StageAttachment` refuses this pairing."""
+    content = AUDIO["audio/wav"]
+    revision = _seed_file(
+        svc, "audio-forged", content, media_type="audio/wav", checksum="md5:" + "0" * 32
+    )
+    with att._fenced(svc):
+        att._raw_stage(svc, "audio-forged", revision=revision, digest=att._digest(content))
+    before = _counts(svc)
+    response = sub._submit(svc, [att._ref("audio-forged")])
+    _refused(response, "conflict")
+    assert response.error.message == chat_submit._ATTACHMENT_AUDIO
+    assert att._written(before, _counts(svc)) == {}
 
 
 # --- every range is authorised again ----------------------------------------------------

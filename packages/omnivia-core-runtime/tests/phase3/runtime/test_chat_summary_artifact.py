@@ -77,7 +77,7 @@ def write(
 
 def test_registration_is_the_first_free_artifact_card_family() -> None:
     assert registry.ARTIFACT_CARD_PART_TYPE == "artifact.card"
-    assert registry.PART_REGISTRY_VERSION == 5
+    assert registry.PART_REGISTRY_VERSION == 6
     assert "artifact.card" in registry.REGISTERED_PART_TYPES
     assert "artifact.card" in registry.REGISTERED_PART_TYPES
     payload = {

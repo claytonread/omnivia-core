@@ -981,7 +981,7 @@ def test_the_module_is_not_registered_or_wired() -> None:
     assert hits == []
     registry = root / "packages/omnivia-core-runtime/src/omnivia_core_runtime/service/chat_part_registry.py"
     source = registry.read_text(encoding="utf-8")
-    assert "PART_REGISTRY_VERSION: Final = 5" in source
+    assert "PART_REGISTRY_VERSION: Final = 6" in source
     assert "artifact.card" in source
 
 

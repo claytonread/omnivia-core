@@ -45,10 +45,13 @@ from omnivia_core_runtime.service.chat_part_registry import (
     JOB_PROGRESS_PART_TYPE,
     MATH_STEPS_PART_TYPE,
     MATH_STEPS_RESPONSE_SCHEMA_REF,
+    MEDIA_ASSET_MAX_BYTES,
+    MEDIA_ASSET_PART_TYPE,
     METRIC_NUMBER_PART_TYPE,
     NUMBER_TICKER_RESPONSE_SCHEMA_REF,
     PART_REGISTRY_VERSION,
     PLAN_REQUEST_PART_TYPE,
+    PRESENTATION_ONLY_PART_TYPES,
     REASONING_SUMMARY_PART_TYPE,
     REGISTERED_PART_TYPES,
     RESPONSE_FORMAT_PART_TYPE,
@@ -66,8 +69,11 @@ from omnivia_core_runtime.service.chat_part_registry import (
     WEB_SEARCH_PART_TYPE,
     PartPayloadInvalid,
     is_registered_part_type,
+    media_asset_title,
     validate_registered_payload,
 )
+
+from omnivia_core.contracts.v1 import EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
 
 REVISION = "sha256:" + "a" * 64
 
@@ -127,6 +133,8 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
     #               `chat_core_reports` from Core's own chat records (charts only)
     #   context.reference  `chat_submit`, on the user's turn, the governed records
     #               the message named, resolved under the author's labels (D6 slice 2)
+    #   media.asset  `chat_submit`, on the user's turn, directly after each audio
+    #               `attachment` part (R151 row 23)
     assert REGISTERED_PART_TYPES == (
         ACTIVITY_SERIES_PART_TYPE,
         AGENT_PLAN_PART_TYPE,
@@ -146,6 +154,7 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
         JOB_PROGRESS_PART_TYPE,
         "link.preview",
         MATH_STEPS_PART_TYPE,
+        MEDIA_ASSET_PART_TYPE,
         "memory.reference",
         "memory.request",
         METRIC_NUMBER_PART_TYPE,
@@ -187,7 +196,7 @@ def test_the_registry_states_only_the_families_core_produces() -> None:
     assert is_registered_part_type(FILE_TREE_PART_TYPE)
     # The D2 typed-part ADR (accepted 2026-10-27) bumps the version with each
     # family it registers; families registered before it did not.
-    assert PART_REGISTRY_VERSION == 5
+    assert PART_REGISTRY_VERSION == 6
 
 
 def test_an_unregistered_family_is_passed_through_and_never_refused() -> None:
@@ -874,6 +883,88 @@ def test_the_attachment_shape_refuses_a_smuggled_field_or_a_bad_fact() -> None:
         with pytest.raises(PartPayloadInvalid) as refused:
             validate_registered_payload(ATTACHMENT_PART_TYPE, bad)
         assert refused.value.field == field, bad
+
+
+def test_media_asset_is_exact_audio_only_and_carries_no_duration() -> None:
+    def asset(media_type: Any, size: Any) -> dict[str, Any]:
+        """The title agrees with the two facts, so only a bad fact itself is refused."""
+        return {
+            "resourceRef": "aud:" + "a" * 64,
+            "title": f"{media_type} \u00b7 {size} B",
+            "mediaType": media_type,
+            "byteSize": size,
+        }
+
+    assert MEDIA_ASSET_PART_TYPE in PRESENTATION_ONLY_PART_TYPES
+    assert MEDIA_ASSET_MAX_BYTES == 33_554_432
+    assert EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES == {
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/ogg",
+        "audio/wav",
+    }
+    assert media_asset_title("audio/wav", 12) == "audio/wav \u00b7 12 B"
+    for media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES:
+        for size in (1, MEDIA_ASSET_MAX_BYTES):
+            validate_registered_payload(MEDIA_ASSET_PART_TYPE, asset(media_type, size))
+
+    good = asset("audio/wav", 12)
+    bad: list[tuple[dict[str, Any], str]] = []
+    for resource_ref in (
+        "vid:" + "a" * 64,
+        "aud:" + "A" * 64,
+        "aud:" + "a" * 63,
+        "aud:" + "a" * 65,
+        "aud:" + "a" * 64 + "\n",
+        "aud:sha256:" + "a" * 64,
+        REVISION,
+        "a" * 64,
+        "https://example.invalid/a.wav",
+        "",
+        7,
+    ):
+        bad.append((good | {"resourceRef": resource_ref}, "resourceRef"))
+    for media_type in ("video/mp4", "audio/aac", "audio/wav; rate=1", "AUDIO/WAV", "", 7):
+        bad.append((asset(media_type, 12), "mediaType"))
+    bad.append((good | {"mediaType": ["audio/wav"]}, "mediaType"))
+    for size in (0, -1, MEDIA_ASSET_MAX_BYTES + 1, True, 12.0, "12", None):
+        bad.append((asset("audio/wav", size), "byteSize"))
+    for title in (
+        "audio/ogg \u00b7 12 B",
+        "audio/wav \u00b7 13 B",
+        "audio/wav - 12 B",
+        "audio/wav \u00b7 12 B ",
+        " audio/wav \u00b7 12 B",
+        "audio/wav \u00b7 12 B\n",
+        "audio/wav \u00b7 12 B\x00",
+        "audio/wav \u00b7 12 B\u202e",
+        "audio/wav\u200b \u00b7 12 B",
+        "recording.wav",
+        "x" * 257,
+        "",
+        7,
+    ):
+        bad.append((good | {"title": title}, "title"))
+    for extra in (
+        "durationMs",
+        "width",
+        "height",
+        "referenceId",
+        "sourceRevision",
+        "bytes",
+        "path",
+        "url",
+        "provider",
+        "command",
+    ):
+        bad.append((good | {extra: 1}, extra))
+    for missing in good:
+        bad.append(({k: v for k, v in good.items() if k != missing}, missing))
+
+    for payload, field in bad:
+        with pytest.raises(PartPayloadInvalid) as refused:
+            validate_registered_payload(MEDIA_ASSET_PART_TYPE, payload)
+        assert refused.value.field == field, payload
 
 
 def test_a_refusal_names_the_field_and_the_rule_and_never_the_value() -> None:

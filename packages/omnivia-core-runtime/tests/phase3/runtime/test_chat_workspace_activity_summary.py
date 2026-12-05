@@ -1337,7 +1337,7 @@ def test_the_composition_is_not_registered_or_wired() -> None:
     assert hits == []
     registry = source_root / "omnivia_core_runtime/service/chat_part_registry.py"
     registry_source = registry.read_text(encoding="utf-8")
-    assert "PART_REGISTRY_VERSION: Final = 5" in registry_source
+    assert "PART_REGISTRY_VERSION: Final = 6" in registry_source
     module_source = (
         source_root / "omnivia_core_runtime/service/chat_workspace_activity_summary.py"
     ).read_text(encoding="utf-8")

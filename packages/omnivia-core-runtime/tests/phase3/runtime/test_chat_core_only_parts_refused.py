@@ -97,6 +97,8 @@ WELL_FORMED: list[tuple[str, dict[str, Any]]] = [
     ("file.tree", {"title": "Changes", "items": [{"path": "README.md", "name": "README.md", "depth": 0, "kind": "file"}]}),
     # Written by submit itself from the pinned `attachmentReferences`, never sent as a part.
     ("attachment", {"attachmentReference": {"referenceId": "file-a", "sourceRevision": "sha256:" + "a" * 64}}),
+    ("media.asset", {"resourceRef": "aud:" + "a" * 64, "title": "audio/wav · 12 B", "mediaType": "audio/wav", "byteSize": 12}),
+    ("artifact.card", {"artifactId": "a", "revision": 1, "title": "", "meta": "", "state": "ready"}),
     # Core's own charts, the provider plan's three views, and resolved context references.
     (
         "generative.ui",

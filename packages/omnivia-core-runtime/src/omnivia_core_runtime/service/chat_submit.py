@@ -53,8 +53,11 @@ Each accepted reference is stored pinned (its revision always stated) in the que
 row's combined `references_json` as a tagged entry (`storage.chat_attachments`), and as
 one standard `attachment` Message part after the authored parts, so the transcript, the
 provider projection and a restart all read the same governed state and nothing else:
-no path, URL or byte exists in either. The Message's `content_hash` covers those parts
-too. A drain (`fromQueuedSubmissionId`) takes its references from the queue row, which
+no path, URL or byte exists in either. An audio attachment (R151 row 23) is followed
+directly by one `media.asset` part restating its digest, type and size for playback;
+that part is presentation only and never provider content. The Message's `content_hash`
+covers all of these parts too.
+A drain (`fromQueuedSubmissionId`) takes its references from the queue row, which
 is authoritative: the request must restate exactly that list -- same length, same order,
 same ids, and a `sourceRevision`, where stated, equal to the pinned one -- or it is the
 queue-content conflict, and the references are revalidated again before the Message
@@ -140,6 +143,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     CONTEXT_REFERENCE_PART_TYPE,
     CORE_REPORT_PART_TYPE,
     GENERATIVE_UI_PART_TYPE,
+    MEDIA_ASSET_PART_TYPE,
     MEMORY_REQUEST_PART_TYPE,
     PLAN_REQUEST_PART_TYPE,
     REGISTERED_PART_TYPES,
@@ -148,6 +152,7 @@ from omnivia_core_runtime.service.chat_part_registry import (
     SERVER_PANEL_PART_TYPE,
     TEXT_PART_TYPE,
     PartPayloadInvalid,
+    media_asset_title,
     validate_registered_payload,
 )
 from omnivia_core_runtime.service.chat_tool_review import (
@@ -2391,20 +2396,50 @@ def _core_report_parts(
     )
 
 
+def _audio_asset_payload(pinned: PinnedAttachment) -> Mapping[str, Any]:
+    """The `media.asset` payload of one pinned audio attachment, validated before storage.
+
+    Only what admission pinned: nothing here is client-supplied, and nothing is measured.
+    """
+    algorithm, _, digest = pinned.source_revision.partition(":")
+    payload = {
+        # Only a `sha256:` revision names the bytes; any other leaves a ref refused below.
+        "resourceRef": f"aud:{digest}" if algorithm == "sha256" else "",
+        "title": media_asset_title(pinned.media_type, pinned.size_bytes),
+        "mediaType": pinned.media_type,
+        "byteSize": pinned.size_bytes,
+    }
+    refusal: ChatAggregateConflict | None = None
+    try:
+        validate_registered_payload(MEDIA_ASSET_PART_TYPE, payload)
+    except PartPayloadInvalid:
+        refusal = ChatAggregateConflict(_ATTACHMENT_AUDIO)
+    if refusal is not None:
+        raise refusal
+    return payload
+
+
 def _attachment_parts(pinned: Sequence[PinnedAttachment]) -> tuple[_Part, ...]:
-    """One standard `attachment` Message part per pinned reference, in order."""
-    parts: list[_Part] = []
+    """One standard `attachment` Message part per pinned reference, in order.
+
+    An audio one (R151 row 23) is followed directly by its `media.asset` sibling, so
+    two audio files read attachment, asset, attachment, asset. Every other type adds
+    its `attachment` part alone.
+    """
+    payloads: list[tuple[str, Mapping[str, Any]]] = []
     for reference in pinned:
-        payload = attachment_part_payload(reference)
-        parts.append(
-            _Part(
-                part_type=ATTACHMENT_PART_TYPE,
-                visibility="standard",
-                payload=payload,
-                content_hash=_digest(to_canonical_json(dict(payload))),
-            )
+        payloads.append((ATTACHMENT_PART_TYPE, attachment_part_payload(reference)))
+        if reference.media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES:
+            payloads.append((MEDIA_ASSET_PART_TYPE, _audio_asset_payload(reference)))
+    return tuple(
+        _Part(
+            part_type=part_type,
+            visibility="standard",
+            payload=payload,
+            content_hash=_digest(to_canonical_json(dict(payload))),
         )
-    return tuple(parts)
+        for part_type, payload in payloads
+    )
 
 
 def _attachment_entries(
@@ -2658,7 +2693,12 @@ def _submit(
                 created_at_us=now,
                 provenance=(
                     "system"
-                    if part.part_type in (GENERATIVE_UI_PART_TYPE, CONTEXT_REFERENCE_PART_TYPE)
+                    if part.part_type
+                    in (
+                        GENERATIVE_UI_PART_TYPE,
+                        CONTEXT_REFERENCE_PART_TYPE,
+                        MEDIA_ASSET_PART_TYPE,
+                    )
                     else "human"
                 ),
             )

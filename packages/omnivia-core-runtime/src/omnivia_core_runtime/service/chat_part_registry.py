@@ -21,6 +21,10 @@ produces it. The families below are written by Core today:
   via `editableParts`.
 * `attachment` -- `service/chat_submit.py`, through
   `service/chat_attachment_authority.attachment_part_payload`.
+* `media.asset` -- `service/chat_submit.py`, on the user's turn, only as the part
+  directly after an audio `attachment` part, restating what that attachment pinned:
+  an `aud:` reference to its digest, its media type and its byte size. Audio only;
+  never bytes, a path, a URL or a duration.
 * `reasoning.summary` -- `service/chat_generation_executor.py`, from only an
   explicit provider `reasoning-summary` event; never from raw reasoning content.
 * `tool.call` -- `service/chat_generation_executor.py`, from the durable
@@ -107,6 +111,8 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from omnivia_core.contracts.v1 import EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+
 #: An accepted attachment's part type is defined with the authority that writes
 #: it, and imported rather than restated so the constant has one home.
 from omnivia_core_runtime.service.chat_attachment_authority import ATTACHMENT_PART_TYPE
@@ -152,6 +158,8 @@ __all__ = [
     "LINK_PREVIEW_PART_TYPE",
     "MATH_STEPS_PART_TYPE",
     "MATH_STEPS_RESPONSE_SCHEMA_REF",
+    "MEDIA_ASSET_MAX_BYTES",
+    "MEDIA_ASSET_PART_TYPE",
     "MEMORY_REFERENCE_PART_TYPE",
     "MEMORY_REQUEST_PART_TYPE",
     "METRIC_NUMBER_PART_TYPE",
@@ -190,6 +198,7 @@ __all__ = [
     "PartPayloadInvalid",
     "image_generation_prompt_valid",
     "is_registered_part_type",
+    "media_asset_title",
     "validate_registered_payload",
 ]
 
@@ -201,7 +210,8 @@ __all__ = [
 #: `research.report` (§3.2). 3: `memory.request` with `memory.reference` and
 #: `retrieval.chunks` (§3.5, §4.2, D6 slice 1). Families registered before the ADR
 #: did not bump it. 4: `context.reference` (§3.6 as amended, D6 slice 2).
-PART_REGISTRY_VERSION: Final = 5
+#: 5: `artifact.card` (C11). 6: `media.asset`, audio only (R151 row 23).
+PART_REGISTRY_VERSION: Final = 6
 
 #: The assistant's and the composer's text. The one family that predates this
 #: registry on both sides.
@@ -485,6 +495,14 @@ _IMAGE_ASSET_REF: Final = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 _PROMPT_CONTROL: Final = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
+#: R151 row 23: one attached audio file offered for playback. `resourceRef` is the digest
+#: its adjacent `attachment` part pins; a consumer reads the bytes only through that
+#: attachment's own reference. Audio only, within the renderer's 32 MiB audio bound, and
+#: no `durationMs`: Core measures none, and an absent one means unknown (ADR-055).
+MEDIA_ASSET_PART_TYPE: Final = "media.asset"
+MEDIA_ASSET_MAX_BYTES: Final = 32 * 1024 * 1024
+_AUDIO_ASSET_REF: Final = re.compile(r"aud:[0-9a-f]{64}")
+
 #: Exact Core-authored families that are transcript presentation, not F2a
 #: provider prompt content. Keeping this taxonomy beside the part registry gives
 #: both the ordinary and compacted context builders the same closed decision.
@@ -499,6 +517,7 @@ PRESENTATION_ONLY_PART_TYPES: Final = frozenset(
         WEB_PREVIEW_PART_TYPE,
         IMAGE_GENERATION_PART_TYPE,
         IMAGE_ASSET_PART_TYPE,
+        MEDIA_ASSET_PART_TYPE,
         RESEARCH_REPORT_PART_TYPE,
         MEMORY_REFERENCE_PART_TYPE,
         RETRIEVAL_CHUNKS_PART_TYPE,
@@ -821,6 +840,42 @@ def _validate_image_asset(payload: Mapping[str, Any]) -> None:
         raise PartPayloadInvalid("height", f"must keep width x height at most {IMAGE_ASSET_MAX_PIXELS}")
     if payload["alt"] != IMAGE_ASSET_ALT:
         raise PartPayloadInvalid("alt", "must be the fixed Core-authored alt text")
+
+
+def media_asset_title(media_type: str, byte_size: int) -> str:
+    """Owner decision D2's words, `<mediaType> · <byteSize> B`: the only admitted title."""
+    return f"{media_type} · {byte_size} B"
+
+
+def _validate_media_asset(payload: Mapping[str, Any]) -> None:
+    """One attached audio file by digest reference, with nothing free-form in it."""
+    _require_exact_keys(
+        payload,
+        required=frozenset({"resourceRef", "title", "mediaType", "byteSize"}),
+        optional=frozenset(),
+    )
+    resource_ref = payload["resourceRef"]
+    if (
+        not isinstance(resource_ref, str)
+        or _AUDIO_ASSET_REF.fullmatch(resource_ref) is None
+    ):
+        raise PartPayloadInvalid(
+            "resourceRef", "must be aud: and 64 lowercase hex digits"
+        )
+    media_type = payload["mediaType"]
+    if (
+        not isinstance(media_type, str)
+        or media_type not in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+    ):
+        raise PartPayloadInvalid(
+            "mediaType", "must be audio/mpeg, audio/mp4, audio/ogg or audio/wav"
+        )
+    byte_size = _bounded_int(
+        payload["byteSize"], "byteSize", minimum=1, maximum=MEDIA_ASSET_MAX_BYTES
+    )
+    # Equality with Core's own words is also the title's length and display-safety bound.
+    if payload["title"] != media_asset_title(media_type, byte_size):
+        raise PartPayloadInvalid("title", "must be exactly '<mediaType> · <byteSize> B'")
 
 
 def image_generation_prompt_valid(prompt: Any) -> bool:
@@ -2371,6 +2426,7 @@ _VALIDATORS: Final[Mapping[str, Any]] = {
     WEB_PREVIEW_PART_TYPE: _validate_web_preview,
     IMAGE_GENERATION_PART_TYPE: _validate_image_generation,
     IMAGE_ASSET_PART_TYPE: _validate_image_asset,
+    MEDIA_ASSET_PART_TYPE: _validate_media_asset,
     GUARDRAIL_NOTICE_PART_TYPE: _validate_guardrail_notice,
     RESPONSE_FORMAT_PART_TYPE: _validate_response_format,
     RICH_PROSE_PART_TYPE: _validate_rich_prose_table,
