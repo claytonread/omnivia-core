@@ -131,6 +131,7 @@ from omnivia_core_runtime.service.chat_core_reports import (
     CoreReportUnavailable,
     core_report_chart,
 )
+from omnivia_core_runtime.service.chat_generation import MAX_GENERATION_ATTEMPTS
 from omnivia_core_runtime.service.chat_interactions import (
     ChatWaitConflict,
     read_chat_wait,
@@ -4503,6 +4504,8 @@ def _retry_generation(request: _RetryGeneration) -> ChatCommand:
         next_attempt_number = (
             max((attempt.attempt_number for attempt in attempts), default=0) + 1
         )
+        if next_attempt_number > MAX_GENERATION_ATTEMPTS:
+            raise ChatAggregateConflict("the generation job has no attempts left")
         generation_attempt_id = retry_generation_attempt_id(
             request.command_id, request.job_id
         )

@@ -2546,6 +2546,54 @@ def test_retry_generation_non_retryable_job_conflicts_without_writes(
     assert _counts(seeded) == before
 
 
+def test_retry_generation_at_the_attempt_ceiling_conflicts_without_writes(
+    seeded: m1.Owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _run_executor(
+        seeded,
+        FakeClock(wall=WALL),
+        lambda _request: (),
+        _executor_config(connection_id=""),
+        "cmd-gb01-retry-ceiling-send",
+    )
+    assert job is not None
+    # The one attempt already opened is the last one a ceiling of 1 admits.
+    monkeypatch.setattr(chat_submit, "MAX_GENERATION_ATTEMPTS", 1)
+    before = _every_row_count(seeded)
+    status_before = chat.read_generation_job_status_projection(
+        seeded.connection,
+        workspace_id=WORKSPACE_ID,
+        generation_job_id=job.generation_job_id,
+    )
+    assert status_before is not None
+    assert status_before.state == "retryable"
+
+    response = _dispatcher(seeded).dispatch(
+        _request(
+            _retry_generation_command(
+                command_id="cmd-gb01-retry-ceiling",
+                job_id=job.generation_job_id,
+            ),
+            command_name="RetryGeneration",
+            idempotency_key="idem-gb01-retry-ceiling",
+            request_id="req-gb01-retry-ceiling",
+            expected_sequence=SEEDED_SEQUENCE + 1,
+        )
+    )
+
+    assert isinstance(response, ErrorResponseEnvelope), response
+    assert response.error.code == "conflict"
+    assert _every_row_count(seeded) == before
+    assert (
+        chat.read_generation_job_status_projection(
+            seeded.connection,
+            workspace_id=WORKSPACE_ID,
+            generation_job_id=job.generation_job_id,
+        )
+        == status_before
+    )
+
+
 def test_retry_generation_refuses_before_writing_when_executor_is_absent(
     seeded: m1.Owned,
 ) -> None:
