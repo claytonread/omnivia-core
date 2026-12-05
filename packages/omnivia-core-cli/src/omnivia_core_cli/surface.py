@@ -25,6 +25,11 @@ never heard of, and exiting 0 on it would be a lie.
 `service.discover` are runtime probes, deliberately outside the catalogue, and
 so they carry no purpose and are listed separately.
 
+*A recording is not an argument.* `evidence capture-audio` reaches
+`evidence.capture` by the installation-local staged route, with the bytes on
+stdin. It is a second way in to an operation `evidence capture` already covers,
+so it is listed apart and the bijection is untouched.
+
 *Administration is not an operation either.* The `service` lifecycle paths and
 the `mcp` installed-administration paths reach no catalogue operation, declare no
 purpose, and cannot be named by an MCP tool. They are listed separately for the
@@ -49,6 +54,15 @@ from omnivia_core.contracts.v1 import FROZEN_ERROR_CODES, OPERATION_CATALOGUE
 @dataclass(frozen=True, slots=True)
 class ApplicationCommand:
     """One command path, the operation it reaches and the purpose it declares."""
+
+    path: tuple[str, ...]
+    operation: str
+    purpose: str
+
+
+@dataclass(frozen=True, slots=True)
+class AudioCaptureCommand:
+    """The one command whose content arrives on stdin: a staged audio capture."""
 
     path: tuple[str, ...]
     operation: str
@@ -322,6 +336,11 @@ APPLICATION_COMMANDS: Final[tuple[ApplicationCommand, ...]] = (
     ),
 )
 
+#: R151 row 23: audio of up to 32 MiB, read from stdin and never from an argument.
+AUDIO_CAPTURE_COMMAND: Final = AudioCaptureCommand(
+    ("evidence", "capture-audio"), "evidence.capture", "content_ingestion"
+)
+
 PROBE_COMMANDS: Final[tuple[ProbeCommand, ...]] = (
     ProbeCommand(("service", "health"), "service.health"),
     ProbeCommand(("service", "readiness"), "service.readiness"),
@@ -414,6 +433,7 @@ def _validate() -> None:
     paths.extend(probe.path for probe in PROBE_COMMANDS)
     paths.extend(command.path for command in LIFECYCLE_COMMANDS)
     paths.extend(command.path for command in MCP_COMMANDS)
+    paths.append(AUDIO_CAPTURE_COMMAND.path)
     if len(paths) != len(set(paths)):
         raise RuntimeError("surface: a command path is declared more than once")
     if set(EXIT_CODES) != set(FROZEN_ERROR_CODES):

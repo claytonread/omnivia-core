@@ -1,8 +1,9 @@
 """Turning one frozen command into one call on an already-connected client.
 
 `surface.py` says what the commands *are*; this module is the only place that
-turns one of them into a request and sends it. It owns four decisions and no
-others.
+turns one of them into a request and sends it -- plainly, or, for a recording
+read from stdin, by the client's staged audio capture. It owns four decisions and
+no others.
 
 *The catalogue is the source of the claims.* Scopes and the required capability
 are read off the frozen `OperationMetadata` for `command.operation` --
@@ -48,7 +49,12 @@ import uuid
 from collections.abc import Mapping
 from typing import Any, Final
 
-from omnivia_core_client import CancellationToken, Deadline, ServiceClient
+from omnivia_core_client import (
+    CancellationToken,
+    Deadline,
+    ServiceClient,
+    capture_staged_audio,
+)
 
 from omnivia_core.contracts.v1 import (
     CONTRACT_VERSION,
@@ -66,14 +72,17 @@ from omnivia_core.contracts.v1 import (
 )
 from omnivia_core_cli.surface import (
     APPLICATION_COMMANDS,
+    AUDIO_CAPTURE_COMMAND,
     PROBE_COMMANDS,
     ApplicationCommand,
+    AudioCaptureCommand,
     ProbeCommand,
 )
 
 __all__ = [
     "DispatchError",
     "dispatch_application",
+    "dispatch_audio_capture",
     "dispatch_probe",
     "find_application_command",
     "find_probe_command",
@@ -196,6 +205,76 @@ def dispatch_application(
     """
     if _APPLICATION_BY_PATH.get(command.path) != command:
         raise DispatchError
+    request = _application_request(
+        client,
+        command,
+        payload=payload,
+        deadline=deadline,
+        principal=principal,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        record_version=record_version,
+    )
+    response = client.call(request, deadline=deadline, cancellation=cancellation)
+    return _answering(request, response)
+
+
+def dispatch_audio_capture(
+    client: ServiceClient,
+    command: AudioCaptureCommand,
+    *,
+    claims: Mapping[str, Any],
+    content: bytes,
+    deadline: Deadline,
+    cancellation: CancellationToken | None = None,
+    principal: str | None = None,
+    request_id: str | None = None,
+    idempotency_key: str | None = None,
+    record_version: str | None = None,
+) -> ResponseEnvelope:
+    """Record `content` as audio evidence, by the staged route (R151 row 23).
+
+    The request is the one :func:`dispatch_application` would build for
+    `evidence.capture`, with `claims` as its input; `content` never enters it. It
+    travels the installation-local endpoint only and with no credential, so a client
+    on any other transport -- one that calls as a bearer holder included -- is
+    refused before anything is sent.
+    """
+    if command != AUDIO_CAPTURE_COMMAND:
+        raise DispatchError
+    request = _application_request(
+        client,
+        command,
+        payload=claims,
+        deadline=deadline,
+        principal=principal,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        record_version=record_version,
+    )
+    response = capture_staged_audio(
+        client.transport,
+        request,
+        content,
+        deadline=deadline,
+        cancellation=cancellation,
+    )
+    return _answering(request, response)
+
+
+def _application_request(
+    client: ServiceClient,
+    command: ApplicationCommand | AudioCaptureCommand,
+    *,
+    payload: Mapping[str, Any],
+    deadline: Deadline,
+    principal: str | None,
+    request_id: str | None,
+    idempotency_key: str | None,
+    record_version: str | None,
+) -> RequestEnvelope:
+    """The request one command makes, assembled as :func:`dispatch_application`
+    describes."""
     entry = get_operation_metadata(command.operation)
     if entry.scope.scope_kind == SCOPE_KIND_WORKSPACE:
         workspace_id = client.descriptor.workspace_id
@@ -204,7 +283,7 @@ def dispatch_application(
     else:  # pragma: no cover - the frozen catalogue validation excludes this.
         raise DispatchError
     identifier = request_id if request_id is not None else _new_request_id()
-    request = RequestEnvelope(
+    return RequestEnvelope(
         operation=command.operation,
         metadata=RequestMetadata(
             request_id=identifier,
@@ -235,10 +314,13 @@ def dispatch_application(
         ),
         input=dict(payload),
     )
-    response = client.call(request, deadline=deadline, cancellation=cancellation)
+
+
+def _answering(request: RequestEnvelope, response: ResponseEnvelope) -> ResponseEnvelope:
+    """`response`, refused unless it answers `request`."""
     if (
-        response.metadata.request_id != identifier
-        or response.metadata.correlation_id != identifier
+        response.metadata.request_id != request.metadata.request_id
+        or response.metadata.correlation_id != request.metadata.correlation_id
     ):
         raise DispatchError
     return response

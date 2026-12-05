@@ -209,6 +209,36 @@ connection**: one that is required and absent, or supplied where the operation
 does not honour it, is a usage error at exit 2 rather than a request sent for
 the service to reject.
 
+## Recording audio
+
+`evidence capture` refuses audio in `--input-json`: that document is a process
+argument. Audio is piped to its own command, a second way to the one operation
+`evidence.capture` and not a sixty-second application command:
+
+```text
+omnivia ... evidence capture-audio --idempotency-key KEY \
+    --input-json CLAIMS_OBJECT < recording.wav
+```
+
+The claims are the `evidence.capture` input without `text` or `content_base64`,
+and must state `media_type` (`audio/mpeg`, `audio/mp4`, `audio/ogg` or
+`audio/wav`; no video), `content_length_bytes` (at most 33554432) and
+`content_checksum` (`sha256:` and 64 lower-case hex digits) beside
+`source_native_id`. They are checked before standard input is read. Standard
+input must be piped; it is read to at most one byte past the stated length, and
+bytes that do not match the claims are refused at exit 2 with nothing sent. The
+33554432 ceiling is this route's alone: content carried in an `evidence.capture`
+request stays at 1048576 bytes, audio included.
+
+The recording travels only over the installation-local endpoint, in chunks of at
+most 1 MiB under the unchanged frame limit, and is held by the service in memory
+until it is committed: an upload lasts at most five minutes, two may be open at
+once, and none survives a restart. Committing is an ordinary `evidence.capture`
+settlement, replayed by its idempotency key; the same key used once here and once
+with the content in the request is an `idempotency_conflict`. Only the container
+signature is checked, not the tracks inside it. `--timeout-ms` defaults to
+`120000` for this command.
+
 ## The 3 service probes
 
 | Command | Probe |

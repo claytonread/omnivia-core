@@ -6,7 +6,8 @@ installed MCP server holds a bearer for a dedicated principal, and until now
 there was no way to present it over the installation-local endpoint, so the only
 authenticated transport was HTTP. This module adds that, plus the separate
 administration family a human uses to create, inspect and revoke the principal in
-the first place.
+the first place. And the staged audio capture, which carries a recording too large
+for one frame to ``evidence.capture`` in bounded chunks.
 
 **These are controls, not operations.** Nothing here is in the operation
 catalogue, has a schema, or can be named by an MCP tool, and that is the point:
@@ -42,12 +43,15 @@ Standard library plus the public ``omnivia_core`` contracts only.
 
 from __future__ import annotations
 
+import base64
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Final, NoReturn
 
 from omnivia_core.contracts.v1 import (
     ContractDecodeError,
+    ErrorResponseEnvelope,
     RequestEnvelope,
     ResponseEnvelope,
     ServiceProbeRequest,
@@ -59,6 +63,7 @@ from omnivia_core_client.deadline import CancellationToken, Deadline
 from omnivia_core_client.errors import ClientError, ProtocolError, TransportError
 from omnivia_core_client.local_ipc import LocalIpcTransport
 from omnivia_core_client.service_client import ServiceClient
+from omnivia_core_client.transport import ClientTransport
 
 __all__ = [
     "LOCAL_CONTROL_VERSION",
@@ -71,6 +76,7 @@ __all__ = [
     "McpStatusResult",
     "authenticated_client",
     "call_authenticated",
+    "capture_staged_audio",
     "local_control_transport",
     "mcp_authoring_admission",
     "mcp_configure",
@@ -99,6 +105,11 @@ _MAXIMUM_SETUPS: Final = 64
 #: peer cannot make this process build a megabyte-long "principal id".
 _MAXIMUM_TEXT_CHARACTERS: Final = 256
 
+#: The most raw bytes one staged upload chunk may carry. The service states its own
+#: size when it opens an upload, and this is the largest this build will send.
+_MAXIMUM_CHUNK_BYTES: Final = 1_048_576
+_UPLOAD_ID: Final = re.compile(r"[0-9a-f]{32}")
+
 #: What one answered control may carry at the top level, in each direction a
 #: reply can go. Exact, because an extra member is a member this build does not
 #: know the meaning of, and a peer that can add one to an admitted reply is a
@@ -110,6 +121,10 @@ _ANSWER_ERROR: Final = frozenset({_RESULT_FIELD, "kind", "error"})
 _RESULT_MEMBERS: Final[dict[str, tuple[frozenset[str], frozenset[str]]]] = {
     # kind -> (required, optional)
     "application.call": (frozenset({"response"}), frozenset()),
+    "evidence.upload.open": (frozenset({"response"}), frozenset()),
+    "evidence.upload.append": (frozenset({"response"}), frozenset()),
+    "evidence.upload.commit": (frozenset({"response"}), frozenset()),
+    "evidence.upload.abort": (frozenset({"response"}), frozenset()),
     "mcp.configure": (frozenset({"setup", "rotated"}), frozenset({"secret"})),
     "mcp.status": (frozenset({"setups"}), frozenset()),
     "mcp.revoke": (frozenset({"setup"}), frozenset()),
@@ -413,18 +428,79 @@ def call_authenticated(
         deadline=deadline,
         cancellation=cancellation,
     )
-    document = result.get("response")
-    if not isinstance(document, dict):
-        _raise_malformed()
-    decoded = False
+    return _response(result)
+
+
+def capture_staged_audio(
+    transport: ClientTransport,
+    request: RequestEnvelope,
+    content: bytes,
+    *,
+    deadline: Deadline,
+    cancellation: CancellationToken | None = None,
+) -> ResponseEnvelope:
+    """Record one audio capture whose bytes travel in bounded chunks (R151 row 23).
+
+    `request` is the `evidence.capture` request for the recording, its claims stated
+    without ``text`` or ``content_base64``; `content` is what those claims describe.
+    The service authorizes the request on every control -- open, one append per chunk,
+    commit -- each its own exchange on this endpoint under the one whole-call
+    `deadline`.
+
+    `transport` must be the installation-local endpoint itself. These controls carry no
+    credential, so an :class:`AuthenticatedLocalTransport` is refused rather than
+    unwrapped: unwrapping it would record the audio with the endpoint's own authority
+    instead of the bearer's.
+
+    What comes back answers the capture: the commit's success, or the first error
+    response any control drew. An upload this call will not finish is abandoned once,
+    best-effort; the service drops it at its own expiry otherwise. A commit whose
+    answer is lost may have recorded, and a repeat with the same idempotency key
+    replays it.
+    """
+    if not isinstance(transport, LocalIpcTransport):
+        raise TransportError(
+            "a staged capture travels the installation-local endpoint only, and "
+            "presents no credential"
+        )
+    opened = _upload(
+        transport, "open", request, deadline=deadline, cancellation=cancellation
+    )
+    if isinstance(opened, ErrorResponseEnvelope):
+        return opened
+    upload_id, chunk_bytes = _opened(opened.result)
+    committed = False
     try:
-        response = codec.decode_response(document)
-        decoded = True
-    except ContractDecodeError:
-        pass
-    if not decoded:
-        _raise_malformed()
-    return response
+        for offset in range(0, len(content), chunk_bytes):
+            chunk = content[offset : offset + chunk_bytes]
+            appended = _upload(
+                transport,
+                "append",
+                request,
+                {
+                    "upload_id": upload_id,
+                    "offset": offset,
+                    "chunk_base64": base64.b64encode(chunk).decode("ascii"),
+                },
+                deadline=deadline,
+                cancellation=cancellation,
+            )
+            if isinstance(appended, ErrorResponseEnvelope):
+                return appended
+            _require_received(appended.result, upload_id, offset + len(chunk))
+        answer = _upload(
+            transport,
+            "commit",
+            request,
+            {"upload_id": upload_id},
+            deadline=deadline,
+            cancellation=cancellation,
+        )
+        committed = not isinstance(answer, ErrorResponseEnvelope)
+        return answer
+    finally:
+        if not committed:
+            _abandon(transport, request, upload_id, deadline=deadline)
 
 
 def mcp_configure(
@@ -557,6 +633,106 @@ def mcp_authoring_admission(
         principal_id=_text(result.get("principal_id")),
         workspace_id=_text(result.get("workspace_id")),
     )
+
+
+def _response(result: Mapping[str, object]) -> ResponseEnvelope:
+    """The application response a control carried back."""
+    document = result.get("response")
+    if not isinstance(document, dict):
+        _raise_malformed()
+    response: ResponseEnvelope | None = None
+    try:
+        response = codec.decode_response(document)
+    except ContractDecodeError:
+        pass
+    if response is None:
+        _raise_malformed()
+    return response
+
+
+def _upload(
+    transport: LocalIpcTransport,
+    step: str,
+    request: RequestEnvelope,
+    members: Mapping[str, object] | None = None,
+    *,
+    deadline: Deadline,
+    cancellation: CancellationToken | None,
+) -> ResponseEnvelope:
+    """One staged-capture control, and the response that answers its request."""
+    kind = f"evidence.upload.{step}"
+    # The peer works to what is left of the whole call now, not at its start.
+    timed = replace(
+        request, metadata=replace(request.metadata, deadline_ms=deadline.remaining_ms())
+    )
+    result = _exchange(
+        transport,
+        {
+            _FIELD: LOCAL_CONTROL_VERSION,
+            "kind": kind,
+            "request": codec.encode_request(timed),
+            **(members or {}),
+        },
+        kind,
+        deadline=deadline,
+        cancellation=cancellation,
+    )
+    response = _response(result)
+    if (response.metadata.request_id, response.metadata.correlation_id) != (
+        request.metadata.request_id,
+        request.metadata.correlation_id,
+    ):
+        _raise_malformed()
+    return response
+
+
+def _opened(receipt: Mapping[str, object]) -> tuple[str, int]:
+    """The handle and chunk size of a freshly opened, empty upload."""
+    upload_id = receipt.get("upload_id")
+    chunk_bytes = receipt.get("chunk_bytes")
+    if (
+        frozenset(receipt) != {"upload_id", "chunk_bytes", "received_bytes"}
+        or type(upload_id) is not str
+        or _UPLOAD_ID.fullmatch(upload_id) is None
+        or type(chunk_bytes) is not int
+        or not 1 <= chunk_bytes <= _MAXIMUM_CHUNK_BYTES
+        or receipt.get("received_bytes") != 0
+    ):
+        _raise_malformed()
+    return upload_id, chunk_bytes
+
+
+def _require_received(
+    receipt: Mapping[str, object], upload_id: str, received: int
+) -> None:
+    if dict(receipt) != {"upload_id": upload_id, "received_bytes": received}:
+        _raise_malformed()
+
+
+def _abandon(
+    transport: LocalIpcTransport,
+    request: RequestEnvelope,
+    upload_id: str,
+    *,
+    deadline: Deadline,
+) -> None:
+    """One attempt to drop an unfinished upload, in whatever time the call has left.
+
+    Not cancellable, so a cancelled capture still tidies after itself, and silent: the
+    failure that brought the call here is the one to report, and the service drops the
+    upload at its expiry regardless.
+    """
+    try:
+        _upload(
+            transport,
+            "abort",
+            request,
+            {"upload_id": upload_id},
+            deadline=deadline,
+            cancellation=None,
+        )
+    except (ClientError, ValueError, OSError):
+        pass
 
 
 def _administration(kind: str, arguments: Mapping[str, object]) -> dict[str, object]:

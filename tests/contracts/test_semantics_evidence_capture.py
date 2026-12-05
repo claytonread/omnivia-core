@@ -3,9 +3,11 @@
 Covers :func:`~omnivia_core.contracts.v1.semantics_evidence.validate_evidence_capture_input`
 and :func:`~omnivia_core.contracts.v1.semantics_evidence.validate_evidence_capture_result`:
 the exactly-one-of `text`/`content_base64` rule, the strict base64/UTF-8 decode, the
-[1, 1_048_576]-byte bound (checked on the encoded length before any base64 allocation, and
-again on the real decoded bytes), the caller's stated size and digest, the audio captures'
-extra rules, the `event_at`/`observed_at` ordering rule, and the result's
+[1, 1_048_576]-byte bound on content in the request, audio included (checked on the encoded
+length before any base64 allocation, and again on the real decoded bytes), the caller's
+stated size and digest, the audio captures' extra rules, the staged route's content-free
+claims and their [1, 33_554_432] bound, the public schema's side of both bounds, the
+`event_at`/`observed_at` ordering rule, and the result's
 `source`/`media_type`/`content_checksum`/`content_length_bytes`/`capture_disposition` shape.
 
 Standard library only, matching the module under test.
@@ -16,22 +18,29 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import json
+from pathlib import Path
 
 import pytest
 
+from omnivia_core.contracts.v1 import semantics_evidence
 from omnivia_core.contracts.v1.compatibility import ContractSemanticError
 from omnivia_core.contracts.v1.generated import (
+    ContractDecodeError,
     EvidenceCaptureInput,
     EvidenceCaptureResult,
     SourceReference,
 )
 from omnivia_core.contracts.v1.semantics_evidence import (
+    EVIDENCE_CAPTURE_MAX_AUDIO_BYTES,
     EVIDENCE_CAPTURE_MAX_CONTENT_BYTES,
     EvidenceCaptureSizeLimitError,
     canonical_timestamp_nanoseconds,
     decode_evidence_capture_input,
+    decode_staged_evidence_capture_input,
     validate_evidence_capture_input,
     validate_evidence_capture_result,
+    validate_staged_evidence_capture_content,
 )
 
 VALID_INPUT = EvidenceCaptureInput(
@@ -394,17 +403,182 @@ def test_an_audio_capture_is_refused_without_its_claims_or_signature(
         validate_evidence_capture_input(dataclasses.replace(AUDIO_INPUT, **changes))  # type: ignore[arg-type]
 
 
-def test_an_audio_capture_over_the_bound_is_a_size_refusal() -> None:
-    content = _WAVE + bytes(EVIDENCE_CAPTURE_MAX_CONTENT_BYTES)
-    with pytest.raises(EvidenceCaptureSizeLimitError):
+def _audio_in_request(content: bytes) -> EvidenceCaptureInput:
+    return dataclasses.replace(
+        AUDIO_INPUT,
+        content_base64=base64.b64encode(content).decode("ascii"),
+        content_length_bytes=len(content),
+        content_checksum=_digest(content),
+    )
+
+
+def test_audio_in_the_request_stops_at_one_mebibyte_like_all_inline_content() -> None:
+    assert EVIDENCE_CAPTURE_MAX_CONTENT_BYTES == 1_048_576
+    content = _WAVE + bytes(EVIDENCE_CAPTURE_MAX_CONTENT_BYTES - len(_WAVE))
+    at_bound = _audio_in_request(content)
+    assert decode_evidence_capture_input(at_bound.to_wire()) == at_bound
+    # One byte over spells to as many base64 characters as the bound does, so only the
+    # decoded length can refuse it; that decode is itself bounded by the encoded length.
+    over = _audio_in_request(content + b"\x00")
+    assert len(over.content_base64 or "") == len(at_bound.content_base64 or "")
+    with pytest.raises(EvidenceCaptureSizeLimitError, match="decoded content length"):
+        decode_evidence_capture_input(over.to_wire())
+
+
+@pytest.mark.parametrize(
+    "characters",
+    [
+        pytest.param(4 * ((1_048_576 + 2) // 3) + 4, id="one-quantum-over"),
+        pytest.param(4 * ((33_554_432 + 2) // 3), id="a-staged-sized-recording"),
+    ],
+)
+def test_longer_inline_audio_is_refused_before_any_base64_decode(
+    characters: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def never(*_args: object, **_kwargs: object) -> bytes:
+        raise AssertionError("an over-long encoding must be refused before it is decoded")
+
+    monkeypatch.setattr(semantics_evidence.base64, "b64decode", never)
+    with pytest.raises(EvidenceCaptureSizeLimitError, match="content_base64 length"):
         validate_evidence_capture_input(
+            dataclasses.replace(AUDIO_INPUT, content_base64="A" * characters)
+        )
+
+
+def test_the_public_schema_widens_the_result_and_never_the_input() -> None:
+    root = Path(__file__).resolve().parents[2]
+    schema = root / "contracts" / "application" / "v1" / "schemas" / "evidence.schema.json"
+    definitions = json.loads(schema.read_text(encoding="utf-8"))["$defs"]
+    maxima = {
+        name: definitions[name]["properties"]["content_length_bytes"]["maximum"]
+        for name in ("EvidenceCaptureInput", "EvidenceCaptureResult")
+    }
+    assert maxima == {
+        "EvidenceCaptureInput": EVIDENCE_CAPTURE_MAX_CONTENT_BYTES,
+        "EvidenceCaptureResult": EVIDENCE_CAPTURE_MAX_AUDIO_BYTES,
+    }
+    assert "33554432" not in json.dumps(definitions["EvidenceCaptureInput"])
+
+
+#: The smallest head each admitted audio container accepts.
+_AUDIO_HEADS = {
+    "audio/mpeg": b"\xff\xfb\x90\x00",
+    "audio/mp4": b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A mp42",
+    "audio/ogg": b"OggS\x00" + bytes(22),
+    "audio/wav": _WAVE,
+}
+
+
+def _claims(media_type: str, content: bytes) -> dict[str, object]:
+    return {
+        "source_native_id": "clip-1",
+        "media_type": media_type,
+        "content_length_bytes": len(content),
+        "content_checksum": _digest(content),
+    }
+
+
+@pytest.mark.parametrize("media_type", sorted(_AUDIO_HEADS))
+def test_a_staged_capture_states_claims_and_its_bytes_are_held_to_them(
+    media_type: str,
+) -> None:
+    content = _AUDIO_HEADS[media_type] + b"\x01" * 64
+    input_ = decode_staged_evidence_capture_input(_claims(media_type, content))
+    validate_staged_evidence_capture_content(input_, content)
+    for changed in (content[:-1], content + b"\x00", content[:-1] + b"\x02"):
+        with pytest.raises(ContractSemanticError, match="content_(length_bytes|checksum)"):
+            validate_staged_evidence_capture_content(input_, changed)
+    # Right length and digest, wrong container.
+    other = b"\x00" * len(content)
+    relabelled = decode_staged_evidence_capture_input(_claims(media_type, other))
+    with pytest.raises(ContractSemanticError, match="container signature"):
+        validate_staged_evidence_capture_content(relabelled, other)
+
+
+def test_a_staged_capture_is_bounded_before_any_byte_exists() -> None:
+    assert EVIDENCE_CAPTURE_MAX_AUDIO_BYTES == 33_554_432
+    claims = _claims("audio/wav", _WAVE)
+    for length in (1, EVIDENCE_CAPTURE_MAX_AUDIO_BYTES):
+        decode_staged_evidence_capture_input({**claims, "content_length_bytes": length})
+    with pytest.raises(EvidenceCaptureSizeLimitError):
+        decode_staged_evidence_capture_input(
+            {**claims, "content_length_bytes": EVIDENCE_CAPTURE_MAX_AUDIO_BYTES + 1}
+        )
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        pytest.param({"media_type": "text/plain"}, "media_type", id="text"),
+        pytest.param({"media_type": "video/mp4"}, "media_type", id="video"),
+        pytest.param({"media_type": "audio/aac"}, "media_type", id="unlisted-audio"),
+        pytest.param({"content_length_bytes": None}, "requires both", id="no-size"),
+        pytest.param({"content_checksum": None}, "requires both", id="no-digest"),
+        pytest.param({"content_length_bytes": 0}, "bounded range", id="empty"),
+        pytest.param({"content_length_bytes": True}, "content_length_bytes", id="bool"),
+        pytest.param(
+            {"content_checksum": "sha256:" + "A" * 64}, "lowercase", id="digest-case"
+        ),
+        pytest.param({"content_checksum": "md5:" + "0" * 32}, "sha256", id="md5"),
+        pytest.param({"content_base64": "UklGRg=="}, "does not declare", id="base64"),
+        pytest.param({"text": "RIFF"}, "does not declare", id="text-member"),
+        pytest.param({"path": "/tmp/a.wav"}, "does not declare", id="path"),
+        pytest.param(
+            {
+                "event_at": "2026-01-02T00:00:00Z",
+                "observed_at": "2026-01-01T00:00:00Z",
+            },
+            "event_at",
+            id="ordering",
+        ),
+    ],
+)
+def test_staged_claims_are_closed_and_audio_only(
+    changes: dict[str, object], message: str
+) -> None:
+    payload = {**_claims("audio/wav", _WAVE), **changes}
+    payload = {key: value for key, value in payload.items() if value is not None}
+    with pytest.raises((ContractDecodeError, ContractSemanticError), match=message):
+        decode_staged_evidence_capture_input(payload)
+
+
+def test_the_ordinary_operation_never_accepts_a_staged_shape() -> None:
+    with pytest.raises(ContractSemanticError, match="exactly one of"):
+        decode_evidence_capture_input(_claims("audio/wav", _WAVE))
+
+
+@pytest.mark.parametrize("media_type", sorted(_AUDIO_HEADS))
+def test_an_audio_result_may_report_up_to_the_staged_maximum(media_type: str) -> None:
+    audio = dataclasses.replace(
+        VALID_RESULT,
+        media_type=media_type,
+        content_length_bytes=EVIDENCE_CAPTURE_MAX_AUDIO_BYTES,
+    )
+    validate_evidence_capture_result(audio)
+    with pytest.raises(ContractSemanticError, match="outside the bounded range"):
+        validate_evidence_capture_result(
             dataclasses.replace(
-                AUDIO_INPUT,
-                content_base64=base64.b64encode(content).decode("ascii"),
-                content_length_bytes=len(content),
-                content_checksum=_digest(content),
+                audio, content_length_bytes=EVIDENCE_CAPTURE_MAX_AUDIO_BYTES + 1
             )
         )
+
+
+@pytest.mark.parametrize("media_type", ["text/markdown", "text/plain"])
+def test_a_text_result_stays_at_one_mebibyte(media_type: str) -> None:
+    text = dataclasses.replace(
+        VALID_RESULT,
+        media_type=media_type,
+        content_length_bytes=EVIDENCE_CAPTURE_MAX_CONTENT_BYTES,
+    )
+    validate_evidence_capture_result(text)
+    for length in (
+        EVIDENCE_CAPTURE_MAX_CONTENT_BYTES + 1,
+        EVIDENCE_CAPTURE_MAX_AUDIO_BYTES,
+    ):
+        with pytest.raises(ContractSemanticError, match="outside the bounded range"):
+            validate_evidence_capture_result(
+                dataclasses.replace(text, content_length_bytes=length)
+            )
 
 
 def test_an_audio_result_is_accepted_and_a_video_one_is_not() -> None:

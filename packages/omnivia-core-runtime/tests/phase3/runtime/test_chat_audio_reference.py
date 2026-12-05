@@ -21,6 +21,7 @@ import test_chat_attachments as att
 import test_chat_document_reference as ref
 import test_chat_offline_queue as gb05
 import test_evidence_capture_vertical as cap
+import test_evidence_staged_audio as staged
 import test_v06_5_s0_mutation_foundation as s0
 from omnivia_core_runtime.service import chat_submit
 from omnivia_core_runtime.storage import chat, chat_attachments
@@ -181,7 +182,7 @@ def test_captured_audio_stages_resolves_and_reads_back_in_ranges(
 
 
 def test_audio_over_one_mebibyte_is_read_in_bounded_ranges(svc: Any) -> None:
-    """Capture stops at 1 MiB; a larger object another lane holds is still range-read."""
+    """A large object another lane holds is range-read, however it was written."""
     content = AUDIO["audio/wav"] + bytes(MIB)
     revision = ref._staged(svc, "audio-long", content, media_type="audio/wav")
     first = ref._bytes(ref._read(svc, "audio-long", revision, 0, MIB))
@@ -378,6 +379,36 @@ def test_submitted_audio_gains_one_media_asset_the_provider_never_sees(
         if message["messageId"] == "cmd-c7a-submit.msg"
     )
     assert [part["partType"] for part in sent["parts"]] == ["text", "attachment"]
+
+
+def test_a_recording_captured_in_chunks_attaches_and_gains_its_media_asset(
+    svc: Any, router: Any
+) -> None:
+    """The staged route settles ordinary evidence, so everything after it is unchanged."""
+    content = staged.audio(2 * MIB + 5)
+    revision = att._digest(content)
+    request = cap.capture_request(
+        request_id="req-staged",
+        key="audio-staged",
+        workspace_id=WORKSPACE_ID,
+        source_native_id="recording-chunks",
+        media_type="audio/wav",
+        text=None,
+        content_length_bytes=len(content),
+        content_checksum=revision,
+    )
+    held = cap.captured(staged.Staging(router).record(request, content)).evidence_id
+
+    assert isinstance(
+        att._stage(svc, held, command_id="cmd-stage-audio"), SuccessResponseEnvelope
+    )
+    tail = ref._read(svc, held, revision, 2 * MIB, MIB)
+    assert (ref._bytes(tail), tail["sizeBytes"]) == (content[2 * MIB :], len(content))
+    response = sub._submit(svc, [att._ref(held)])
+    assert isinstance(response, SuccessResponseEnvelope), response
+    parts = sub._parts(svc, "cmd-c7a-submit.msg")
+    assert [part.part_type for part in parts] == ["text", "attachment", "media.asset"]
+    assert dict(parts[2].payload) == _asset(revision, "audio/wav", len(content))
 
 
 def test_each_audio_attachment_is_followed_by_its_own_asset_in_request_order(

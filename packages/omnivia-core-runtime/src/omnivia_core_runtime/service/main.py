@@ -85,6 +85,7 @@ from omnivia_core_runtime.service.engineering_relation_assessment import (
 from omnivia_core_runtime.service.engineering_source_capture_execution import (
     EngineeringSourceCaptureExecutor,
 )
+from omnivia_core_runtime.service.evidence_upload import StagedCapture
 from omnivia_core_runtime.service.handlers.chat import ChatGenerationExecution
 from omnivia_core_runtime.service.handlers.workflow import WorkflowReleaseResolver
 from omnivia_core_runtime.service.http_transport import (
@@ -1193,6 +1194,8 @@ def main(
                 seam=installation_authority, dispatcher=application
             ),
             mcp_administration=installation_authority,
+            # The installation-local endpoint only: HTTP serves no staged capture.
+            staged_capture=StagedCapture(application.dispatch_staged),
             service_work=service_work,
             endpoint=endpoint,
             gate=started.sqlite_gate,

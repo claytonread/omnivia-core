@@ -33,6 +33,8 @@ MODULES = sorted(SOURCE_ROOT.glob("*.py"))
 ALLOWED_IMPORTS = frozenset(
     {
         "__future__",
+        # The staged audio capture's chunks travel as base64 (R151 row 23).
+        "base64",
         "collections",
         "contextlib",
         "ctypes",

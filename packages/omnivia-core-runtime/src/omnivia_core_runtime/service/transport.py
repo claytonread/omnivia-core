@@ -50,8 +50,10 @@ from omnivia_core.contracts.v1 import (
 )
 from omnivia_core_runtime.ownership.locks import IS_WINDOWS, LockRole, create_lock
 from omnivia_core_runtime.service.dispatch import Dispatcher
+from omnivia_core_runtime.service.evidence_upload import StagedCapture
 from omnivia_core_runtime.service.lifecycle import ResourceReleaseBlocked
 from omnivia_core_runtime.service.local_control import (
+    UPLOAD_KINDS,
     AuthenticatedDispatch,
     LocalControlError,
     LocalControlKind,
@@ -718,6 +720,10 @@ class LocalSocketServer:
     router: DocumentRouter | None = None
     authenticated: AuthenticatedDispatch | None = None
     mcp_administration: McpAdministration | None = None
+    #: The staged audio capture (R151 row 23), or `None` for a server that serves none.
+    #: Offered on this installation-local endpoint only. What it holds is dropped when
+    #: it expires and when this server stops.
+    staged_capture: StagedCapture | None = None
     #: The same gate the runner holds around its own use of the connection, or
     #: `None` for an embedder or test that owns no shared connection to protect.
     #: Held around dispatch and around service work so this thread and the lease
@@ -898,6 +904,11 @@ class LocalSocketServer:
         assert self._listener is not None
         assert self._stop is not None
         while not self._stop.is_set():
+            if self.staged_capture is not None:
+                # Every use of a staged upload expires first; this frees an abandoned
+                # one while nobody is using any. Where `accept` blocks rather than
+                # polls, that happens at the next connection instead.
+                self.staged_capture.sweep()
             try:
                 channel = self._listener.accept()
             except Exception as error:  # noqa: BLE001 - see below
@@ -1096,6 +1107,14 @@ class LocalSocketServer:
             # Checked with the router's own helper rather than a copy of it.
             require_answering_response(request, response)
             return {"response": codec.encode_response(response)}
+        if control.kind in UPLOAD_KINDS:
+            if self.staged_capture is None:
+                raise LocalControlRefusal(LocalControlError.UNSUPPORTED)
+            assert control.request is not None
+            request = codec.decode_request(dict(control.request))
+            response = self.staged_capture.answer(control, request)
+            require_answering_response(request, response)
+            return {"response": codec.encode_response(response)}
         if self.mcp_administration is None:
             raise LocalControlRefusal(LocalControlError.UNSUPPORTED)
         return self.mcp_administration.administer(control)
@@ -1156,6 +1175,9 @@ class LocalSocketServer:
                     "local service transport serving thread did not stop"
                 )
             self._thread = None
+        if self.staged_capture is not None:
+            # Only once nothing can be serving a control any more.
+            self.staged_capture.close()
         cleanup_failed = False
         if served:
             # Unlink the Unix name while the listener that owns it is still open.

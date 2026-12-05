@@ -18,9 +18,10 @@ present in both, byte-identical, and ``--check`` is what keeps it honest: the
 canonical schemas move, this gate fails, and the regenerated module is a
 reviewable diff rather than a runtime surprise.
 
-**One definition is narrowed.** `evidence.capture` also admits audio for trusted
-service-level callers; MCP advertises it as text capture only
-(:func:`narrow_to_text_capture`). Every other definition is projected verbatim.
+**One operation is narrowed.** `evidence.capture` also admits audio for trusted
+service-level callers, and its result may report a recording of up to 32 MiB; MCP
+advertises it as text capture only, input and result (:func:`narrow_to_text_capture`).
+Every other definition is projected verbatim.
 
 **What is deliberately not generated.** The exposure set. This script reads its
 operation names from :data:`EXPOSED_OPERATIONS` below -- a mirror of
@@ -78,6 +79,7 @@ TARGET = (
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from omnivia_core.contracts.v1 import (  # noqa: E402
+    EVIDENCE_CAPTURE_MAX_CONTENT_BYTES,
     EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES,
     get_operation_metadata,
 )
@@ -167,7 +169,7 @@ value is a closed JSON Schema 2020-12 document: the referenced definition
 verbatim, plus its complete transitive ``$defs`` closure, with every canonical
 absolute reference rewritten to a local ``#/$defs/...`` one. Nothing here needs
 network resolution, and nothing here is edited by hand. One definition is not
-verbatim: the generator narrows ``evidence.capture``'s input to text capture.
+verbatim: the generator narrows ``evidence.capture`` to text capture.
 """
 
 from __future__ import annotations
@@ -318,14 +320,15 @@ def project(documents: dict[str, dict[str, Any]], root_ref: str) -> dict[str, An
 
 
 def narrow_to_text_capture(documents: dict[str, dict[str, Any]]) -> None:
-    """Narrow `evidence.capture`'s input, in place and before projection, to text.
+    """Narrow `evidence.capture`, in place and before projection, to text.
 
     The canonical contract also admits audio (R151 row 23), from trusted service-level
     callers only. MCP authoring stays text only: the two claim fields audio requires are
     not advertised (their definition leaves the closure with them), `media_type` is
-    pinned to the contract's own text set, and the prose that mentions audio is restated.
-    `omnivia_core_mcp.server` refuses the same at the call. A canonical field this
-    expects and no longer finds is a `KeyError`, so the narrowing is reviewed again.
+    pinned to the contract's own text set, the prose that mentions audio is restated and
+    the result's length bound is text's. `omnivia_core_mcp.server` refuses the same at
+    the call. A canonical field this expects and no longer finds is a `KeyError`, so the
+    narrowing is reviewed again.
     """
     capture = documents["evidence"]["$defs"]["EvidenceCaptureInput"]
     properties = capture["properties"]
@@ -355,6 +358,11 @@ def narrow_to_text_capture(documents: dict[str, dict[str, Any]]) -> None:
         "Strict RFC 4648 base64 of UTF-8 bytes. Exactly one of "
         "`text`/`content_base64` is required."
     )
+    length = documents["evidence"]["$defs"]["EvidenceCaptureResult"]["properties"][
+        "content_length_bytes"
+    ]
+    length["maximum"] = EVIDENCE_CAPTURE_MAX_CONTENT_BYTES
+    length["description"] = "Length of the decoded content in bytes."
 
 
 def projections() -> dict[str, dict[str, Any]]:

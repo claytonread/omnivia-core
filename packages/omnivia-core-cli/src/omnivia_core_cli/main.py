@@ -9,7 +9,8 @@ chooses a transport or knows what a workspace is made of. Managed-local startup
 is delegated whole to the shared client package.
 
 *The parser is the surface, and nothing else.* Every command path is built from
-`APPLICATION_COMMANDS` and `PROBE_COMMANDS`, two segments each, in declared
+`APPLICATION_COMMANDS` and `PROBE_COMMANDS` -- plus the one command whose content
+arrives on stdin, `AUDIO_CAPTURE_COMMAND` -- two segments each, in declared
 order, with no alias, no abbreviation and no path written down here -- so there
 is no `init`, `start`, `stop`, `status`, `health`, `readiness`, `workspace show`
 or `core.*` command to reach, and none can be added without adding it to the
@@ -43,7 +44,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, NoReturn
+from typing import Any, BinaryIO, Final, NoReturn
 
 from omnivia_core_client import (
     MAXIMUM_DURATION_MS,
@@ -63,21 +64,26 @@ from omnivia_core_client import (
 
 from omnivia_core.contracts.v1 import (
     EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES,
+    ContractDecodeError,
     ContractSemanticError,
     CoreSafeStatusV1,
     CoreTargetV1,
+    EvidenceCaptureInput,
     ResponseEnvelope,
     ServiceProbeResult,
     codec,
+    decode_staged_evidence_capture_input,
     encode_core_safe_status,
     encode_service_probe_result,
     get_operation_metadata,
     is_request_id,
+    validate_staged_evidence_capture_content,
 )
 from omnivia_core_cli import mcp_admin
 from omnivia_core_cli.dispatch import (
     DispatchError,
     dispatch_application,
+    dispatch_audio_capture,
     dispatch_probe,
 )
 from omnivia_core_cli.mcp_admin import Seams
@@ -91,10 +97,12 @@ from omnivia_core_cli.safe_status import (
 )
 from omnivia_core_cli.surface import (
     APPLICATION_COMMANDS,
+    AUDIO_CAPTURE_COMMAND,
     LIFECYCLE_COMMANDS,
     MCP_COMMANDS,
     PROBE_COMMANDS,
     ApplicationCommand,
+    AudioCaptureCommand,
     LifecycleCommand,
     McpCommand,
     exit_code_for,
@@ -106,6 +114,13 @@ __all__ = ["build_parser", "main"]
 #: the call itself. A local call that has not answered in ten seconds is not
 #: about to.
 DEFAULT_TIMEOUT_MS: Final = 10_000
+
+#: The same budget for `evidence capture-audio`, whose 32 MiB recording is some thirty
+#: exchanges and one durable blob.
+AUDIO_TIMEOUT_MS: Final = 120_000
+
+#: How much of stdin is asked for at a time.
+_READ_BYTES: Final = 1_048_576
 
 #: The empty input document. Read-only so the one instance shared by every
 #: invocation cannot be mutated by anything downstream.
@@ -122,6 +137,7 @@ _OUT_OF_TIME: Final = "the call ran out of time, or was cancelled"
 _NOT_AUTHENTICATED: Final = "the service did not accept this client's credential"
 _INCOMPATIBLE: Final = "this client and the service could not agree on a version"
 _REFUSED_LOCALLY: Final = "the call was refused here and never sent"
+_AUDIO_FROM_STDIN: Final = "the audio must be piped to this command on standard input"
 _NO_ANSWER: Final = "the call did not complete"
 
 #: The one thing a malformed `--input-json` is told, and all it is told. The
@@ -308,12 +324,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--timeout-ms",
-        default=DEFAULT_TIMEOUT_MS,
+        default=None,
         metavar="MILLISECONDS",
         type=_duration_ms,
         help=(
             "whole-call budget in milliseconds, covering the connection and the "
-            f"call (default {DEFAULT_TIMEOUT_MS})"
+            f"call (default {DEFAULT_TIMEOUT_MS}, or {AUDIO_TIMEOUT_MS} for "
+            "evidence capture-audio)"
         ),
     )
 
@@ -328,18 +345,8 @@ def build_parser() -> argparse.ArgumentParser:
             )
         return built[group]
 
-    for application in APPLICATION_COMMANDS:
-        group, leaf_name = application.path
-        leaf = leaves(group).add_parser(
-            leaf_name, allow_abbrev=False, help=application.operation
-        )
-        leaf.add_argument(
-            "--input-json",
-            default=_EMPTY_INPUT,
-            metavar="JSON_OBJECT",
-            type=_input_object,
-            help="the operation's input document (default {})",
-        )
+    def call_flags(leaf: argparse.ArgumentParser) -> None:
+        """The flags every command that makes an application call takes."""
         leaf.add_argument("--principal", default=None, help="the principal to claim")
         leaf.add_argument(
             "--request-id",
@@ -362,7 +369,41 @@ def build_parser() -> argparse.ArgumentParser:
         leaf.add_argument(
             "--json", action="store_true", help="emit the canonical response envelope"
         )
+
+    for application in APPLICATION_COMMANDS:
+        group, leaf_name = application.path
+        leaf = leaves(group).add_parser(
+            leaf_name, allow_abbrev=False, help=application.operation
+        )
+        leaf.add_argument(
+            "--input-json",
+            default=_EMPTY_INPUT,
+            metavar="JSON_OBJECT",
+            type=_input_object,
+            help="the operation's input document (default {})",
+        )
+        call_flags(leaf)
         leaf.set_defaults(**{_COMMAND: application})
+
+    group, leaf_name = AUDIO_CAPTURE_COMMAND.path
+    leaf = leaves(group).add_parser(
+        leaf_name,
+        allow_abbrev=False,
+        help="evidence.capture of one audio recording read from standard input",
+    )
+    leaf.add_argument(
+        "--input-json",
+        required=True,
+        metavar="JSON_OBJECT",
+        type=_input_object,
+        help=(
+            "the recording's claims, without its content: source_native_id, "
+            "media_type, content_length_bytes, content_checksum and optionally "
+            "source_version, event_at, observed_at"
+        ),
+    )
+    call_flags(leaf)
+    leaf.set_defaults(**{_COMMAND: AUDIO_CAPTURE_COMMAND})
 
     for probe in PROBE_COMMANDS:
         group, leaf_name = probe.path
@@ -424,6 +465,7 @@ def main(
     *,
     connected_client: ServiceClient | None = None,
     mcp_seams: Seams | None = None,
+    audio_source: BinaryIO | None = None,
 ) -> int:
     """Run one command and return the process exit status.
 
@@ -438,6 +480,10 @@ def main(
     and reused for the call, because the budget the caller stated is for the
     whole invocation: a call that gets a fresh deadline after a slow connect
     would run for longer than was asked for.
+
+    `audio_source` is where `evidence capture-audio` reads its recording, stdin
+    when it is not given. It is read, and held to the claims, before the deadline
+    starts and before anything is connected.
     """
     parser = build_parser()
     client: ServiceClient | None
@@ -450,19 +496,40 @@ def main(
             # everything else, and still a usage error -- exit 2, before a socket
             # is opened -- rather than something discovered at the call.
             parser.error("--workspace-id is required for this command")
-        if isinstance(command, ApplicationCommand):
+        if isinstance(command, ApplicationCommand | AudioCaptureCommand):
             _check_mutation_metadata(parser, command, arguments)
+        if isinstance(command, ApplicationCommand):
             _refuse_audio_argument(parser, command, arguments)
+        claims = (
+            _audio_claims(parser, arguments)
+            if isinstance(command, AudioCaptureCommand)
+            else None
+        )
     except SystemExit as requested:
         # argparse exits rather than returning, and this function is declared to
         # return a status. Both are the same number.
         return requested.code if isinstance(requested.code, int) else 0
+
+    if arguments.timeout_ms is None:
+        arguments.timeout_ms = (
+            DEFAULT_TIMEOUT_MS if claims is None else AUDIO_TIMEOUT_MS
+        )
 
     if isinstance(command, McpCommand):
         return mcp_admin.run(arguments, command.action, seams=mcp_seams)
 
     if isinstance(command, LifecycleCommand):
         return _run_lifecycle(arguments, command, connected_client=connected_client)
+
+    recording = b""
+    if claims is not None:
+        source = audio_source or getattr(sys.stdin, "buffer", None)
+        if source is None or source.isatty():
+            return _refuse(_AUDIO_FROM_STDIN, 2)
+        read = _recording(source, claims)
+        if read is None:
+            return _refuse(_REFUSED_LOCALLY, 2)
+        recording = read
 
     try:
         deadline = Deadline.after_ms(arguments.timeout_ms)
@@ -482,6 +549,21 @@ def main(
                     client,
                     command,
                     payload=arguments.input_json,
+                    deadline=deadline,
+                    principal=arguments.principal,
+                    request_id=arguments.request_id,
+                    idempotency_key=arguments.idempotency_key,
+                    record_version=arguments.record_version,
+                ),
+                as_json=arguments.json,
+            )
+        if isinstance(command, AudioCaptureCommand):
+            return _report_application(
+                dispatch_audio_capture(
+                    client,
+                    command,
+                    claims=arguments.input_json,
+                    content=recording,
                     deadline=deadline,
                     principal=arguments.principal,
                     request_id=arguments.request_id,
@@ -835,7 +917,7 @@ def _run_lifecycle(
 
 def _check_mutation_metadata(
     parser: argparse.ArgumentParser,
-    command: ApplicationCommand,
+    command: ApplicationCommand | AudioCaptureCommand,
     arguments: argparse.Namespace,
 ) -> None:
     """Hold `--idempotency-key` and `--record-version` to the catalogue's postures.
@@ -876,6 +958,7 @@ def _refuse_audio_argument(
 
     `--input-json` is a process argument, which other local processes can read, so an
     audio capture is a usage error here, before a connection and quoting nothing.
+    `evidence capture-audio` takes the recording on stdin instead.
     """
     media_type = arguments.input_json.get("media_type")
     if (
@@ -884,6 +967,48 @@ def _refuse_audio_argument(
         and media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
     ):
         parser.error("audio is not accepted on the command line")
+
+
+def _audio_claims(
+    parser: argparse.ArgumentParser, arguments: argparse.Namespace
+) -> EvidenceCaptureInput:
+    """The claims `evidence capture-audio` was given, or a usage error quoting nothing.
+
+    The contract's own staged decoder, so a claim set Core could not accept -- text, a
+    missing size or digest, a size past the audio ceiling, or content among the claims
+    where it would be a process argument -- is refused before a byte is read.
+    """
+    claims: EvidenceCaptureInput | None = None
+    try:
+        claims = decode_staged_evidence_capture_input(arguments.input_json)
+    except ContractDecodeError:
+        pass
+    if claims is None:
+        parser.error("the audio claims are not valid")
+    return claims
+
+
+def _recording(source: BinaryIO, claims: EvidenceCaptureInput) -> bytes | None:
+    """The recording on `source`, or `None` unless it is exactly what `claims` describe.
+
+    Read no further than one byte past the declared length, which the claims have
+    already bounded, so a longer stream costs nothing; and checked here, so nothing is
+    sent for bytes that could not be recorded. Core checks them again.
+    """
+    length = claims.content_length_bytes
+    assert length is not None  # the staged decoder requires it
+    content = bytearray()
+    try:
+        while len(content) <= length:
+            piece = source.read(min(_READ_BYTES, length + 1 - len(content)))
+            if not piece:
+                break
+            content += piece
+        recording = bytes(content)
+        validate_staged_evidence_capture_content(claims, recording)
+    except (OSError, ContractSemanticError):
+        return None
+    return recording
 
 
 def _absolute_path(value: str) -> Path:

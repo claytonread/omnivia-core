@@ -8,6 +8,11 @@ at all. Between them there is no way to say "run this operation as whoever holds
 so this module adds one wrapper that says both, and says which it is in the
 document itself rather than by guessing from shape.
 
+A third thing travels it too: the installation-local staged audio capture (R151 row
+23), whose four controls each carry one `evidence.capture` request for a recording sent
+in chunks. They present no bearer; the request is authorized as this service's own
+principal, exactly as the same request sent plainly on this socket would be.
+
 **It is not a public contract and must never become one.** There is no schema
 file, no generated type, no operation-catalogue entry and no MCP tool for
 anything here: an exposure manifest that could name a control would be a model
@@ -39,12 +44,17 @@ transport, so the runtime's layering is unchanged by it being on the wire path.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Final, Protocol
 
-from omnivia_core.contracts.v1 import RequestEnvelope, ResponseEnvelope
+from omnivia_core.contracts.v1 import (
+    EVIDENCE_CAPTURE_MAX_AUDIO_BYTES,
+    RequestEnvelope,
+    ResponseEnvelope,
+)
 
 __all__ = [
     "LOCAL_CONTROL_FIELD",
@@ -53,6 +63,8 @@ __all__ = [
     "LOCAL_CONTROL_RESULT_FIELD",
     "LOCAL_CONTROL_VERSION",
     "MAXIMUM_CREDENTIAL_CHARACTERS",
+    "MAXIMUM_UPLOAD_CHUNK_BYTES",
+    "UPLOAD_KINDS",
     "AuthenticatedDispatch",
     "LocalControlError",
     "LocalControlKind",
@@ -95,6 +107,12 @@ LOCAL_CONTROL_PROFILES: Final = ("restricted", "authoring")
 
 _MAXIMUM_IDENTIFIER_CHARACTERS: Final = 128
 
+#: The most raw bytes one upload chunk may carry. Its base64 spelling, with the request
+#: it travels beside, is well inside the 4 MiB OVC1 frame, which is unchanged.
+MAXIMUM_UPLOAD_CHUNK_BYTES: Final = 1_048_576
+_MAXIMUM_UPLOAD_CHUNK_CHARACTERS: Final = 4 * ((MAXIMUM_UPLOAD_CHUNK_BYTES + 2) // 3)
+_UPLOAD_ID: Final = re.compile(r"[0-9a-f]{32}")
+
 
 class LocalControlKind(str, Enum):
     """Every control this build answers. A closed set, checked by equality."""
@@ -112,6 +130,12 @@ class LocalControlKind(str, Enum):
     MCP_CONFIGURE = "mcp.configure"
     MCP_STATUS = "mcp.status"
     MCP_REVOKE = "mcp.revoke"
+    #: The staged audio capture (R151 row 23): open an upload, append its next chunk,
+    #: commit it as one `evidence.capture`, or abandon it. No bearer.
+    EVIDENCE_UPLOAD_OPEN = "evidence.upload.open"
+    EVIDENCE_UPLOAD_APPEND = "evidence.upload.append"
+    EVIDENCE_UPLOAD_COMMIT = "evidence.upload.commit"
+    EVIDENCE_UPLOAD_ABORT = "evidence.upload.abort"
 
 
 class LocalControlError(str, Enum):
@@ -165,6 +189,16 @@ _ADMINISTRATION_KINDS: Final = frozenset(
     }
 )
 
+#: The four staged-capture controls: a request, and no bearer or arguments.
+UPLOAD_KINDS: Final = frozenset(
+    {
+        LocalControlKind.EVIDENCE_UPLOAD_OPEN,
+        LocalControlKind.EVIDENCE_UPLOAD_APPEND,
+        LocalControlKind.EVIDENCE_UPLOAD_COMMIT,
+        LocalControlKind.EVIDENCE_UPLOAD_ABORT,
+    }
+)
+
 _ARGUMENTS: Final[dict[LocalControlKind, tuple[frozenset[str], frozenset[str]]]] = {
     # kind -> (required members, optional members)
     LocalControlKind.MCP_CONFIGURE: (
@@ -194,8 +228,9 @@ class LocalControlRequest:
 
     ``credential`` is present exactly for the bearer kinds and ``arguments``
     exactly for the administration kinds; ``request`` exactly for an application
-    call. The decoder is what establishes that, so a handler reads the field its
-    kind implies without re-checking presence.
+    call and an upload control; ``upload_id`` for every upload control but open;
+    ``offset`` and ``chunk`` for an append. The decoder is what establishes that,
+    so a handler reads the field its kind implies without re-checking presence.
 
     ``repr`` is redacted and there is no generated one: this value holds a bearer
     secret, and a dataclass repr would print it into any log line, container
@@ -206,6 +241,9 @@ class LocalControlRequest:
     credential: str = ""
     request: Mapping[str, object] | None = None
     arguments: Mapping[str, object] | None = None
+    upload_id: str = ""
+    offset: int = 0
+    chunk: str = ""
 
     def __repr__(self) -> str:
         return f"LocalControlRequest(kind={self.kind.value!r}, <redacted>)"
@@ -240,13 +278,22 @@ def decode_local_control(document: Mapping[str, object]) -> LocalControlRequest:
         raise LocalControlRefusal(LocalControlError.MALFORMED)
     kind = _kind(raw_kind)
 
+    carries_request = kind is LocalControlKind.APPLICATION_CALL or kind in UPLOAD_KINDS
+    names_upload = (
+        kind in UPLOAD_KINDS and kind is not LocalControlKind.EVIDENCE_UPLOAD_OPEN
+    )
+    appends = kind is LocalControlKind.EVIDENCE_UPLOAD_APPEND
     expected = {LOCAL_CONTROL_FIELD, "kind"}
     if kind in _BEARER_KINDS:
         expected.add("credential")
-    if kind is LocalControlKind.APPLICATION_CALL:
+    if carries_request:
         expected.add("request")
     if kind in _ADMINISTRATION_KINDS:
         expected.add("arguments")
+    if names_upload:
+        expected.add("upload_id")
+    if appends:
+        expected.update(("offset", "chunk_base64"))
     if set(document) != expected:
         raise LocalControlRefusal(LocalControlError.MALFORMED)
 
@@ -254,13 +301,19 @@ def decode_local_control(document: Mapping[str, object]) -> LocalControlRequest:
     if kind in _BEARER_KINDS:
         credential = _bearer(document.get("credential"))
     request = None
-    if kind is LocalControlKind.APPLICATION_CALL:
+    if carries_request:
         request = _object(document.get("request"))
     arguments = None
     if kind in _ADMINISTRATION_KINDS:
         arguments = _admitted_arguments(kind, document.get("arguments"))
     return LocalControlRequest(
-        kind=kind, credential=credential, request=request, arguments=arguments
+        kind=kind,
+        credential=credential,
+        request=request,
+        arguments=arguments,
+        upload_id=_upload_id(document.get("upload_id")) if names_upload else "",
+        offset=_offset(document.get("offset")) if appends else 0,
+        chunk=_chunk(document.get("chunk_base64")) if appends else "",
     )
 
 
@@ -321,6 +374,25 @@ def _object(value: object) -> Mapping[str, object]:
     if not isinstance(value, Mapping) or any(
         type(key) is not str for key in value
     ):
+        raise LocalControlRefusal(LocalControlError.MALFORMED)
+    return value
+
+
+def _upload_id(value: object) -> str:
+    if type(value) is not str or _UPLOAD_ID.fullmatch(value) is None:
+        raise LocalControlRefusal(LocalControlError.MALFORMED)
+    return value
+
+
+def _offset(value: object) -> int:
+    if type(value) is not int or not 0 <= value < EVIDENCE_CAPTURE_MAX_AUDIO_BYTES:
+        raise LocalControlRefusal(LocalControlError.MALFORMED)
+    return value
+
+
+def _chunk(value: object) -> str:
+    """The encoded chunk, bounded here and decoded only for its authorized owner."""
+    if type(value) is not str or not 1 <= len(value) <= _MAXIMUM_UPLOAD_CHUNK_CHARACTERS:
         raise LocalControlRefusal(LocalControlError.MALFORMED)
     return value
 

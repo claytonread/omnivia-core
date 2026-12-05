@@ -16,7 +16,7 @@ value is a closed JSON Schema 2020-12 document: the referenced definition
 verbatim, plus its complete transitive ``$defs`` closure, with every canonical
 absolute reference rewritten to a local ``#/$defs/...`` one. Nothing here needs
 network resolution, and nothing here is edited by hand. One definition is not
-verbatim: the generator narrows ``evidence.capture``'s input to text capture.
+verbatim: the generator narrows ``evidence.capture`` to text capture.
 """
 
 from __future__ import annotations

@@ -8362,10 +8362,12 @@ class EvidenceCaptureInput:
     envelope's selected workspace; this payload never carries a second, independent workspace
     identifier, nor any path, URL, credential, principal, grant, parser, layer, governance,
     or storage option. Carries exactly one of `text`/`content_base64`; enforcing that
-    exclusivity, the strict base64 decode, the UTF-8 requirement on text media, the decoded-
-    byte bound, the stated length and digest and the audio container signature is a semantic-
-    validation concern, not a wire-shape one. Audio travels only in the request document: it
-    is not accepted from a command-line argument.
+    exclusivity, the strict base64 decode, the UTF-8 requirement on text media, the 1048576
+    decoded-byte bound on either content form, audio included, the stated length and digest
+    and the audio container signature is a semantic-validation concern, not a wire-shape one.
+    Audio is never accepted from a command-line argument. The installation-local staged audio
+    route, which is not part of this contract, states an audio capture's claims without
+    `text` or `content_base64` and carries its bytes outside the request document.
     """
 
     source_native_id: Identifier

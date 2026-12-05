@@ -54,6 +54,7 @@ from omnivia_core.contracts.v1.semantics import (
 __all__ = [
     "EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES",
     "EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES",
+    "EVIDENCE_CAPTURE_MAX_AUDIO_BYTES",
     "EVIDENCE_CAPTURE_MAX_CONTENT_BYTES",
     "EVIDENCE_CAPTURE_SOURCE_KIND",
     "EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES",
@@ -62,12 +63,14 @@ __all__ = [
     "canonical_timestamp_nanoseconds",
     "decode_evidence_capture_input",
     "decode_evidence_search_input",
+    "decode_staged_evidence_capture_input",
     "evidence_audio_signature_matches",
     "validate_evidence_artifact",
     "validate_evidence_capture_input",
     "validate_evidence_capture_result",
     "validate_evidence_search_input",
     "validate_evidence_search_result",
+    "validate_staged_evidence_capture_content",
 ]
 
 _BOUNDED_VALUE_MAX_LENGTH: Final = 128
@@ -118,8 +121,15 @@ EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES: Final = (
 merely start with one."""
 
 EVIDENCE_CAPTURE_MAX_CONTENT_BYTES: Final = 1_048_576
-"""The decoded-byte ceiling `evidence.capture` content must fall within (v1.3 section
-6.2), inclusive at both ends: `content_length_bytes` in `[1, 1_048_576]`."""
+"""The decoded-byte ceiling `evidence.capture` content carried in the request must fall
+within (v1.3 section 6.2), in either form and for every media type, inclusive at both
+ends: `content_length_bytes` in `[1, 1_048_576]`."""
+
+EVIDENCE_CAPTURE_MAX_AUDIO_BYTES: Final = 33_554_432
+"""The decoded-byte ceiling of a recording whose bytes travel outside the request, by the
+installation-local staged route (R151 row 23): 32 MiB, inclusive at both ends, and so the
+most an audio capture's result may report. It never widens content carried in a request,
+which keeps :data:`EVIDENCE_CAPTURE_MAX_CONTENT_BYTES`."""
 
 EVIDENCE_CAPTURE_SOURCE_KIND: Final = "direct_submission"
 """The one `SourceReference.kind` a captured evidence artifact's persisted source may
@@ -139,6 +149,27 @@ _EVIDENCE_CAPTURE_MAX_BASE64_LENGTH: Final = 4 * (
 attempted, so an oversized encoded payload is rejected on its encoded length alone rather
 than after allocating the decoded buffer -- the encoded-size bound v1.3 section 6.2
 requires ahead of unbounded base64 allocation."""
+
+_EVIDENCE_CAPTURE_MEMBERS: Final = frozenset(
+    {
+        "source_native_id",
+        "media_type",
+        "text",
+        "content_base64",
+        "content_length_bytes",
+        "content_checksum",
+        "source_version",
+        "event_at",
+        "observed_at",
+    }
+)
+"""The closed `evidence.capture` input."""
+
+_STAGED_EVIDENCE_CAPTURE_MEMBERS: Final = _EVIDENCE_CAPTURE_MEMBERS - {
+    "text",
+    "content_base64",
+}
+"""The closed input of a staged audio capture, whose bytes travel outside the document."""
 
 _EVIDENCE_ID_RE: Final = re.compile(EVIDENCE_ID_PATTERN)
 _IDENTIFIER_RE: Final = re.compile(IDENTIFIER_PATTERN)
@@ -858,7 +889,11 @@ def validate_evidence_capture_input(input_: object) -> None:
 
     content = _decode_evidence_capture_content(input_)
     _validate_evidence_capture_claims(input_, media_type, content)
+    _validate_evidence_capture_context(input_)
 
+
+def _validate_evidence_capture_context(input_: EvidenceCaptureInput) -> None:
+    """Check the optional provenance claims a capture carries beside its content."""
     if input_.source_version is not None:
         _validate_identifier(input_.source_version, "source_version")
 
@@ -874,35 +909,88 @@ def validate_evidence_capture_input(input_: object) -> None:
         )
 
 
+def _decode_closed_capture(
+    payload: object, path: str, accepted: frozenset[str]
+) -> EvidenceCaptureInput:
+    """Decode a capture input, refusing a raw key outside `accepted`.
+
+    Generated DTO ``from_wire`` methods remain additive-tolerant for minor-version
+    compatibility.  The operation itself is intentionally closed, though, so a raw key it
+    does not declare is rejected before the tolerant DTO layer could discard it.
+    """
+    if isinstance(payload, Mapping) and any(
+        not isinstance(key, str) or key not in accepted for key in payload
+    ):
+        raise ContractSemanticError(
+            f"{path}: contains a member the closed evidence.capture input does not declare"
+        )
+    return EvidenceCaptureInput.from_wire(payload, path)
+
+
 def decode_evidence_capture_input(
     payload: object, path: str = "EvidenceCaptureInput"
 ) -> EvidenceCaptureInput:
     """Decode one closed operation input and fully validate its semantics.
 
-    Generated DTO ``from_wire`` methods remain additive-tolerant for minor-version
-    compatibility.  The operation itself is intentionally closed, though, so its public
-    decoder rejects a raw key the schema does not declare before the tolerant DTO layer
-    could discard it.  MCP and the service both use this function.
+    MCP and the service both use this function.
     """
-    if isinstance(payload, Mapping):
-        accepted = {
-            "source_native_id",
-            "media_type",
-            "text",
-            "content_base64",
-            "content_length_bytes",
-            "content_checksum",
-            "source_version",
-            "event_at",
-            "observed_at",
-        }
-        if any(not isinstance(key, str) or key not in accepted for key in payload):
-            raise ContractSemanticError(
-                f"{path}: contains a member the closed evidence.capture input does not declare"
-            )
-    input_ = EvidenceCaptureInput.from_wire(payload, path)
+    input_ = _decode_closed_capture(payload, path, _EVIDENCE_CAPTURE_MEMBERS)
     validate_evidence_capture_input(input_)
     return input_
+
+
+def decode_staged_evidence_capture_input(
+    payload: object, path: str = "EvidenceCaptureInput"
+) -> EvidenceCaptureInput:
+    """Decode the content-free input of a staged audio capture, and bound it (R151 row 23).
+
+    The installation-local staged route sends the bytes outside the request document, so
+    this is `evidence.capture` input without `text` or `content_base64`: audio only, with
+    `content_length_bytes` and `content_checksum` required and the length bounded before
+    any byte is accepted. :func:`validate_staged_evidence_capture_content` then checks the
+    bytes against these claims. This is a private shape, not the public operation input,
+    whose length stops at :data:`EVIDENCE_CAPTURE_MAX_CONTENT_BYTES`; this one runs to
+    :data:`EVIDENCE_CAPTURE_MAX_AUDIO_BYTES`. The ordinary operation never accepts it:
+    :func:`validate_evidence_capture_input` refuses an input carrying neither form.
+    """
+    input_ = _decode_closed_capture(payload, path, _STAGED_EVIDENCE_CAPTURE_MEMBERS)
+    _validate_identifier(input_.source_native_id, "source_native_id")
+    media_type = _require_str(input_.media_type, "media_type")
+    if media_type not in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES:
+        raise ContractSemanticError(
+            f"a staged capture's media_type is one of "
+            f"{sorted(EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES)!r}"
+        )
+    if input_.content_length_bytes is None or input_.content_checksum is None:
+        raise ContractSemanticError(
+            "audio content requires both content_length_bytes and content_checksum"
+        )
+    length = _require_int(input_.content_length_bytes, "content_length_bytes")
+    if length > EVIDENCE_CAPTURE_MAX_AUDIO_BYTES:
+        raise EvidenceCaptureSizeLimitError(
+            f"content_length_bytes {length} exceeds the maximum of "
+            f"{EVIDENCE_CAPTURE_MAX_AUDIO_BYTES} bytes"
+        )
+    if length < 1:
+        raise ContractSemanticError(
+            f"content_length_bytes {length} is outside the bounded range "
+            f"[1, {EVIDENCE_CAPTURE_MAX_AUDIO_BYTES}]"
+        )
+    checksum = _require_str(input_.content_checksum, "content_checksum")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", checksum):
+        raise ContractSemanticError(
+            "content_checksum must be a lowercase sha256:<64 hex digits> digest"
+        )
+    _validate_evidence_capture_context(input_)
+    return input_
+
+
+def validate_staged_evidence_capture_content(
+    input_: EvidenceCaptureInput, content: bytes
+) -> None:
+    """Raise unless `content` is exactly what a staged capture's claims describe: the
+    stated length and digest, and the media type's container signature."""
+    _validate_evidence_capture_claims(input_, input_.media_type, content)
 
 
 def validate_evidence_capture_result(result: object) -> None:
@@ -914,8 +1002,8 @@ def validate_evidence_capture_result(result: object) -> None:
     the exact allowlist (:data:`EVIDENCE_CAPTURE_ALLOWED_MEDIA_TYPES`); `content_checksum`
     is shape-valid and specifically a lowercase `sha256:` digest, not merely any
     `EvidenceChecksum`-shaped algorithm; `content_length_bytes` falls in
-    `[1, 1_048_576]`; and `capture_disposition` is one of the closed
-    `created`/`already_captured` vocabulary.
+    `[1, 1_048_576]` for text and `[1, 33_554_432]` for audio; and `capture_disposition`
+    is one of the closed `created`/`already_captured` vocabulary.
     """
     _require_type(result, EvidenceCaptureResult, "result")
     assert isinstance(result, EvidenceCaptureResult)
@@ -953,10 +1041,16 @@ def validate_evidence_capture_result(result: object) -> None:
         )
 
     length = _require_int(result.content_length_bytes, "content_length_bytes")
-    if not (1 <= length <= EVIDENCE_CAPTURE_MAX_CONTENT_BYTES):
+    # A result also answers a staged capture, so audio alone reports up to the staged
+    # route's ceiling.
+    limit = (
+        EVIDENCE_CAPTURE_MAX_AUDIO_BYTES
+        if media_type in EVIDENCE_CAPTURE_AUDIO_MEDIA_TYPES
+        else EVIDENCE_CAPTURE_MAX_CONTENT_BYTES
+    )
+    if not (1 <= length <= limit):
         raise ContractSemanticError(
-            f"content_length_bytes {length} is outside the bounded range "
-            f"[1, {EVIDENCE_CAPTURE_MAX_CONTENT_BYTES}]"
+            f"content_length_bytes {length} is outside the bounded range [1, {limit}]"
         )
 
     disposition = _require_str(result.capture_disposition, "capture_disposition")

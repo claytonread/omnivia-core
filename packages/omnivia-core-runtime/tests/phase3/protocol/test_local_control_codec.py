@@ -17,6 +17,7 @@ from omnivia_core_runtime.service.local_control import (
     LOCAL_CONTROL_RESULT_FIELD,
     LOCAL_CONTROL_VERSION,
     MAXIMUM_CREDENTIAL_CHARACTERS,
+    MAXIMUM_UPLOAD_CHUNK_BYTES,
     LocalControlError,
     LocalControlKind,
     LocalControlRefusal,
@@ -54,6 +55,81 @@ def configure(**arguments: object) -> dict[str, object]:
             **arguments,
         },
     }
+
+
+#: The longest a chunk's base64 may be: the spelling of exactly the chunk bound.
+LONGEST_CHUNK = 4 * ((MAXIMUM_UPLOAD_CHUNK_BYTES + 2) // 3)
+
+
+def upload(step: str, *drop: str, **overrides: object) -> dict[str, object]:
+    document: dict[str, object] = {
+        LOCAL_CONTROL_FIELD: LOCAL_CONTROL_VERSION,
+        "kind": f"evidence.upload.{step}",
+        "request": {"operation": "evidence.capture"},
+    }
+    if step != "open":
+        document["upload_id"] = "0" * 32
+    if step == "append":
+        document.update(offset=0, chunk_base64="QQ==")
+    document.update(overrides)
+    for name in drop:
+        del document[name]
+    return document
+
+
+@pytest.mark.parametrize("step", ["open", "append", "commit", "abort"])
+def test_an_upload_control_carries_a_request_and_exactly_its_own_members(
+    step: str,
+) -> None:
+    control = decode_local_control(upload(step))
+    assert control.kind.value == f"evidence.upload.{step}"
+    assert control.request == {"operation": "evidence.capture"}
+    assert control.credential == "" and control.arguments is None
+    assert control.upload_id == ("" if step == "open" else "0" * 32)
+    assert control.chunk == ("QQ==" if step == "append" else "")
+
+
+def test_an_append_is_admitted_up_to_the_last_byte_a_recording_can_have() -> None:
+    last = 32 * 1024 * 1024 - 1
+    control = decode_local_control(
+        upload("append", offset=last, chunk_base64="A" * LONGEST_CHUNK)
+    )
+    assert (control.offset, len(control.chunk)) == (last, LONGEST_CHUNK)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param(upload("open", credential=SECRET), id="a bearer"),
+        pytest.param(upload("open", arguments={}), id="administration arguments"),
+        pytest.param(upload("open", "request"), id="no request"),
+        pytest.param(upload("open", upload_id="0" * 32), id="a handle at open"),
+        pytest.param(upload("commit", "upload_id"), id="no handle"),
+        pytest.param(upload("commit", offset=0), id="an offset at commit"),
+        pytest.param(upload("commit", upload_id="A" * 32), id="an uppercase handle"),
+        pytest.param(upload("abort", upload_id="0" * 31), id="a short handle"),
+        pytest.param(upload("abort", upload_id="../" + "0" * 29), id="a path handle"),
+        pytest.param(upload("append", "offset"), id="no offset"),
+        pytest.param(upload("append", offset=-1), id="a negative offset"),
+        pytest.param(upload("append", offset=32 * 1024 * 1024), id="an offset past"),
+        pytest.param(upload("append", offset=False), id="a boolean offset"),
+        pytest.param(upload("append", offset="0"), id="a text offset"),
+        pytest.param(upload("append", chunk_base64=""), id="an empty chunk"),
+        pytest.param(upload("append", chunk_base64=7), id="a non-string chunk"),
+        pytest.param(
+            upload("append", chunk_base64="A" * (LONGEST_CHUNK + 1)),
+            id="a chunk past the bound",
+        ),
+        pytest.param(upload("append", path="/tmp/a.wav"), id="a path member"),
+    ],
+)
+def test_every_inadmissible_upload_control_is_refused(
+    document: dict[str, object],
+) -> None:
+    with pytest.raises(LocalControlRefusal) as refused:
+        decode_local_control(document)
+    assert refused.value.code is LocalControlError.MALFORMED
+    assert SECRET not in str(refused.value)
 
 
 def test_the_wire_spellings_are_the_store_s_own_and_cannot_drift() -> None:

@@ -993,7 +993,8 @@ def test_dispatch_imports_only_the_contracts_and_the_client_package() -> None:
 
 
 def test_nothing_concrete_is_taken_from_the_client_package() -> None:
-    """Only the injected client and the two budget types -- no transport class."""
+    """Only the injected client, the two budget types and the staged audio capture,
+    which is handed the injected client's own transport -- no transport class."""
     tree = ast.parse(Path(dispatch.__file__).read_text(encoding="utf-8"))
     taken = {
         alias.name
@@ -1001,4 +1002,9 @@ def test_nothing_concrete_is_taken_from_the_client_package() -> None:
         if isinstance(node, ast.ImportFrom) and node.module == "omnivia_core_client"
         for alias in node.names
     }
-    assert taken == {"CancellationToken", "Deadline", "ServiceClient"}
+    assert taken == {
+        "CancellationToken",
+        "Deadline",
+        "ServiceClient",
+        "capture_staged_audio",
+    }

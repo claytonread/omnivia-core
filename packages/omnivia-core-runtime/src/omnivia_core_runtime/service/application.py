@@ -84,6 +84,7 @@ from omnivia_core_runtime.service.chat_submit import (
     CoreReportSource,
     resolve_chat_command,
 )
+from omnivia_core_runtime.service.evidence_upload import StagedStep
 from omnivia_core_runtime.service.handlers.analysis import analysis_start
 from omnivia_core_runtime.service.handlers.chat import (
     CHAT_COMMAND_OPERATION,
@@ -2028,6 +2029,12 @@ class ProductionApplicationSurface:
             return self.probe.dispatch(request)
         return route.dispatch(request)
 
+    def dispatch_staged(
+        self, request: RequestEnvelope, step: StagedStep
+    ) -> ResponseEnvelope:
+        """Dispatch one staged-capture control to the family owning `evidence.capture`."""
+        return self._routes[EVIDENCE_CAPTURE_OPERATION].dispatch_staged(request, step)
+
     def dispatch_for_session(
         self,
         request: RequestEnvelope,
@@ -2137,6 +2144,12 @@ class ApplicationDispatcher:
     service: Any = None
     admission: ApplicationAdmissionPolicy = ALLOW_APPLICATION_REQUEST
     local_continuity_association: TrustedContinuityAssociation | None = None
+    #: The staged audio capture handler (R151 row 23), set on the family that owns
+    #: `evidence.capture` and reached only through :meth:`dispatch_staged`.
+    staged_capture: (
+        Callable[[StagedStep, OperationContext], Mapping[str, Any] | AuditedOperationResult]
+        | None
+    ) = None
 
     def __post_init__(self) -> None:
         """Refuse a wiring whose two halves act as different principals.
@@ -2176,6 +2189,26 @@ class ApplicationDispatcher:
 
     def dispatch(self, request: RequestEnvelope) -> ResponseEnvelope:
         """Dispatch with this endpoint's server-issued authenticated session."""
+        return self._dispatch(request, session=self._endpoint_session(request))
+
+    def dispatch_staged(
+        self, request: RequestEnvelope, step: StagedStep
+    ) -> ResponseEnvelope:
+        """Dispatch one control of a staged audio capture under this endpoint's session.
+
+        The same authorization, admission and refusal path as :meth:`dispatch`; the one
+        difference is that the handler run after it serves the staging control.
+        """
+        handler = self.staged_capture
+        if handler is None or request.operation != EVIDENCE_CAPTURE_OPERATION:
+            raise ValueError("this dispatcher does not serve a staged capture")
+        return self._dispatch(
+            request,
+            session=self._endpoint_session(request),
+            staged=partial(handler, step),
+        )
+
+    def _endpoint_session(self, request: RequestEnvelope) -> AuthenticatedSession:
         session = self.session
         if self.local_continuity_association is not None:
             session = replace(
@@ -2184,7 +2217,7 @@ class ApplicationDispatcher:
             )
         if request.operation in _CONTINUITY_BOUND_OPERATIONS:
             session = _resolve_associated_continuity_binding(self.service, session)
-        return self._dispatch(request, session=session)
+        return session
 
     def dispatch_for_session(
         self,
@@ -2221,6 +2254,7 @@ class ApplicationDispatcher:
         request: RequestEnvelope,
         *,
         session: AuthenticatedSession | None,
+        staged: OperationHandler | None = None,
     ) -> ResponseEnvelope:
         """Answer one request, or refuse it in the contract's own vocabulary.
 
@@ -2279,7 +2313,7 @@ class ApplicationDispatcher:
                 job_reference=admission_error.job_reference,
             )
 
-        handler = self.registry.get(context.operation)
+        handler = self.registry.get(context.operation) if staged is None else staged
         workspace_id = context.workspace_id
         if handler is None:
             # A registry entry without a handler is an impossible construction state,
@@ -2596,6 +2630,7 @@ def build_job_application_dispatcher(
         probe=fallback,
         record=record,
         service=service,
+        staged_capture=evidence.staged_evidence_capture,
     )
 
 

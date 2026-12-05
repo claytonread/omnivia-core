@@ -89,7 +89,7 @@ import binascii
 import hashlib
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -120,17 +120,23 @@ from omnivia_core.contracts.v1 import (
     canonical_timestamp_nanoseconds,
     decode_evidence_capture_input,
     decode_evidence_search_input,
+    decode_staged_evidence_capture_input,
     idempotency_equivalence,
     to_canonical_json,
     validate_evidence_capture_result,
+    validate_staged_evidence_capture_content,
 )
 from omnivia_core_runtime.ownership.fencing import read_guard
 from omnivia_core_runtime.ownership.identity import Clock
 from omnivia_core_runtime.service.authorization import (
     AuthenticatedSession,
+    AuthorizedApplicationContext,
     ServiceBinding,
 )
+from omnivia_core_runtime.service.evidence_upload import StagedStep, UploadOwner
+from omnivia_core_runtime.service.local_control import LocalControlKind
 from omnivia_core_runtime.service.mutation import (
+    MutationGrant,
     MutationSettlementContext,
     execute_mutation,
     issue_mutation_grant,
@@ -216,6 +222,9 @@ CAPTURE_SOURCE_KIND: Final = EVIDENCE_CAPTURE_SOURCE_KIND
 _MAX_ENCODED_LENGTH: Final = 4 * ((EVIDENCE_CAPTURE_MAX_CONTENT_BYTES + 2) // 3)
 
 _MESSAGE_INVALID_CAPTURE: Final = "the request payload is not a valid evidence capture"
+_MESSAGE_STAGED_MISMATCH: Final = (
+    "the staged content is not what the evidence capture claims, so it was discarded"
+)
 _MESSAGE_SOURCE_CONFLICT: Final = (
     "this source identity already names evidence with different content or claims"
 )
@@ -497,6 +506,20 @@ def _limit(request_input: EvidenceSearchInput) -> int:
     return min(int(requested), MAX_PAGE_LIMIT)
 
 
+@dataclass(frozen=True, slots=True)
+class _CaptureAdmission:
+    """What one capture was admitted with, all of it server state: the storage it writes
+    to, the identity it is replayed by and the grant it writes under."""
+
+    connection: sqlite3.Connection
+    identity: Any
+    blobs_root: Path
+    authorization: AuthorizedApplicationContext
+    equivalence: IdempotencyEquivalence
+    compatible_equivalences: tuple[IdempotencyEquivalence, ...]
+    grant: MutationGrant
+
+
 @dataclass(frozen=True)
 class EvidenceHandlers:
     """The evidence family's bound handlers. One mutation, and the barrier behind it.
@@ -554,17 +577,48 @@ class EvidenceHandlers:
         `file:///etc/passwd`, `{"role": "admin"}` or an absolute path is a document
         containing those characters and is treated as one.
         """
-        submitted = self._decode(context)
+        submitted = self._decode(context, decode_evidence_capture_input)
         content = _content_bytes(submitted)
-        textual = submitted.media_type in EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES
-        witness = (
-            _lexical_witness(content, submitted.source_native_id)
-            if textual
-            else submitted.source_native_id
-        )
-        checksum = f"sha256:{hashlib.sha256(content).hexdigest()}"
-        length = len(content)
+        admitted = self._admit(context, submitted, content)
+        return self._settle(context, submitted, content, admitted)
 
+    def staged_evidence_capture(
+        self, step: StagedStep, context: OperationContext
+    ) -> Mapping[str, Any] | AuditedOperationResult:
+        """Serve one control of a staged audio capture (R151 row 23).
+
+        Every control is admitted like the capture it belongs to -- its request decoded
+        as claims only, and a grant issued for it from server state -- before the staging
+        area is touched, so a caller that could not record the recording cannot stage it
+        either. Open, append and abort answer with a staging receipt. Commit takes the
+        staged bytes, spending the upload, holds them to the claims and records them
+        exactly as :meth:`evidence_capture` records bytes that came in the request.
+        """
+        submitted = self._decode(context, decode_staged_evidence_capture_input)
+        admitted = self._admit(context, submitted, None)
+        owner = UploadOwner(
+            principal=context.principal,
+            workspace_id=context.workspace_id,
+            idempotency_key=admitted.equivalence.scope.idempotency_key,
+            claims=submitted,
+        )
+        if step.control.kind is not LocalControlKind.EVIDENCE_UPLOAD_COMMIT:
+            return step.uploads.apply(step.control, owner)
+        content = step.uploads.take(step.control.upload_id, owner)
+        _require_staged_content(submitted, content)
+        return self._settle(context, submitted, content, admitted)
+
+    def _admit(
+        self,
+        context: OperationContext,
+        submitted: EvidenceCaptureInput,
+        content: bytes | None,
+    ) -> _CaptureAdmission:
+        """The storage this capture writes to and the grant it writes under, or a refusal.
+
+        `content` is `None` for a staged capture, whose bytes are not part of its
+        identity: see :func:`_capture_idempotency_equivalences`.
+        """
         connection = getattr(self.service, "connection", None)
         identity = getattr(self.service, "identity", None)
         layout = getattr(self.service, "layout", None)
@@ -592,6 +646,36 @@ class EvidenceHandlers:
             equivalence=equivalence,
             clock=self.clock,
         )
+        return _CaptureAdmission(
+            connection=connection,
+            identity=identity,
+            blobs_root=blobs_root,
+            authorization=context.authorization,
+            equivalence=equivalence,
+            compatible_equivalences=compatible_equivalences,
+            grant=grant,
+        )
+
+    def _settle(
+        self,
+        context: OperationContext,
+        submitted: EvidenceCaptureInput,
+        content: bytes,
+        admitted: _CaptureAdmission,
+    ) -> AuditedOperationResult:
+        """The one route from validated bytes to evidence, whichever way they arrived:
+        publish, settle in one fenced transaction, then raise the projection barrier."""
+        textual = submitted.media_type in EVIDENCE_CAPTURE_TEXT_MEDIA_TYPES
+        witness = (
+            _lexical_witness(content, submitted.source_native_id)
+            if textual
+            else submitted.source_native_id
+        )
+        checksum = f"sha256:{hashlib.sha256(content).hexdigest()}"
+        length = len(content)
+        connection = admitted.connection
+        identity = admitted.identity
+        blobs_root = admitted.blobs_root
 
         def publish() -> None:
             published = True
@@ -652,10 +736,10 @@ class EvidenceHandlers:
         outcome = execute_mutation(
             connection,
             identity,
-            grant=grant,
-            context=context.authorization,
-            equivalence=equivalence,
-            compatible_equivalences=compatible_equivalences,
+            grant=admitted.grant,
+            context=admitted.authorization,
+            equivalence=admitted.equivalence,
+            compatible_equivalences=admitted.compatible_equivalences,
             mutate=mutate,
             validate_result=_valid_capture_result,
             clock=self.clock,
@@ -824,7 +908,11 @@ class EvidenceHandlers:
             return ERROR_CODE_STALE_PROJECTION
         return ERROR_CODE_PROJECTION_UNAVAILABLE
 
-    def _decode(self, context: OperationContext) -> EvidenceCaptureInput:
+    def _decode(
+        self,
+        context: OperationContext,
+        decode: Callable[[object], EvidenceCaptureInput],
+    ) -> EvidenceCaptureInput:
         """The payload as a validated capture input, or a refusal that quotes nothing.
 
         Sentinel-then-raise, this tree's convention and load-bearing here for the reason
@@ -835,7 +923,7 @@ class EvidenceHandlers:
         decoded: EvidenceCaptureInput | None
         error_code: str | None = None
         try:
-            decoded = decode_evidence_capture_input(context.request.input)
+            decoded = decode(context.request.input)
         except EvidenceCaptureSizeLimitError:
             decoded = None
             error_code = ERROR_CODE_SIZE_LIMIT_EXCEEDED
@@ -907,6 +995,17 @@ def _content_bytes(submitted: EvidenceCaptureInput) -> bytes:
     return content
 
 
+def _require_staged_content(submitted: EvidenceCaptureInput, content: bytes) -> None:
+    """Refuse staged bytes that are not what the capture claims, quoting none of them."""
+    matches = True
+    try:
+        validate_staged_evidence_capture_content(submitted, content)
+    except ContractSemanticError:
+        matches = False
+    if not matches:
+        raise OperationError(ERROR_CODE_INVALID_REQUEST, _MESSAGE_STAGED_MISMATCH)
+
+
 def _lexical_witness(content: bytes, source_native_id: str) -> str:
     """One bounded production query token without narrowing valid content.
 
@@ -922,7 +1021,9 @@ def _lexical_witness(content: bytes, source_native_id: str) -> str:
 
 
 def _capture_idempotency_equivalences(
-    context: OperationContext, submitted: EvidenceCaptureInput, content: bytes
+    context: OperationContext,
+    submitted: EvidenceCaptureInput,
+    content: bytes | None,
 ) -> tuple[IdempotencyEquivalence, tuple[IdempotencyEquivalence, ...]]:
     """Canonical capture identity plus the two pre-canonical wire spellings.
 
@@ -933,8 +1034,25 @@ def _capture_idempotency_equivalences(
     or a valid non-canonical pad-bit spelling), so those contract-computed
     fingerprints are retained as read-only replay aliases.  They can answer an
     existing claim but are never written for a new one.  Audio has no text form.
+
+    A staged capture (`content` is `None`) is fingerprinted from its claims alone,
+    whose length and digest the bytes are held to before anything settles; that keeps
+    32 MiB out of canonical JSON.  It therefore replays only itself: the same key
+    presented once staged and once with the content in the request is a conflict.
     """
     original = submitted.to_wire()
+
+    def equivalence_for(payload: Mapping[str, Any]) -> IdempotencyEquivalence:
+        return idempotency_equivalence(
+            context.request.operation,
+            context.request.metadata,
+            payload,
+            principal_id=context.principal,
+            workspace_id=context.workspace_id,
+        )
+
+    if content is None:
+        return equivalence_for(original), ()
     canonical = dict(original)
     canonical.pop("text", None)
     canonical["content_base64"] = base64.b64encode(content).decode("ascii")
@@ -945,15 +1063,6 @@ def _capture_idempotency_equivalences(
         text_form.pop("content_base64")
         text_form["text"] = content.decode("utf-8")
         spellings.append(text_form)
-
-    def equivalence_for(payload: Mapping[str, Any]) -> IdempotencyEquivalence:
-        return idempotency_equivalence(
-            context.request.operation,
-            context.request.metadata,
-            payload,
-            principal_id=context.principal,
-            workspace_id=context.workspace_id,
-        )
 
     primary = equivalence_for(canonical)
     alternatives: list[IdempotencyEquivalence] = []
